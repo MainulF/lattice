@@ -1,14 +1,14 @@
 # HANDOFF — Milestone 4b.4(a): spatial region model ✅ DONE
 
 **Written:** 2026-06-02 (session 17)
-**Session:** 4b.4(a) — `RegionCoordinator.repartitionByPosition()` + spatial-split oracle test. 69 tests green (up from 68).
+**Session:** 4b.4(a) — `RegionCoordinator.repartitionByPosition()` + spatial-split oracle test + direct unit tests. 71 tests green (was 68).
 **Next instance:** read `CLAUDE.md` and this file for state.
 
 ---
 
 ## 1. Where we are
 
-**Phase 0–4 PoC complete. Milestone S: ✅ COMPLETE. Phase 4b: 4b.0–4b.4(a) done; 4b.4(b) Folia adjacency deferred. Milestone K: ✅ COMPLETE. Milestone 4d: ✅ COMPLETE. 69 tests green.**
+**Phase 0–4 PoC complete. Milestone S: ✅ COMPLETE. Phase 4b: 4b.0–4b.4(a) done; 4b.4(b) Folia adjacency deferred. Milestone K: ✅ COMPLETE. Milestone 4d: ✅ COMPLETE. 71 tests green.**
 
 ### Session 17 (this session): Milestone 4b.4(a) — spatial region model
 
@@ -19,7 +19,7 @@ New/modified files:
 | Change | Detail |
 |---|---|
 | `RegionCoordinator.java` | Added `repartitionByPosition(Function<Position, Long> assigner)`. Scans all entities with a `Position` component across all registered regions; migrates any entity not in the assigner-designated region (component data only; inbox migration is the caller's responsibility). Idempotent no-op when all entities are already correctly placed. Throws `IllegalArgumentException` if assigner returns an unregistered region id. |
-| `RegionCoordinatorTest.java` | Added `spatial4b4_repartitionByPosition_hashFlatAcrossAllConfigs` oracle test + 3 helper configs (never-repartitioned, repartitioned, static-final) + `registerSpatial4b4Systems` helper. |
+| `RegionCoordinatorTest.java` | Added 3 new tests: `repartitionByPosition_migratesAndIsIdempotent` (entity stays / entity migrates / idempotent second call), `repartitionByPosition_unknownTargetRegion_throws` (IAE on unregistered target), and `spatial4b4_repartitionByPosition_hashFlatAcrossAllConfigs` (§1.6 oracle). 3 helpers added. RegionCoordinatorTest now 18 tests. |
 
 **Scenario:** entity 1 at x=-10 (stays region 0), gravity + sender. Entity 2 starts at x=-0.5 (region 0), moves +0.15/tick, crosses x=0 around tick 4 and migrates to region 1. Three configs (never / repartitioned / static-final) produce bit-identical 40-tick hashes.
 
