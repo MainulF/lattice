@@ -121,6 +121,8 @@ Detailed planning from here would be false precision. Sequence and headline only
 ### Phase 5 — Native worldgen acceleration *(~3–4 sessions)*
 FFM (`Arena`/`MemorySegment`) off-heap SoA buffers sharing the ECS column layout → scalar Java noise kernel as **oracle and fallback** → optional Vector API (soft dep, `--add-modules jdk.incubator.vector`) and optional native/GPU shim, both behind a runtime capability probe. Worldgen is the *only* contract-legal acceleration target (§4.1). **Tests:** scalar oracle bit-check; accelerated-vs-scalar within fenced tolerance; capability-absent fallback verified.
 
+> **Architecture note (2026-06-02):** Phase 5 should be delivered as a **first-party reference mod**, not as engine-internal code. The engine provides an off-tick computation hook (FFM-capable, determinism-fenced zone); the noise kernel and GPU shim live in a separate subproject/mod that uses that hook. This keeps the engine boundary clean: the loader is the API; acceleration is a mod. Reconsider the Phase 5 design with this framing before writing engine-level noise code.
+
 ### Phase 6 — Block-update cascade + redstone partition hook *(4+ sessions; scoped honestly)*
 Block updates enqueue rather than recurse; `BLOCK_FX` sub-phases; firing order a deterministic function of position. Partition hook for *independent* networks; **within one coupled network it stays serial — the redstone wall (§2.5), not solved, by the nature of the problem.** Adopt Alternate Current-style update reduction to lower the serial cost. **Tests:** independent-network parallelism flat hash; within-network serial correctness. *Prerequisite: Milestone S (block updates need the live tick loop to be meaningful).*
 
@@ -166,8 +168,10 @@ Sessions, not calendar days — the repo works in sessions. Calendar is a rough 
 
 ## 9. Immediate next action
 
-**Milestone S core is done.** `LatticeServer` redesigned with `RegionCoordinator`, multi-region hash verified in JUnit, patch 0005 generated. GlobalTickThread and `LatticeServer.close()` wiring deferred (nothing exercises them yet).
+**Phase 4b started (session 11).** `splitRegion` implemented. §1.6 split oracle green (both sender-migrates and receiver-migrates cases, 54 tests). Open: 4b.3 (RNG keying audit), 4b.4 (Folia spatial adjacency), GlobalTickThread.
 
-**Live server gate (outstanding):** run `./gradlew runServer -PlatticeTickLimit=100 -PlatticeMoveCarve -Dlattice.regions=4 -Dlattice.schedCores=4` and confirm the per-tick `VanillaStateHasher` hash sequence is identical to the N=1 baseline in `run/baseline-hash.log`. This requires a live MC server rebuild + run (not done yet; it's the final S gate, not a blocker for proceeding to 4b).
+**Live server gate (outstanding):** run `./gradlew runServer -PlatticeTickLimit=100 -PlatticeMoveCarve -Dlattice.regions=4 -Dlattice.schedCores=4` and confirm the per-tick `VanillaStateHasher` hash sequence is identical to the N=1 baseline in `run/baseline-hash.log`. This requires a live MC server rebuild + run (not done yet; not a blocker for 4b continuation).
 
-**Next milestone: 4b** — dynamic split/merge (the hardest invariant; write the oracle test first per ROADMAP §4). **Kotlin (K) remains on standby** — activate only after 4b or S full, whichever stabilises first.
+**Next 4b steps:** 4b.3 RNG keying audit (no region-scoped RNG exists yet, but document the constraint), then 4b.4 Folia adjacency invariant once spatial region model is needed.
+
+**Mod-vs-engine boundary (future planning):** `MovementSystem` should migrate to a demo-mod subproject when Milestone K lands. Phase 5 should be a first-party reference mod, not engine-internal (see §6 note). The engine is the API; game logic and acceleration are mods.
