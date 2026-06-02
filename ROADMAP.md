@@ -19,7 +19,7 @@ On any conflict, the design doc wins. This file is the *forward plan*; it does n
 | 5 — Native worldgen | ⬜ not started |
 | 6 — Block cascade + redstone hook | ⬜ not started |
 
-**71 tests green** (session 17). `DeterminismHarnessTest` 23, `EcsTest` 12, `RegionCoordinatorTest` 18, `LatticeServerTest` 6, `KotlinInteropTest` 2, `KtMovementSystemTest` 4, `KtExampleModTest` 3, `KtLightingSystemTest` 3.
+**75 tests green** (session 18). `DeterminismHarnessTest` 23, `EcsTest` 12, `RegionCoordinatorTest` 18, `LatticeServerTest` 6, `KotlinInteropTest` 2, `KtMovementSystemTest` 4, `KtExampleModTest` 3, `KtLightingSystemTest` 3, `DemoMovementSystemTest` 4.
 Peak measured speedup **3.85×** at (A=4, B=2), flat world-state hash across all configs — the thesis is demonstrated for the PoC.
 
 **The new directive (2026-06-02):** Kotlin becomes the **primary mod-development language**; Java stays fully supported. See Milestone K and `DECISIONS.md` 2026-06-02.
@@ -179,7 +179,7 @@ sharding with no spatial notion (4b.4). The next two milestones close that gap.
 
 | Window | Milestone | Sessions | Confidence |
 |---|---|---|---|
-| **now** | **Ecosystem cut** — extract `MovementSystem` → demo mod; port `LatticeServer.regionFor()` to spatial assigner; reference-mod bundle; porting toolkit (Tension #3) | 2–3 | Medium |
+| **now** | **Ecosystem Cut Thread B** — port `LatticeServer.regionFor()` to spatial assigner backed by `repartitionByPosition`; live gate with messaging system crossing migration boundary (§1.6 inbox-migration hazard, mixed-consumer case) | 1–2 | Medium |
 | +2/3 → +4/5 | **GlobalTickThread** — write test first (4b.0 method), then implement; lets `coordCores > 1` safely move `tickChildren` off calling thread | 1–2 | Medium |
 | +4/5 → +8/9 | 5 — Native worldgen *(first-party reference mod; engine ships only the FFM off-tick hook)* | 3–4 | Medium |
 | +8/9 → +13+ | 6 — Block cascade + redstone hook (4b.4(b) Folia adjacency is Phase-6 pre-work) | 4+ | Low (scoped honestly) |
@@ -197,11 +197,11 @@ previously absent from the roadmap.
 
 ## 9. Immediate next action
 
-**4b.4(a) complete (session 17).** 69 tests green. `repartitionByPosition` mechanism proved outcome-neutral with discriminating §1.6 oracle test.
+**Ecosystem Cut Thread A complete (session 18).** 75 tests green. `DemoMovementSystem` in `demomods` package is bit-identical to engine `MovementSystem` at 1/2/4 cores — mod boundary proven.
 
 **Open items on the horizon (choose next):**
 
-1. **Ecosystem cut** — extract `MovementSystem` → demo mod; reference-mod bundle; port `LatticeServer.regionFor()` to use a real spatial assigner backed by `repartitionByPosition`. This is the "a fast empty server" tension (#3 from the design doc), now unblocked by 4b.4(a).
+1. **Ecosystem Cut Thread B** — port `LatticeServer.regionFor()` to use a real spatial assigner backed by `repartitionByPosition`. Write the live gate test first: the gate must include a system that sends cross-region messages *and* an entity that crosses the region boundary during the run (the §1.6 inbox-migration hazard, mixed-migrating/non-migrating inbox consumer case). The existing Milestone S live gate (`MovementSystem` only, no cross-region messages) is insufficient for Thread B — it can pass without exercising the hazard.
 
 2. **GlobalTickThread** (deferred from S-complete) — player join, world save, console; owns no chunks. Prerequisite: write the test first (4b.0 method: prove the global/regional split is outcome-neutral before implementing it).
 

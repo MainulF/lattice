@@ -1,16 +1,35 @@
-# HANDOFF — Milestone 4b.4(a): spatial region model ✅ DONE
+# HANDOFF — Ecosystem Cut Thread A: DemoMovementSystem reference mod ✅ DONE
 
-**Written:** 2026-06-02 (session 17)
-**Session:** 4b.4(a) — `RegionCoordinator.repartitionByPosition()` + spatial-split oracle test + direct unit tests. 71 tests green (was 68).
+**Written:** 2026-06-02 (session 18)
+**Session:** Ecosystem Cut Thread A — `DemoMovementSystem` reference mod (demomods package) + 4 gate tests. 75 tests green (was 71 + 2 committed stray tests = 73 at session start, +4 new).
 **Next instance:** read `CLAUDE.md` and this file for state.
 
 ---
 
 ## 1. Where we are
 
-**Phase 0–4 PoC complete. Milestone S: ✅ COMPLETE. Phase 4b: 4b.0–4b.4(a) done; 4b.4(b) Folia adjacency deferred. Milestone K: ✅ COMPLETE. Milestone 4d: ✅ COMPLETE. 71 tests green.**
+**Phase 0–4 PoC complete. Milestone S: ✅ COMPLETE. Phase 4b: 4b.0–4b.4(a) done; 4b.4(b) Folia adjacency deferred. Milestone K: ✅ COMPLETE. Milestone 4d: ✅ COMPLETE. Ecosystem Cut Thread A: ✅ COMPLETE. 75 tests green.**
 
-### Session 17 (this session): Milestone 4b.4(a) — spatial region model
+### Session 18 (this session): Ecosystem Cut Thread A — DemoMovementSystem reference mod
+
+**What was built:** `DemoMovementSystem` in `io.github.mainulf.lattice.demomods` — a declared `LatticeSystem` that uses only the public mod-facing API. Proves Tension #3: game logic can live outside the engine package and produce identical results.
+
+New files:
+
+| Change | Detail |
+|---|---|
+| `demomods/DemoMovementSystem.java` | Item-entity air-fall physics (`@SystemDef(phase=MOVEMENT, priority=50)`). Uses only `Component`, `LatticeSystem`, `Access`, `View`, `Commit`, `Phase`, `@SystemDef`, `Position`, `Velocity` from the engine public API. No engine internals. Operation order identical to `MovementSystem`. |
+| `demomods/DemoMovementSystemTest.java` | 4 gate tests: `demoMovementSystem_accessIsNonOpaque` (guards silent-OPAQUE fallback), `demoMovementSystem_accessFieldFoundByReflection` (scheduler reflection path), `demoMovementSystem_hashIdenticalToMovementSystem` (bit-identical per-tick hash vs engine MovementSystem — twin-equivalence K2 pattern), `demoMovementSystem_flatHashAcrossCoreCounts` (harness at 1/2/4 cores). |
+
+**Catch-up commit (also this session):** stray 4b.4(a) direct unit tests (`repartitionByPosition_migratesAndIsIdempotent`, `repartitionByPosition_unknownTargetRegion_throws`) were in session 17's working tree but not committed; committed as separate catch-up commit at session start.
+
+**What Thread A proves:** a `LatticeSystem` declared in a mod package (outside `ecs`), using only the engine's public API, is schedulable, parallelisable, and produces bit-identical output to the engine-internal equivalent. The mod boundary is real and works.
+
+**Thread B (deferred to next session):** replace `entityId % N` in `LatticeServer.regionFor()` with a spatial assigner backed by `repartitionByPosition`. This requires a live gate that includes a messaging system crossing the migration boundary (the inbox-migration hazard from §1.6). See HANDOFF §4 open items and ROADMAP §9.
+
+**Next milestone:** Ecosystem Cut Thread B — spatial live path. See ROADMAP §9.
+
+### Session 17 (previous): Milestone 4b.4(a) — spatial region model
 
 **What was built:** position-driven repartition mechanism + spatial §1.6 oracle test.
 
