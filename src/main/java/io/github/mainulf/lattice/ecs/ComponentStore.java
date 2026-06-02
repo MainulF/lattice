@@ -9,7 +9,14 @@ import java.util.Map;
 /**
  * Per-region component storage. One sorted {@link ComponentColumn} per component type,
  * created lazily on first use. Entity IDs are kept in a sorted long[] for deterministic
- * iteration. Single-writer by construction in Phase 1 (one region = one thread).
+ * iteration.
+ *
+ * <p><b>Single-writer invariant (§2.3):</b> only the owning region's thread may call write
+ * methods ({@link #spawn}, {@link #kill}, {@link #set}, {@link #remove}). In practice this
+ * is guaranteed by the scheduler: all writes go through {@link CommitBuffer} during system
+ * execution and are applied by {@link PhaseScheduler#applyCommits} only after the parallel
+ * join. A dev-mode assertion ({@link #assertWritable}) catches direct writes from inside a
+ * system body — reuses {@link LatticeRng#IN_SYSTEM_THREAD} as the signal.
  */
 public final class ComponentStore {
 
@@ -19,9 +26,26 @@ public final class ComponentStore {
     private long[] entityIds = new long[64];
     private int entityCount  = 0;
 
+    // ── Single-writer enforcement (§2.3) ─────────────────────────────────────
+
+    /**
+     * Throws if called from inside a declared system body (i.e. while
+     * {@link LatticeRng#IN_SYSTEM_THREAD} is set). Catches the case where a system
+     * bypasses {@link CommitBuffer} and writes the store directly — a data race under
+     * parallel execution and a determinism violation regardless of core count.
+     */
+    static void assertWritable() {
+        if (Boolean.TRUE.equals(LatticeRng.IN_SYSTEM_THREAD.get())) {
+            throw new IllegalStateException(
+                "ComponentStore written directly from a system thread — " +
+                "stage writes through CommitBuffer instead (§2.3 single-writer invariant).");
+        }
+    }
+
     // ── Entity lifecycle ──────────────────────────────────────────────────────
 
     public void spawn(long entity, Component... components) {
+        assertWritable();
         insertEntity(entity);
         for (Component c : components) {
             setRaw(entity, c);
@@ -29,6 +53,7 @@ public final class ComponentStore {
     }
 
     public void kill(long entity) {
+        assertWritable();
         removeEntity(entity);
         for (ComponentColumn<?> col : columns.values()) {
             col.remove(entity);
@@ -38,6 +63,7 @@ public final class ComponentStore {
     // ── Component access ──────────────────────────────────────────────────────
 
     public <C extends Component> void set(long entity, C component) {
+        assertWritable();
         setRaw(entity, component);
     }
 
@@ -53,6 +79,7 @@ public final class ComponentStore {
     }
 
     public <C extends Component> void remove(long entity, Class<C> type) {
+        assertWritable();
         ComponentColumn<?> col = columns.get(type);
         if (col != null) col.remove(entity);
     }

@@ -300,6 +300,26 @@ class EcsTest {
         return sched;
     }
 
+    // ── 7. §2.3 single-writer enforcement ────────────────────────────────────
+
+    /**
+     * A declared system must not write the ComponentStore directly — it must go through
+     * CommitBuffer. Capturing the store in a closure and calling store.set() from inside
+     * a system body triggers the assertWritable() check (which reuses IN_SYSTEM_THREAD).
+     */
+    @Test
+    void componentStore_directWriteFromSystemThread_throws() {
+        ComponentStore store = new ComponentStore();
+        store.spawn(1L, new Position(0, 0, 0));
+
+        PhaseScheduler scheduler = new PhaseScheduler(store);
+        scheduler.register("bad", (view, commit) -> {
+            store.set(1L, new Position(9, 9, 9));  // bypasses CommitBuffer
+        }, Access.builder().reads(Position.class).build(), Phase.MOVEMENT, 0);
+
+        assertThrows(IllegalStateException.class, scheduler::tick);
+    }
+
     @Test
     void intraPhaseDeclaredConflictIsError() {
         ComponentStore store = new ComponentStore();

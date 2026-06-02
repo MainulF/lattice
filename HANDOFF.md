@@ -1,16 +1,43 @@
-# HANDOFF — Milestone K: Kotlin mod API ✅ COMPLETE
+# HANDOFF — Milestone 4d: Subsystem cleanses ✅ COMPLETE
 
-**Written:** 2026-06-02 (session 14)
-**Session:** Milestone K — K1 + K2 + K3 complete; 62 tests green.
+**Written:** 2026-06-02 (session 15)
+**Session:** Milestone 4d — §2.3 entity-column single-writer assertion + §2.4 stateless lighting reference mod; 68 tests green.
 **Next instance:** read `CLAUDE.md` and this file for state.
 
 ---
 
 ## 1. Where we are
 
-**Phase 0–4 PoC complete. Milestone S live gate DONE. Phase 4b: 4b.0–4b.3 done, 4b.4 deferred. Milestone K: ✅ COMPLETE (K1+K2+K3). 62 tests green.**
+**Phase 0–4 PoC complete. Milestone S live gate DONE. Phase 4b: 4b.0–4b.3 done, 4b.4 deferred. Milestone K: ✅ COMPLETE (K1+K2+K3). Milestone 4d: ✅ COMPLETE (§2.3 + §2.4). 68 tests green.**
 
-### Session 14 (this session): Milestone K — K1 Kotlin toolchain
+Actual baseline at session 15 start: 65 tests (the HANDOFF said 62, but the K3-hardening commit added 3 more tests for `@JvmField` reflection assertions). This session adds 3 more → 68 total.
+
+**Next milestone: Phase 5 (native worldgen, as a reference mod) or any remaining 4d/S deferred items.**
+
+### Session 15 (this session): Milestone 4d
+
+New/modified files:
+
+| Change | Detail |
+|---|---|
+| `ecs/ComponentStore.java` | Added `assertWritable()` static method (§2.3): throws `IllegalStateException` if `LatticeRng.IN_SYSTEM_THREAD` is set. Called from `spawn()`, `kill()`, `set()`, `remove()`. Catches the case where a system bypasses CommitBuffer and writes the store directly — a data race under parallel execution. No false positives in `applyCommits()` (IN_SYSTEM_THREAD is cleared before applyCommits runs). |
+| `examplemod/BlockState.kt` | New `@JvmRecord data class BlockState(val lightLevel: Int) : Component`. Java record for full-precision WorldStateHasher support. |
+| `examplemod/LightData.kt` | New `@JvmRecord data class LightData(val level: Int) : Component`. |
+| `examplemod/KtLightingSystem.kt` | New Phase.LIGHTING system (§2.4 reference mod). `ACCESS = reads<BlockState>() + writes<LightData>()`. Source path: entities with BlockState.lightLevel > 0 send `commit.message(receiverRegionId, LightPayload(targetId, level))`. Receive path: reads inbox, applies LightPayload to matching entities. Intra- and cross-region both use the deferred message path → same one-tick latency → §1.6 satisfied. |
+
+New test files:
+
+| File | Tests |
+|---|---|
+| `test/java/.../EcsTest.java` (+1) | `componentStore_directWriteFromSystemThread_throws` — declared system captures store reference, calls `store.set()` directly; asserts `IllegalStateException`. |
+| `test/kotlin/.../KtLightingSystemTest.kt` (+3) | `ktLightingSystem_accessIsNonOpaque`, `ktLightingSystem_flatHashAcrossCoreCounts` (via RegionCoordinator for self-message delivery, B-axis flat hash at 1/2/4 cores), `ktLightingSystem_crossRegionEquivalentToIntraRegion` (§1.6 oracle: intra vs cross, entity 1's LightData identical tick-for-tick). |
+
+**Critical lesson discovered during 4d:**
+`ChunkedView.query()` always returns the chunk's precomputed entity IDs (those with ALL of reads ∪ writes), not a per-type filtered subset. A system whose source entities have only `BlockState` and receiver entities have only `LightData` would be SKIPPED entirely in parallel mode (precomputeMatchingEntities returns [] for the intersection). Fix: give all entities both `BlockState` AND `LightData` so they match the declared access. In ChunkedView, `query<BlockState>()` and `query<LightData>()` both return the chunk IDs — the system must use `view.get<BlockState>(id)` to disambiguate roles within the chunk.
+
+**§2.4 design invariant (§1.6):** both intra-region and cross-region paths use `commit.message()` + `view.inbox()` exclusively. The `RegionCoordinator` routes self-messages (targetRegion == sourceRegion) back identically — same one-tick latency. `ktLightingSystem_crossRegionEquivalentToIntraRegion` locks this down.
+
+### Session 14 (previous): Milestone K — K1 Kotlin toolchain
 
 New/modified files:
 

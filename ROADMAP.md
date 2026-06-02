@@ -14,12 +14,12 @@ On any conflict, the design doc wins. This file is the *forward plan*; it does n
 | 1 — Serial correctness skeleton | ✅ complete (100-tick replay-diff bit-identical) |
 | 2 — Determinism harness + RNG/registry cleanse | ✅ complete |
 | 3 — Intra-region parallelism (axis B) | ✅ PoC complete (entity-range splitting, flat hash) |
-| 4 — Inter-region parallelism (axis A) | ⚠️ **PoC exit met** (4a+4c+4e); 4b/4d/GlobalTickThread remain |
+| 4 — Inter-region parallelism (axis A) | ⚠️ **PoC exit met** (4a+4c+4e); 4b/GlobalTickThread remain; 4d ✅ complete |
 | S — Live server integration | ⚠️ **Core done** (LatticeServer redesign, multi-region wiring, 0005 patch); GlobalTickThread + close() deferred |
 | 5 — Native worldgen | ⬜ not started |
 | 6 — Block cascade + redstone hook | ⬜ not started |
 
-**55 tests green** (`DeterminismHarnessTest` 23, `EcsTest` 11, `RegionCoordinatorTest` 15, `LatticeServerTest` 6).
+**68 tests green** (session 15; +4d §2.3 + §2.4). `DeterminismHarnessTest` 23, `EcsTest` 12, `RegionCoordinatorTest` 15, `LatticeServerTest` 6, `KotlinInteropTest` 2, `KtMovementSystemTest` 4, `KtExampleModTest` 3, `KtLightingSystemTest` 3.
 Peak measured speedup **3.85×** at (A=4, B=2), flat world-state hash across all configs — the thesis is demonstrated for the PoC.
 
 **The new directive (2026-06-02):** Kotlin becomes the **primary mod-development language**; Java stays fully supported. See Milestone K and `DECISIONS.md` 2026-06-02.
@@ -105,12 +105,12 @@ There are two layers, and only one moves:
 
 ---
 
-## 5. Milestone 4d — Subsystem cleanses  *(~2 sessions)*
+## 5. Milestone 4d — Subsystem cleanses  ✅ COMPLETE *(session 15, 2026-06-02)*
 
-- **§2.3 entity-column single-writer:** mostly enforcement + docs — archetype columns are single-writer by construction (region owns its store). Add a dev-mode ownership assertion analogous to the existing `IN_SYSTEM_THREAD` detector.
-- **§2.4 stateless lighting:** a `LIGHTING`-phase declared system, `read(BlockState in radius)` / `write(LightData)`, no global engine state (Starlight model). Cross-region light propagation is a deferred message (one-tick latency, acceptable per §2.4).
+- **§2.3 entity-column single-writer:** `ComponentStore.assertWritable()` added — reuses `LatticeRng.IN_SYSTEM_THREAD` to detect direct store writes from system bodies. Called from `spawn()`, `kill()`, `set()`, `remove()`. No false positives in `applyCommits()` (flag cleared before it runs). Test: `componentStore_directWriteFromSystemThread_throws`.
+- **§2.4 stateless lighting (reference mod):** `KtLightingSystem` in `examplemod/` — `Phase.LIGHTING`, `reads(BlockState) + writes(LightData)`. Both intra- and cross-region paths use `commit.message() + view.inbox()` (uniform model, §1.6). `BlockState` and `LightData` are `@JvmRecord` data classes. Tests: `ktLightingSystem_flatHashAcrossCoreCounts` (B-axis flat hash via RegionCoordinator) + `ktLightingSystem_crossRegionEquivalentToIntraRegion` (§1.6 oracle).
 
-**Tests:** lighting system flat hash at 1/N cores; cross-region light propagation behaviorally identical to intra-region (the §1.6 discipline applied to lighting).
+**Key implementation constraint discovered:** `ChunkedView.query()` returns the precomputed chunk entities (those with ALL reads ∪ writes) regardless of the queried type. Systems must ensure all processed entities carry ALL declared components; entities with only a subset will cause the system to be skipped in parallel mode.
 
 ---
 
@@ -168,9 +168,8 @@ Sessions, not calendar days — the repo works in sessions. Calendar is a rough 
 
 ## 9. Immediate next action
 
-**Milestone K — K2 (session 15).** K1 done: Kotlin 2.2.0 + interop proof, 57 tests green. Next: K2 idiomatic Kotlin API surface.
+**Milestone 4d complete.** 68 tests green. Next milestone: **Phase 5 (native worldgen) as a reference mod** per the mod-vs-engine boundary directive.
 
-**Milestone K complete.** 62 tests green. Next milestone: **4d (subsystem cleanses) or S continuation**.
+Per DECISIONS.md and the mod-vs-engine memory: Phase 5 should be a first-party reference mod (not engine-internal code). The engine provides an off-tick computation hook; the noise kernel + GPU shim live in a subproject/mod. See §6 (Phase 5 sketch) for the design. `MovementSystem` (Java) should also migrate to a Kotlin demo mod when convenient.
 
-See §8 timeline: after K, the planned order is 4d (2 sessions) → Phase 5 (3–4 sessions) → Phase 6.
-`MovementSystem` (Java engine code) should migrate to a Kotlin demo mod subproject when convenient.
+See §8 timeline: 4d done (this session) → Phase 5 (3–4 sessions) → Phase 6.
