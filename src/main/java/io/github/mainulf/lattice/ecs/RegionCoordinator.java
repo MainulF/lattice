@@ -9,6 +9,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.function.Function;
 import java.util.function.LongPredicate;
 
 /**
@@ -98,6 +99,51 @@ public final class RegionCoordinator implements AutoCloseable {
         // Without this, the new scheduler starts at tick 0, diverging from the global tick.
         newRegion.scheduler().setTickCount(src.scheduler().tickCount());
         regions.put(newRegion.id(), newRegion);
+    }
+
+    /**
+     * Re-partition entities across regions based on their spatial {@link Position} component.
+     *
+     * <p>For each entity that carries a {@link Position} component, the assigner is applied to
+     * determine the target region. Entities found in the wrong region are migrated (component
+     * data only). Pending inbox messages are <em>not</em> transferred — that is the caller's
+     * responsibility for inbox-consuming entities that migrate (use
+     * {@link Region#takePendingInbox()} / {@link Region#deliverMessages}).
+     *
+     * <p>Idempotent: if no entity is in the wrong region this is a no-op.
+     * Must be called between ticks. All region ids returned by the assigner must be registered.
+     *
+     * @param assigner pure function: {@link Position} → target region id (must be registered)
+     * @throws IllegalArgumentException if the assigner returns an unregistered region id
+     */
+    public void repartitionByPosition(Function<Position, Long> assigner) {
+        record Migration(long entityId, long srcRegionId, long dstRegionId) {}
+        List<Migration> migrations = new ArrayList<>();
+
+        for (long srcId : List.copyOf(regions.keySet())) {
+            Region src = regions.get(srcId);
+            for (long eid : src.store().entityIds()) {
+                Position pos = src.store().get(eid, Position.class);
+                if (pos == null) continue;
+                long dstId = assigner.apply(pos);
+                if (!regions.containsKey(dstId)) {
+                    throw new IllegalArgumentException(
+                        "Assigner returned unregistered region id " + dstId + " for entity " + eid);
+                }
+                if (dstId != srcId) {
+                    migrations.add(new Migration(eid, srcId, dstId));
+                }
+            }
+        }
+
+        for (Migration m : migrations) {
+            Region src = regions.get(m.srcRegionId());
+            Region dst = regions.get(m.dstRegionId());
+            List<Component> comps = src.store().allComponentsOf(m.entityId());
+            dst.store().spawn(m.entityId(), comps.toArray(new Component[0]));
+            src.store().kill(m.entityId());
+            // No tick-count sync needed: both regions already co-tick at the same tick count.
+        }
     }
 
     /**

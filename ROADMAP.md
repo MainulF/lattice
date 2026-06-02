@@ -19,7 +19,7 @@ On any conflict, the design doc wins. This file is the *forward plan*; it does n
 | 5 — Native worldgen | ⬜ not started |
 | 6 — Block cascade + redstone hook | ⬜ not started |
 
-**68 tests green** (sessions 15–16; unchanged). `DeterminismHarnessTest` 23, `EcsTest` 12, `RegionCoordinatorTest` 15, `LatticeServerTest` 6, `KotlinInteropTest` 2, `KtMovementSystemTest` 4, `KtExampleModTest` 3, `KtLightingSystemTest` 3.
+**69 tests green** (session 17). `DeterminismHarnessTest` 23, `EcsTest` 12, `RegionCoordinatorTest` 16, `LatticeServerTest` 6, `KotlinInteropTest` 2, `KtMovementSystemTest` 4, `KtExampleModTest` 3, `KtLightingSystemTest` 3.
 Peak measured speedup **3.85×** at (A=4, B=2), flat world-state hash across all configs — the thesis is demonstrated for the PoC.
 
 **The new directive (2026-06-02):** Kotlin becomes the **primary mod-development language**; Java stays fully supported. See Milestone K and `DECISIONS.md` 2026-06-02.
@@ -117,7 +117,8 @@ There are two layers, and only one moves:
 - **4b.1 — Atomicity:** split/merge happens only at a phase/commit boundary; no system ever observes a half-split world.
 - **4b.2 — Pure assignment:** post-split entity→region mapping is a pure function of position / stable id, never thread arrival.
 - **4b.3 — RNG keying audit (the subtle trap) ✅ DONE:** Entity-scoped streams (`forEntity`) key on `entityId` only — no regionId, split-invariant by construction. The real gap was that a new scheduler after a split starts at `tickCount=0` instead of the global tick, causing stream divergence at tick K. Fixed: `splitRegion` now calls `newRegion.scheduler().setTickCount(src.scheduler().tickCount())`. Locked in by `split4b3_rngPerEntity_hashFlatAcrossSplitNeverSplitAndStatic` (3-way flat hash: never-split / split-at-K / static-two-region, 55 tests green). No region-scoped RNG exists in the engine; `LatticeRng` javadoc documents the constraint to prevent future regression.
-- **4b.4 — Folia invariant:** a ticking region may not grow; may not begin ticking adjacent to another ticking region; adjacent regions are forced to merge; own a buffer of chunks beyond the perimeter.
+- **4b.4(a) — Spatial region model ✅ DONE (session 17):** `RegionCoordinator.repartitionByPosition(Function<Position,Long> assigner)` — scans all entities with `Position`, migrates any in the wrong region (component data only; inbox transfer is caller's responsibility). Oracle test: `spatial4b4_repartitionByPosition_hashFlatAcrossAllConfigs` — 3-way flat hash (never-repartitioned / repartitioned-with-inbox-transfer / static-final). Discriminating stranding failure confirmed: removing inbox transfer → hash diverges at tick 5. `entityId % N` still used in `LatticeServer.regionFor()`; replacing with spatial routing in the live path is ecosystem-cut work.
+- **4b.4(b) — Folia adjacency invariant:** a ticking region may not grow; may not begin ticking adjacent to another ticking region; adjacent regions are forced to merge; own a buffer of chunks beyond the perimeter. **Deferred to Phase-6 pre-work** — this protects shared mutable chunk *block* state that doesn't exist until the Phase 6 block cascade.
 
 **Tests:** the 4b.0 oracle + property tests for each invariant + harness at N cores. Flat hash through a split and a merge is the exit gate.
 
@@ -178,13 +179,12 @@ sharding with no spatial notion (4b.4). The next two milestones close that gap.
 
 | Window | Milestone | Sessions | Confidence |
 |---|---|---|---|
-| **now → +2/3** | **S-complete — real chunks/entities through regions + `GlobalTickThread` + `close()`** | 2–3 | Medium |
-| +2/3 → +7/8 | **4b.4 — spatial split/merge** (Folia adjacency invariant; replaces `entityId % N` with a spatial region model) | 3–5 | **Low (hardest invariant — high variance)** |
-| +7/8 → +10/11 | **Ecosystem cut** — extract `MovementSystem` → demo mod; reference-mod bundle; porting toolkit (Tension #3) | 2–3 | Medium |
-| +10/11 → +14/15 | 5 — Native worldgen *(first-party reference mod; engine ships only the FFM off-tick hook)* | 3–4 | Medium |
-| +14/15 → +19+ | 6 — Block cascade + redstone hook | 4+ | Low (scoped honestly) |
+| **now** | **Ecosystem cut** — extract `MovementSystem` → demo mod; port `LatticeServer.regionFor()` to spatial assigner; reference-mod bundle; porting toolkit (Tension #3) | 2–3 | Medium |
+| +2/3 → +4/5 | **GlobalTickThread** — write test first (4b.0 method), then implement; lets `coordCores > 1` safely move `tickChildren` off calling thread | 1–2 | Medium |
+| +4/5 → +8/9 | 5 — Native worldgen *(first-party reference mod; engine ships only the FFM off-tick hook)* | 3–4 | Medium |
+| +8/9 → +13+ | 6 — Block cascade + redstone hook (4b.4(b) Folia adjacency is Phase-6 pre-work) | 4+ | Low (scoped honestly) |
 
-*Done and out of the timeline:* **K** (Kotlin mod API, session 14) and **4d** (cleanses, session 15).
+*Done and out of the timeline:* **K** (Kotlin mod API, session 14), **4d** (cleanses, session 15), **S-complete** (session 16), **4b.4(a)** (spatial repartition mechanism, session 17).
 
 **4b.4 is the high-variance item** — the design calls split/merge "the single hardest invariant in
 the whole design," and 4b.4 specifically needs a *spatial* region model the current `entityId % N`
@@ -197,23 +197,14 @@ previously absent from the roadmap.
 
 ## 9. Immediate next action
 
-**Milestone 4d complete.** 68 tests green. **Chosen next direction (session 16): deepen the engine**
-— close the gap between the proven synthetic-arena PoC and a real spatial multicore server, *before*
-Phase 5 worldgen accel (which advances neither the spatial-engine nor the ecosystem frontier).
+**4b.4(a) complete (session 17).** 69 tests green. `repartitionByPosition` mechanism proved outcome-neutral with discriminating §1.6 oracle test.
 
-**Next milestone — S-complete (live integration):**
-1. Drive `RegionCoordinator` over **real MC chunks + entities** (generalize the Phase-1
-   `syncFromMC`/`applyToMC` carve to N regions × N components), not just the synthetic arena.
-2. Stand up **`GlobalTickThread`** (§2.2) — player join, world save, console; owns no chunks. This
-   is the deferred piece that lets `coordCores > 1` move `tickChildren` off the calling thread
-   safely. See HANDOFF §2 "Deferred".
-3. Wire `LatticeServer.close()` (`AutoCloseable`) into the `MinecraftServer` shutdown path.
-4. **Test:** a live multi-region server run reproduces a recorded baseline hash sequence (the
-   Phase-1 replay-diff method, extended to the regionized live path).
+**Open items on the horizon (choose next):**
 
-**Then 4b.4** — replace the `entityId % N` sharding with a *spatial* region model and prove
-split/merge is outcome-neutral (write the spatial-split oracle test first, 4b.0 style).
+1. **Ecosystem cut** — extract `MovementSystem` → demo mod; reference-mod bundle; port `LatticeServer.regionFor()` to use a real spatial assigner backed by `repartitionByPosition`. This is the "a fast empty server" tension (#3 from the design doc), now unblocked by 4b.4(a).
 
-Per the boundary model (§1, `DECISIONS.md` 2026-06-02): all of the above is **engine** (layer 2,
-cleansed host). `MovementSystem` → demo mod and Phase 5 worldgen (FFM hook = engine, noise kernel +
-GPU shim = mod) come in the later **ecosystem cut** milestone. See §8 timeline.
+2. **GlobalTickThread** (deferred from S-complete) — player join, world save, console; owns no chunks. Prerequisite: write the test first (4b.0 method: prove the global/regional split is outcome-neutral before implementing it).
+
+3. **4b.4(b) Folia adjacency invariant** — deferred to Phase-6 pre-work (needs chunk block state, Phase 6 prerequisite).
+
+Per the boundary model (§1, `DECISIONS.md` 2026-06-02): ecosystem-cut work (moving policy to mods), GlobalTickThread (cleansed host), and Phase 5 worldgen (FFM hook = engine, noise kernel + GPU shim = mod) are all in different layers — sequence them by impact and readiness. See §8 timeline.

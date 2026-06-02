@@ -1,16 +1,37 @@
-# HANDOFF — Milestone S-complete: close() wiring ✅ DONE
+# HANDOFF — Milestone 4b.4(a): spatial region model ✅ DONE
 
-**Written:** 2026-06-02 (session 16)
-**Session:** Milestone S-complete — `LatticeServer.close()` wired into `MinecraftServer.stopServer()` via patch 0006; session-16 roadmap + DECISIONS.md docs committed. 68 tests green (unchanged).
+**Written:** 2026-06-02 (session 17)
+**Session:** 4b.4(a) — `RegionCoordinator.repartitionByPosition()` + spatial-split oracle test. 69 tests green (up from 68).
 **Next instance:** read `CLAUDE.md` and this file for state.
 
 ---
 
 ## 1. Where we are
 
-**Phase 0–4 PoC complete. Milestone S: ✅ COMPLETE (session 16; close() wired, live gate green). Phase 4b: 4b.0–4b.3 done, 4b.4 deferred. Milestone K: ✅ COMPLETE. Milestone 4d: ✅ COMPLETE. 68 tests green.**
+**Phase 0–4 PoC complete. Milestone S: ✅ COMPLETE. Phase 4b: 4b.0–4b.4(a) done; 4b.4(b) Folia adjacency deferred. Milestone K: ✅ COMPLETE. Milestone 4d: ✅ COMPLETE. 69 tests green.**
 
-### Session 16 (this session): Milestone S-complete
+### Session 17 (this session): Milestone 4b.4(a) — spatial region model
+
+**What was built:** position-driven repartition mechanism + spatial §1.6 oracle test.
+
+New/modified files:
+
+| Change | Detail |
+|---|---|
+| `RegionCoordinator.java` | Added `repartitionByPosition(Function<Position, Long> assigner)`. Scans all entities with a `Position` component across all registered regions; migrates any entity not in the assigner-designated region (component data only; inbox migration is the caller's responsibility). Idempotent no-op when all entities are already correctly placed. Throws `IllegalArgumentException` if assigner returns an unregistered region id. |
+| `RegionCoordinatorTest.java` | Added `spatial4b4_repartitionByPosition_hashFlatAcrossAllConfigs` oracle test + 3 helper configs (never-repartitioned, repartitioned, static-final) + `registerSpatial4b4Systems` helper. |
+
+**Scenario:** entity 1 at x=-10 (stays region 0), gravity + sender. Entity 2 starts at x=-0.5 (region 0), moves +0.15/tick, crosses x=0 around tick 4 and migrates to region 1. Three configs (never / repartitioned / static-final) produce bit-identical 40-tick hashes.
+
+**Discriminating failure confirmed via fail-first:** removing the `r1.deliverMessages(r0.takePendingInbox())` line from the repartitioned config causes hash divergence at tick 5 (entity 2 misses the message staged in the crossing tick — the §1.6 stranding case). This confirms the test is non-vacuous.
+
+**Scope note (important):** this is 4b.4(a) — the *spatial assignment and repartition mechanism*. It is **NOT** 4b.4 complete. The Folia adjacency/buffer-chunk invariant (4b.4(b)) — "a ticking region may not grow; may not begin ticking adjacent to another" — is deferred to Phase-6 pre-work. That invariant protects shared mutable chunk *block* state which doesn't exist until the Phase 6 block cascade. HANDOFF §4 open items updated accordingly.
+
+**`entityId % N` is still used in `LatticeServer.regionFor()`** — replacing it with position-based routing in the live server integration (patch path) is the next layer, deferred to the ecosystem-cut milestone when a real chunk-coord spatial model drives the production assignment.
+
+**Next milestone:** 4b.4(b) or ecosystem-cut or GlobalTickThread — see ROADMAP §9.
+
+### Session 16 (previous): Milestone S-complete
 
 **S was ~90% done from session 13.** The live gate (4 regions / 4 schedCores / 100 ticks bit-identical to `run/baseline-hash.log`) was already green. Remaining item: wire `LatticeServer.close()` into the server shutdown path.
 
@@ -157,7 +178,8 @@ This is correct when all inbox-consuming entities moved. If the source region ha
 | 4b.1 — Atomicity (split only between ticks) | ✅ By contract (method doc) |
 | 4b.2 — Pure assignment (`LongPredicate` on stable entity id) | ✅ By design |
 | 4b.3 — Region-scoped RNG keying audit under split | ✅ Done (tick-count sync + `split4b3_rngPerEntity_hashFlatAcrossSplitNeverSplitAndStatic`) |
-| 4b.4 — Folia spatial adjacency / buffer-chunk invariant | ❌ Deferred (spatial mechanics, entityId % N model has no spatial notion yet) |
+| 4b.4(a) — Spatial repartition mechanism | ✅ Done (session 17; `repartitionByPosition` + `spatial4b4_repartitionByPosition_hashFlatAcrossAllConfigs` oracle; `entityId % N` still in `LatticeServer.regionFor()` — spatial routing in live path is ecosystem-cut work) |
+| 4b.4(b) — Folia adjacency / buffer-chunk invariant | ❌ Deferred to Phase-6 pre-work (needs chunk block state) |
 | `GlobalTickThread` separation | ❌ Deferred (same as previous) |
 
 ---

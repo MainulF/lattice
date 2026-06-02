@@ -5,6 +5,7 @@ import org.junit.jupiter.api.Test;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.function.Function;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -1075,6 +1076,214 @@ class RegionCoordinatorTest {
         // Liveness: the wander values must have changed from the initial 0.0
         assertNotEquals(0L, Double.doubleToRawLongBits(neverSplit[ticks - 1]),
             "4b.3 liveness: wander values must be non-zero after " + ticks + " ticks");
+    }
+
+    // ── 11. 4b.4(a) spatial repartition oracle ────────────────────────────────
+
+    /**
+     * 4b.4(a) oracle — position-driven spatial region model.
+     *
+     * <p>Replaces {@code entityId % N} sharding with a position-based region assigner.
+     * Three configs must produce bit-identical per-tick world-state hashes, proving that
+     * position-driven repartition is outcome-neutral (§1.6):
+     *
+     * <ol>
+     *   <li><b>Never-repartitioned:</b> both entities in region 0 throughout. Entity 1
+     *       self-messages region 0.</li>
+     *   <li><b>Spatially repartitioned:</b> entity 1 fixed in region 0 (x=-10, never
+     *       crosses). Entity 2 starts in region 0 (x=-0.5) and moves rightward at +0.15/tick;
+     *       {@link RegionCoordinator#repartitionByPosition} is called after every tick with
+     *       assigner {@code pos.x() >= 0 → 1L, else → 0L}. When entity 2 crosses x=0 and
+     *       migrates, the caller transfers region 0's pending inbox to region 1 and updates
+     *       the sender's target to 1L. Without inbox transfer, entity 2 misses the message
+     *       staged in the crossing tick — the discriminating stranding failure (§1.6).</li>
+     *   <li><b>Static final:</b> entity 2 starts in region 1 from tick 0. Entity 1 always
+     *       targets region 1.</li>
+     * </ol>
+     *
+     * <p>Entity 2's position crosses x=0 around tick 4 (x = -0.5 + 4×0.15 = 0.10).
+     * Liveness: entity 2's Velocity.dy must equal -0.04*(ticks-1) by the last tick
+     * (all messages delivered). Tick-by-tick hash must be flat across all three configs.
+     */
+    @Test
+    void spatial4b4_repartitionByPosition_hashFlatAcrossAllConfigs() {
+        int ticks = 40;
+        Function<Position, Long> assigner = pos -> pos.x() >= 0.0 ? 1L : 0L;
+
+        double[] finalVyOut = {Double.NaN};
+        long[] neverRepartitioned = runSpatial4b4NeverRepartitioned(ticks, finalVyOut);
+        long[] repartitioned      = runSpatial4b4Repartitioned(ticks, assigner);
+        long[] staticFinal        = runSpatial4b4StaticFinal(ticks);
+
+        // Liveness: entity 2 must have received all messages from entity 1.
+        double expectedVy = -0.04 * (ticks - 1);
+        assertEquals(expectedVy, finalVyOut[0], 1e-12,
+            "4b.4 liveness: entity 2 must have received gravity velocity by tick " + ticks);
+
+        for (int t = 0; t < ticks; t++) {
+            long nr = neverRepartitioned[t], rp = repartitioned[t], sf = staticFinal[t];
+            if (nr != rp || nr != sf) {
+                throw new AssertionError(String.format(
+                    "4b.4(a) spatial repartition hash mismatch at tick %d: " +
+                    "never=%016x  repartitioned=%016x  static=%016x",
+                    t + 1, nr, rp, sf));
+            }
+        }
+    }
+
+    /**
+     * Config 1: never-repartitioned. Both entities in region 0 throughout.
+     * Entity 1 self-messages region 0; entity 2 moves rightward but stays in region 0.
+     * Captures entity 2's final Velocity.dy in {@code finalVyOut[0]} for liveness check.
+     */
+    private long[] runSpatial4b4NeverRepartitioned(int ticks, double[] finalVyOut) {
+        ComponentStore store0 = new ComponentStore();
+        store0.spawn(1L, new Position(-10, 0, 0), new Velocity(0, 0, 0));
+        store0.spawn(2L, new Position(-0.5, 0, 0), new Velocity(0.15, 0, 0));
+        long[] log = new long[ticks];
+
+        try (RegionCoordinator coord = new RegionCoordinator()) {
+            Region r0 = new Region(0L, store0, new PhaseScheduler(store0));
+            coord.addRegion(r0);
+            registerSpatial4b4Systems(r0.scheduler(), true, true, 0L);
+
+            for (int t = 0; t < ticks; t++) {
+                coord.tick();
+                log[t] = WorldStateHasher.hash(List.of(store0), Position.class, Velocity.class);
+            }
+        }
+        Velocity v2 = store0.get(2L, Velocity.class);
+        finalVyOut[0] = (v2 != null) ? v2.dy() : Double.NaN;
+        return log;
+    }
+
+    /**
+     * Config 2: spatially repartitioned. Entity 1 stays in region 0 (x=-10, never crosses).
+     * Entity 2 starts in region 0 (x=-0.5), moves rightward at +0.15/tick.
+     * {@link RegionCoordinator#repartitionByPosition} is called after every tick.
+     * When entity 2 migrates (x crosses 0), the pending inbox is transferred to region 1
+     * and the sender target is updated to 1L.
+     */
+    private long[] runSpatial4b4Repartitioned(int ticks, Function<Position, Long> assigner) {
+        ComponentStore store0 = new ComponentStore();
+        store0.spawn(1L, new Position(-10, 0, 0), new Velocity(0, 0, 0));
+        store0.spawn(2L, new Position(-0.5, 0, 0), new Velocity(0.15, 0, 0));
+        ComponentStore store1 = new ComponentStore();
+        long[] targetRegion = {0L};
+        long[] log = new long[ticks];
+
+        try (RegionCoordinator coord = new RegionCoordinator()) {
+            Region r0 = new Region(0L, store0, new PhaseScheduler(store0));
+            Region r1 = new Region(1L, store1, new PhaseScheduler(store1));
+            coord.addRegion(r0);
+            coord.addRegion(r1);
+
+            // Entity 1: gravity + sender (targets targetRegion, updated when entity 2 migrates)
+            r0.scheduler().register("gravity", (view, commit) -> {
+                Velocity v = view.get(1L, Velocity.class);
+                if (v != null) commit.set(1L, new Velocity(v.dx(), v.dy() - 0.04, v.dz()));
+            }, Access.OPAQUE, Phase.AI, 0);
+            r0.scheduler().register("sender", (view, commit) -> {
+                Velocity v = view.get(1L, Velocity.class);
+                if (v != null) commit.message(targetRegion[0], v.dy());
+            }, Access.OPAQUE, Phase.COLLISION, 0);
+
+            // Entity 2: registered on BOTH regions so it works before and after migration.
+            // Mover increments Position.x by 0.15 per tick. Receiver updates Velocity.dy
+            // when a message arrives (keeps Velocity.dx = 0.15).
+            for (Region r : new Region[]{r0, r1}) {
+                r.scheduler().register("mover", (view, commit) -> {
+                    Position p = view.get(2L, Position.class);
+                    if (p != null) commit.set(2L, new Position(p.x() + 0.15, p.y(), p.z()));
+                }, Access.OPAQUE, Phase.MOVEMENT, 0);
+                r.scheduler().register("receiver", (view, commit) -> {
+                    List<Object> msgs = view.inbox();
+                    if (!msgs.isEmpty())
+                        commit.set(2L, new Velocity(0.15, (double) msgs.get(0), 0));
+                }, Access.OPAQUE, Phase.BLOCK_FX, 0);
+            }
+
+            for (int t = 0; t < ticks; t++) {
+                coord.tick();
+
+                // Position-driven repartition: detect if entity 2 needs to migrate.
+                boolean wasInR0 = (store0.get(2L, Position.class) != null);
+                coord.repartitionByPosition(assigner);
+                boolean isNowInR1 = (store1.get(2L, Position.class) != null);
+
+                if (wasInR0 && isNowInR1) {
+                    // Entity 2 crossed x=0 and migrated: transfer the pending inbox so the
+                    // message staged this tick (addressed to region 0) reaches entity 2 in
+                    // region 1 next tick. Without transfer, entity 2 misses one message —
+                    // the stranding divergence (confirmed via §1.6 analysis).
+                    r1.deliverMessages(r0.takePendingInbox());
+                    targetRegion[0] = 1L;
+                }
+
+                log[t] = WorldStateHasher.hash(
+                    List.of(store0, store1), Position.class, Velocity.class);
+            }
+        }
+        return log;
+    }
+
+    /**
+     * Config 3: static final. Entity 2 starts in region 1 from tick 0. Entity 1 always
+     * targets region 1.
+     */
+    private long[] runSpatial4b4StaticFinal(int ticks) {
+        ComponentStore store0 = new ComponentStore();
+        store0.spawn(1L, new Position(-10, 0, 0), new Velocity(0, 0, 0));
+        ComponentStore store1 = new ComponentStore();
+        store1.spawn(2L, new Position(-0.5, 0, 0), new Velocity(0.15, 0, 0));
+        long[] log = new long[ticks];
+
+        try (RegionCoordinator coord = new RegionCoordinator()) {
+            Region r0 = new Region(0L, store0, new PhaseScheduler(store0));
+            Region r1 = new Region(1L, store1, new PhaseScheduler(store1));
+            coord.addRegion(r0);
+            coord.addRegion(r1);
+            registerSpatial4b4Systems(r0.scheduler(), true, false, 1L);
+            registerSpatial4b4Systems(r1.scheduler(), false, true, 1L);
+
+            for (int t = 0; t < ticks; t++) {
+                coord.tick();
+                log[t] = WorldStateHasher.hash(
+                    List.of(store0, store1), Position.class, Velocity.class);
+            }
+        }
+        return log;
+    }
+
+    /**
+     * Register systems for the spatial 4b.4 oracle scenario.
+     * If {@code hasSender}: gravity (Phase.AI) + sender (Phase.COLLISION) for entity 1,
+     * targeting {@code senderTarget}.
+     * If {@code hasEntity2}: mover (Phase.MOVEMENT) + receiver (Phase.BLOCK_FX) for entity 2.
+     */
+    private void registerSpatial4b4Systems(PhaseScheduler sched, boolean hasSender,
+                                            boolean hasEntity2, long senderTarget) {
+        if (hasSender) {
+            sched.register("gravity", (view, commit) -> {
+                Velocity v = view.get(1L, Velocity.class);
+                if (v != null) commit.set(1L, new Velocity(v.dx(), v.dy() - 0.04, v.dz()));
+            }, Access.OPAQUE, Phase.AI, 0);
+            sched.register("sender", (view, commit) -> {
+                Velocity v = view.get(1L, Velocity.class);
+                if (v != null) commit.message(senderTarget, v.dy());
+            }, Access.OPAQUE, Phase.COLLISION, 0);
+        }
+        if (hasEntity2) {
+            sched.register("mover", (view, commit) -> {
+                Position p = view.get(2L, Position.class);
+                if (p != null) commit.set(2L, new Position(p.x() + 0.15, p.y(), p.z()));
+            }, Access.OPAQUE, Phase.MOVEMENT, 0);
+            sched.register("receiver", (view, commit) -> {
+                List<Object> msgs = view.inbox();
+                if (!msgs.isEmpty())
+                    commit.set(2L, new Velocity(0.15, (double) msgs.get(0), 0));
+            }, Access.OPAQUE, Phase.BLOCK_FX, 0);
+        }
     }
 
     /**
