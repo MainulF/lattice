@@ -1,12 +1,59 @@
-# HANDOFF — Milestone S: multi-region coordinator wired into live server
+# HANDOFF — Phase 4b: splitRegion + §1.6 split oracle
 
-**Written:** 2026-06-02 (session 10 update)
-**Session:** Milestone S (live server integration): LatticeServer redesign + multi-region wiring, 51 tests green
+**Written:** 2026-06-02 (session 11 update)
+**Session:** Phase 4b entry — `splitRegion` + two §1.6 split oracles, 54 tests green
 **Next instance:** read `CLAUDE.md` and this file for state.
 
 ---
 
 ## 1. Where we are
+
+**Phase 0–4 PoC complete. Milestone S core done. Phase 4b started: `splitRegion` implemented and §1.6 split oracle green. 4b.3/4b.4/GlobalTickThread still remain.**
+
+### Session 11 (this session): Phase 4b entry
+
+New source/test files:
+
+| Change | Detail |
+|---|---|
+| `ComponentStore.allComponentsOf(long entity)` | Returns all component values for an entity as `List<Component>`. Used by `splitRegion` for data migration. |
+| `Region.takePendingInbox()` | Returns and clears the pending inbox. Lets callers transfer stranded messages when inbox-consuming entities migrate. |
+| `RegionCoordinator.splitRegion(long srcId, Region newRegion, LongPredicate movesToNew)` | Migrates entities matching the predicate (component data) from `srcId` to `newRegion`, then registers `newRegion`. Must be called between ticks. Does NOT transfer inbox automatically — caller's responsibility (see below). |
+
+Three new tests (+3, `RegionCoordinatorTest` now has 14 tests):
+
+| Test | What it proves |
+|---|---|
+| `splitRegion_migratesEntityDataAndDeregistersFromSource` | Direct: entity in new store with original values; absent from old store; non-matching entity stays; region tickable after split. |
+| `split4b_senderMigrates_hashFlatAcrossNeverSplitAndStaticTwoRegion` | §1.6 gap-free case: sender migrates, message target (entity 2's region) unchanged. Flat hash. |
+| `split4b_receiverMigrates_hashFlatAcrossNeverSplitAndStaticTwoRegion` | **Headline 4b.0 oracle.** Receiver migrates mid-scene. Fails without inbox transfer (confirmed via fail-first run — hash diverges at tick K+1 when last self-message strands in old region). Passes when caller explicitly does `r1.deliverMessages(r0.takePendingInbox())` after the split. This is the §1.6 "fight straddles a split" invariant, now tested. |
+
+### Important: inbox migration is caller's responsibility
+
+`splitRegion` transfers only entity component data. If the migrating entities are inbox consumers (i.e., they read `view.inbox()`), the caller must also transfer the pending inbox:
+
+```java
+coord.splitRegion(0L, r1, eid -> eid == 2L);          // migrate entity 2
+r1.deliverMessages(r0.takePendingInbox());             // transfer stranded inbox
+targetRegion[0] = 1L;                                  // update sender's target
+```
+
+This is correct when all inbox-consuming entities moved. If the source region has a mix of migrating and non-migrating inbox consumers, inbox migration is non-trivial (messages are region-addressed, not entity-addressed). Phase 4b.4 / GlobalTickThread work may need to revisit this.
+
+### 4b open items
+
+| Item | Status |
+|---|---|
+| 4b.0 — Oracle test (split = never-split = static) | ✅ Done (receiver-migration + sender-migration) |
+| 4b.1 — Atomicity (split only between ticks) | ✅ By contract (method doc) |
+| 4b.2 — Pure assignment (`LongPredicate` on stable entity id) | ✅ By design |
+| 4b.3 — Region-scoped RNG keying audit under split | ❌ Not exercised (no RNG in oracle systems) |
+| 4b.4 — Folia spatial adjacency / buffer-chunk invariant | ❌ Deferred (spatial mechanics, entityId % N model has no spatial notion yet) |
+| `GlobalTickThread` separation | ❌ Deferred (same as previous) |
+
+---
+
+## 2. What Phase 4b still needs
 
 **Phase 0–4 PoC complete. Milestone S (live server integration): core done; GlobalTickThread + close() deferred. Phase 4b (dynamic split/merge) remains.**
 
