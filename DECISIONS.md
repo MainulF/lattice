@@ -4,6 +4,49 @@ Lightweight ADR log. Append a dated entry for every pinned choice.
 
 ---
 
+## 2026-06-02 — Engine boundary: mechanism-vs-policy, not API-vs-implementation (3-layer model)
+
+**Refines and supersedes the imprecise "loader = API only" framing.** The earlier directive
+(recorded in the `mod-vs-engine-boundary` memory) said "chunk management → mod." That conflated
+two different things under one word and is corrected here. The dividing line between engine and
+mod is **mechanism vs. policy**, not API vs. implementation.
+
+- **Mechanism → engine.** The machinery that makes data races *unrepresentable* is a property of
+  the shared substrate; a mod physically cannot own a thread-safety contract. Design §2's whole
+  method is "remove shared mutable state *from the host*" — only the engine can do that. So the
+  §2 cleanses are unavoidably engine work, even though they are not "pure API."
+- **Policy → mod.** Specific game behavior running *on top of* the contract, verifiable by
+  replay-diff (each annotation a pure optimisation per §3.3).
+
+### Three layers
+
+1. **Kernel (pure mechanism):** ECS (`Component`/`ComponentStore`), `PhaseScheduler`, `Commit`/
+   `CommitBuffer`, `Region`/`RegionCoordinator`, `LatticeRng`, `WorldStateHasher`,
+   `DeterminismHarness`. No game knowledge.
+2. **Cleansed host (the host made thread-safe — §2):** de-godded `Level` → per-region world-views,
+   region-owned chunk storage (`PalettedContainer`), entity SoA columns, the stateless-lighting
+   *substrate* (phase + cross-region deferral path), region-owned scheduled-tick queues,
+   `GlobalTickThread`, immutable registries, the cross-region message bus, the FFM off-tick hook.
+   This is **engine** — host-specific, not pure mechanism, but still the engine.
+3. **Reference mods (policy):** gravity/movement/collision/AI, lighting *propagation logic*,
+   redstone behavior, the worldgen noise kernel + GPU shim.
+
+### The one genuine reclassification
+
+- **Chunk *ownership* / region assignment / split-merge *mechanism* / tick coordination = engine**
+  (axis-A infrastructure = `RegionCoordinator`). This is consistent with "region infrastructure =
+  engine" already in the boundary memory.
+- **Chunk *content* / worldgen / GPU processing = mod** (already settled: ROADMAP §6/§9, Phase 5
+  ships as a reference mod).
+- The split-merge **trigger policy** (density thresholds, *when* to split) is a **mod-facing hook**
+  — same pattern as the §2.5 redstone partition hook. Mechanism in engine, policy hookable.
+
+Already de-facto true before this entry: the SoA storage substrate (§2.3) is engine; only entity
+*behavior* (`MovementSystem`) migrates to a mod. GPU-as-mod was already recorded. **No determinism
+contract weakens; nothing in the design doc is contradicted.** Confirmed with user 2026-06-02.
+
+---
+
 ## 2026-06-02 — Milestone K actual toolchain: Kotlin 2.2.0, jvmTarget=JVM_24
 
 **Supersedes the pin in the 2026-06-02 Kotlin decision below.** That entry specified Kotlin

@@ -25,6 +25,24 @@ Peak measured speedup **3.85×** at (A=4, B=2), flat world-state hash across all
 **The new directive (2026-06-02):** Kotlin becomes the **primary mod-development language**; Java stays fully supported. See Milestone K and `DECISIONS.md` 2026-06-02.
 **Kotlin status: on standby.** Kotlin work is deferred until engine milestones stabilize. Do not drop the project bytecode target or add the Kotlin plugin until Milestone K is activated. See §2.
 
+### Engine boundary — mechanism vs policy (the 3-layer model) *(pinned 2026-06-02, session 16)*
+
+The engine/mod line is **mechanism vs. policy**, not API-vs-implementation. A mod cannot own a
+thread-safety contract — that is a property of the shared substrate, and §2's method is "remove
+shared mutable state *from the host*." So the §2 cleanses are engine work even though they are not
+"pure API." Full rationale: `DECISIONS.md` 2026-06-02 "Engine boundary: mechanism-vs-policy".
+
+| Layer | What | Where |
+|---|---|---|
+| **1. Kernel** (pure mechanism) | ECS, `PhaseScheduler`, `Commit`, `Region`/`RegionCoordinator`, `LatticeRng`, `WorldStateHasher`, `DeterminismHarness` | engine |
+| **2. Cleansed host** (host made thread-safe, §2) | de-godded `Level`→per-region views, region-owned chunk storage, entity SoA columns, stateless-lighting *substrate*, scheduled-tick queues, `GlobalTickThread`, immutable registries, cross-region message bus, FFM off-tick hook, `LatticeServer` seam | engine |
+| **3. Reference mods** (policy) | gravity/movement/collision/AI, lighting *propagation logic*, redstone, worldgen noise kernel + GPU shim | mod |
+
+**Reclassification (vs. the earlier "API only" framing):** chunk **ownership / region assignment /
+split-merge mechanism** = engine (axis-A infra). Chunk **content / worldgen / GPU** = mod. The
+split-merge **trigger policy** (density thresholds, *when* to split) = a mod-facing hook, like the
+§2.5 redstone partition hook. This supersedes the imprecise "chunk management → mod" note.
+
 ---
 
 ## 1. The one architectural decision this plan adds
@@ -153,23 +171,49 @@ The `DeterminismHarness` is the gate at **every** milestone — green means "thi
 
 Sessions, not calendar days — the repo works in sessions. Calendar is a rough guide assuming ~1 session/day cadence.
 
+**Chosen direction (2026-06-02, session 16): deepen the engine.** Turn the proven synthetic-arena
+PoC into a real spatial multicore server before attacking ecosystem risk — mods need a real server
+to run in either way. K and 4d are already complete; the live thesis is proven on `entityId % N`
+sharding with no spatial notion (4b.4). The next two milestones close that gap.
+
 | Window | Milestone | Sessions | Confidence |
 |---|---|---|---|
-| **now → +2/3** | **S — Live server integration** | 2–3 | Medium |
-| +2/3 → +7/8 | **4b — Dynamic split/merge** | 3–5 | **Low (hardest invariant — high variance)** |
-| +7/8 → +10/11 | **K — Kotlin mod API** *(activate here)* | 3 | High (no engine changes) |
-| +10/11 → +12/13 | 4d — Cleanses | 2 | Medium |
-| +12/13 → +16/17 | 5 — Native worldgen | 3–4 | Medium |
-| +16/17 → +21+ | 6 — Block cascade + redstone hook | 4+ | Low (scoped honestly) |
+| **now → +2/3** | **S-complete — real chunks/entities through regions + `GlobalTickThread` + `close()`** | 2–3 | Medium |
+| +2/3 → +7/8 | **4b.4 — spatial split/merge** (Folia adjacency invariant; replaces `entityId % N` with a spatial region model) | 3–5 | **Low (hardest invariant — high variance)** |
+| +7/8 → +10/11 | **Ecosystem cut** — extract `MovementSystem` → demo mod; reference-mod bundle; porting toolkit (Tension #3) | 2–3 | Medium |
+| +10/11 → +14/15 | 5 — Native worldgen *(first-party reference mod; engine ships only the FFM off-tick hook)* | 3–4 | Medium |
+| +14/15 → +19+ | 6 — Block cascade + redstone hook | 4+ | Low (scoped honestly) |
 
-**4b is the high-variance item** — the design itself calls it "the single hardest invariant in the whole design." Treat its estimate as a placeholder, not a commitment; the 4b.0 oracle test will reveal the true difficulty early.
+*Done and out of the timeline:* **K** (Kotlin mod API, session 14) and **4d** (cleanses, session 15).
+
+**4b.4 is the high-variance item** — the design calls split/merge "the single hardest invariant in
+the whole design," and 4b.4 specifically needs a *spatial* region model the current `entityId % N`
+PoC lacks. Treat the estimate as a placeholder; write the spatial-split oracle test first (the 4b.0
+method) so difficulty surfaces early. **The "ecosystem cut" is the design's own Tension #3** ("a
+multicore engine with no mods is a very fast empty server") promoted to a named milestone — it was
+previously absent from the roadmap.
 
 ---
 
 ## 9. Immediate next action
 
-**Milestone 4d complete.** 68 tests green. Next milestone: **Phase 5 (native worldgen) as a reference mod** per the mod-vs-engine boundary directive.
+**Milestone 4d complete.** 68 tests green. **Chosen next direction (session 16): deepen the engine**
+— close the gap between the proven synthetic-arena PoC and a real spatial multicore server, *before*
+Phase 5 worldgen accel (which advances neither the spatial-engine nor the ecosystem frontier).
 
-Per DECISIONS.md and the mod-vs-engine memory: Phase 5 should be a first-party reference mod (not engine-internal code). The engine provides an off-tick computation hook; the noise kernel + GPU shim live in a subproject/mod. See §6 (Phase 5 sketch) for the design. `MovementSystem` (Java) should also migrate to a Kotlin demo mod when convenient.
+**Next milestone — S-complete (live integration):**
+1. Drive `RegionCoordinator` over **real MC chunks + entities** (generalize the Phase-1
+   `syncFromMC`/`applyToMC` carve to N regions × N components), not just the synthetic arena.
+2. Stand up **`GlobalTickThread`** (§2.2) — player join, world save, console; owns no chunks. This
+   is the deferred piece that lets `coordCores > 1` move `tickChildren` off the calling thread
+   safely. See HANDOFF §2 "Deferred".
+3. Wire `LatticeServer.close()` (`AutoCloseable`) into the `MinecraftServer` shutdown path.
+4. **Test:** a live multi-region server run reproduces a recorded baseline hash sequence (the
+   Phase-1 replay-diff method, extended to the regionized live path).
 
-See §8 timeline: 4d done (this session) → Phase 5 (3–4 sessions) → Phase 6.
+**Then 4b.4** — replace the `entityId % N` sharding with a *spatial* region model and prove
+split/merge is outcome-neutral (write the spatial-split oracle test first, 4b.0 style).
+
+Per the boundary model (§1, `DECISIONS.md` 2026-06-02): all of the above is **engine** (layer 2,
+cleansed host). `MovementSystem` → demo mod and Phase 5 worldgen (FFM hook = engine, noise kernel +
+GPU shim = mod) come in the later **ecosystem cut** milestone. See §8 timeline.

@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mainul Fahad <mfahad70@stuy.edu>
+Date: Tue, 2 Jun 2026 18:14:28 -0400
+Subject: [PATCH] Milestone S-complete: wire LatticeServer.close() into
+ MinecraftServer.stopServer()
+
+LatticeServer implements AutoCloseable; close() shuts down the RegionCoordinator
+thread pool and all region schedulers. Wire it into stopServer() so the pools are
+cleanly shut down when the server halts (before connection/world teardown).
+
+Co-Authored-By: Claude Sonnet 4.6 <noreply@anthropic.com>
+
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index 1bb5bba080d41031b36aca8c3760692b7eb22d1c..a9b98713b7b7bb08f2f7cfa09da3aae74104b3f9 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -658,6 +658,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         }
+ 
+         LOGGER.info("Stopping server");
++        this.lattice.close();
+         this.getConnection().stop();
+         this.isSaving = true;
+         if (this.playerList != null) {
