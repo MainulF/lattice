@@ -9,6 +9,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.function.LongPredicate;
 
 /**
  * Coordinates ticking of multiple {@link Region}s and routes cross-region messages.
@@ -59,6 +60,41 @@ public final class RegionCoordinator implements AutoCloseable {
             throw new IllegalArgumentException("Duplicate region id: " + region.id());
         }
         regions.put(region.id(), region);
+    }
+
+    /**
+     * Split region {@code srcId}: move entities matching {@code movesToNew} into
+     * {@code newRegion}, then register {@code newRegion} with this coordinator.
+     *
+     * <p>Must be called between ticks (not during {@link #tick()}). Component data
+     * is copied atomically at the call site. {@code newRegion}'s scheduler must be
+     * pre-configured with the appropriate systems before calling this method.
+     *
+     * <p>Entity component data is transferred via {@link ComponentStore#allComponentsOf};
+     * the entity is then killed from {@code srcId}'s store. Pending inboxes are not
+     * migrated — design systems to use region-addressed {@code commit.message} so that
+     * the sender's region change does not require inbox migration (§1.6 model).
+     *
+     * @param srcId      id of the region to split
+     * @param newRegion  pre-configured Region to receive the migrated entities
+     * @param movesToNew predicate on entity id — {@code true} means the entity migrates
+     * @throws IllegalArgumentException if {@code srcId} is unknown or {@code newRegion.id()} already registered
+     */
+    public void splitRegion(long srcId, Region newRegion, LongPredicate movesToNew) {
+        Region src = regions.get(srcId);
+        if (src == null) throw new IllegalArgumentException("Unknown region id: " + srcId);
+        if (regions.containsKey(newRegion.id())) {
+            throw new IllegalArgumentException("Duplicate region id: " + newRegion.id());
+        }
+        // entityIds() returns a copy, so killing during iteration is safe.
+        for (long eid : src.store().entityIds()) {
+            if (movesToNew.test(eid)) {
+                List<Component> comps = src.store().allComponentsOf(eid);
+                newRegion.store().spawn(eid, comps.toArray(new Component[0]));
+                src.store().kill(eid);
+            }
+        }
+        regions.put(newRegion.id(), newRegion);
     }
 
     /**

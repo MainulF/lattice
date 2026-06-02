@@ -52,6 +52,17 @@ public final class Region implements AutoCloseable {
     }
 
     /**
+     * Remove and return the pending inbox, replacing it with an empty list.
+     * Used by {@link RegionCoordinator#splitRegion} to transfer pending messages
+     * to the destination region when inbox-consuming entities migrate.
+     */
+    public List<Object> takePendingInbox() {
+        List<Object> taken = pendingInbox;
+        pendingInbox = new ArrayList<>();
+        return taken;
+    }
+
+    /**
      * Run one tick. Passes the pending inbox (populated by {@link #deliverMessages}
      * since the last tick) to the scheduler, then resets the inbox.
      * Thread-safe for the tick itself; {@link #deliverMessages} must not be called

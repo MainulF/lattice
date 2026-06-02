@@ -1,7 +1,9 @@
 package io.github.mainulf.lattice.ecs;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -90,6 +92,16 @@ public final class ComponentStore {
 
     public long[] entityIds() {
         return Arrays.copyOf(entityIds, entityCount);
+    }
+
+    /** Returns all component values stored for {@code entity}, in column-insertion order. */
+    public List<Component> allComponentsOf(long entity) {
+        List<Component> result = new ArrayList<>();
+        for (ComponentColumn<?> col : columns.values()) {
+            Object val = col.get(entity);
+            if (val != null) result.add((Component) val);
+        }
+        return result;
     }
 
     public int entityCount() {
