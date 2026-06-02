@@ -1080,6 +1080,66 @@ class RegionCoordinatorTest {
 
     // ── 11. 4b.4(a) spatial repartition oracle ────────────────────────────────
 
+    // ── 11. 4b.4(a) repartitionByPosition direct tests ───────────────────────
+
+    /**
+     * Direct test for {@link RegionCoordinator#repartitionByPosition}:
+     * entity in the wrong region migrates; entity already in correct region stays put;
+     * second call is a no-op (idempotent).
+     */
+    @Test
+    void repartitionByPosition_migratesAndIsIdempotent() {
+        // entity 1 at x=-1 (→ region 0), entity 2 at x=+1 (→ region 1)
+        // Initial state: both in region 0 (entity 2 in the wrong region).
+        ComponentStore store0 = new ComponentStore();
+        store0.spawn(1L, new Position(-1, 0, 0), new Velocity(0, 0, 0));
+        store0.spawn(2L, new Position(+1, 0, 0), new Velocity(0, 0, 0));
+        ComponentStore store1 = new ComponentStore();
+        Function<Position, Long> assigner = pos -> pos.x() >= 0.0 ? 1L : 0L;
+
+        try (RegionCoordinator coord = new RegionCoordinator()) {
+            Region r0 = new Region(0L, store0, new PhaseScheduler(store0));
+            Region r1 = new Region(1L, store1, new PhaseScheduler(store1));
+            coord.addRegion(r0);
+            coord.addRegion(r1);
+
+            coord.repartitionByPosition(assigner);
+
+            // Entity 1 (x=-1 → region 0): must remain in store0
+            assertNotNull(store0.get(1L, Position.class), "entity 1 must stay in region 0");
+            assertNull(store1.get(1L, Position.class),    "entity 1 must not appear in region 1");
+
+            // Entity 2 (x=+1 → region 1): must have migrated from store0 to store1
+            assertNull(store0.get(2L, Position.class),    "entity 2 must be removed from region 0");
+            assertNotNull(store1.get(2L, Position.class), "entity 2 must be in region 1");
+            assertEquals(+1.0, store1.get(2L, Position.class).x(), 1e-12, "entity 2 position preserved");
+
+            // Second call: idempotent — nothing moves
+            coord.repartitionByPosition(assigner);
+            assertNotNull(store0.get(1L, Position.class), "idempotent: entity 1 still in region 0");
+            assertNotNull(store1.get(2L, Position.class), "idempotent: entity 2 still in region 1");
+            assertEquals(0, store1.entityIds().length == 1 ? 0 : -1, 0, // store1 has exactly 1 entity
+                "idempotent: no spurious second migration");
+
+            // Both regions must tick cleanly after repartition
+            assertDoesNotThrow(() -> coord.tick(), "coordinator must tick cleanly after repartition");
+        }
+    }
+
+    /** Assigner returning an unregistered region id throws IllegalArgumentException. */
+    @Test
+    void repartitionByPosition_unknownTargetRegion_throws() {
+        ComponentStore store = new ComponentStore();
+        store.spawn(1L, new Position(0, 0, 0));
+
+        try (RegionCoordinator coord = new RegionCoordinator()) {
+            coord.addRegion(new Region(0L, store, new PhaseScheduler(store)));
+            // Assigner returns region 99, which is not registered.
+            assertThrows(IllegalArgumentException.class,
+                () -> coord.repartitionByPosition(pos -> 99L));
+        }
+    }
+
     /**
      * 4b.4(a) oracle — position-driven spatial region model.
      *
