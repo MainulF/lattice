@@ -42,7 +42,7 @@ There are two layers, and only one moves:
 
 ---
 
-## 2. Milestone K — Kotlin mod-development API  *(active — K1 ✅, K2/K3 next)*
+## 2. Milestone K — Kotlin mod-development API  ✅ COMPLETE *(session 14, 2026-06-02)*
 
 **Status: K1 done (session 14, 2026-06-02).** Kotlin 2.2.0 is pinned (Kotlin 2.4.0 is not yet on Maven Central; update pin when it ships). jvmTarget=24 (Kotlin 2.2.0 max; see `gradle.properties` comment). Engine Java stays at 26. 57 tests green.
 
@@ -67,12 +67,12 @@ There are two layers, and only one moves:
 - ✅ `ktMovementSystem_flatHashAcrossCoreCounts()` — harness at `.at(1).at(2).at(4)`, flat.
 - ✅ `ktMovementSystem_hashIdenticalToJavaTwin()` — 50-tick log, bit-for-bit identical to Java `MovementSystem`.
 
-### K3 — Porting guide + example Kotlin mod *(1 session)*
-- A small example Kotlin mod (gravity + wander) exercising the full surface end-to-end.
-- `KOTLIN_MODDING.md`: the §3.3 enforcement gradient in Kotlin terms (opaque → declared → parallel), plus the **determinism do/don't list** (see §7 below).
-- **Tests:** example mod runs through the harness at 1/2/4 cores, flat hash.
+### K3 — Porting guide + example Kotlin mod ✅ *(session 14)*
+- ✅ `KtPhysicsWanderSystem` in `src/main/kotlin/.../examplemod/`: gravity + per-entity wander AI using `lattice.math.cos/sin` (StrictMath wrappers) + `view.rng().forEntity(id)`. Full K2 API surface exercised, including the `lattice.math` wrappers that `MovementSystem` alone cannot test.
+- ✅ `KOTLIN_MODDING.md`: quick-start, enforcement gradient (opaque→declared→parallel), API surface reference, determinism do/don't list (kotlin.math.*, coroutines, float precision, mutable references, collection iteration order), per-entity RNG guide.
+- ✅ K3 tests: `ktPhysicsWanderSystem_accessIsNonOpaque` + `ktPhysicsWanderSystem_flatHashAcrossCoreCounts` at `.at(1).at(2).at(4)`.
 
-**Milestone K exit:** Kotlin is a first-class authoring path with a green cross-language equivalence gate, a worked example, and a porting doc. Java authoring unaffected.
+**Milestone K exit: ✅ COMPLETE (session 14, 2026-06-02).** Kotlin is a first-class authoring path with green cross-language equivalence gate, worked example exercising `lattice.math.*` + RNG, and porting doc. 62 tests green. Java authoring unaffected.
 
 ---
 
@@ -170,10 +170,7 @@ Sessions, not calendar days — the repo works in sessions. Calendar is a rough 
 
 **Milestone K — K2 (session 15).** K1 done: Kotlin 2.2.0 + interop proof, 57 tests green. Next: K2 idiomatic Kotlin API surface.
 
-**Next: K3 (1 session).** K1 + K2 complete (60 tests green). K3 goals:
-- A small example Kotlin mod (gravity + wander) exercising the full K2 API surface end-to-end
-- `KOTLIN_MODDING.md`: §3.3 enforcement gradient in Kotlin terms + determinism do/don't list (see §7)
-- Tests: example mod through harness at 1/2/4 cores, flat hash
-- **Milestone K exit:** first-class Kotlin authoring path, green cross-language equivalence, worked example, porting doc
+**Milestone K complete.** 62 tests green. Next milestone: **4d (subsystem cleanses) or S continuation**.
 
-**Mod-vs-engine boundary:** `MovementSystem` should migrate to the K3 demo mod subproject. The engine is the API; game logic is a mod.
+See §8 timeline: after K, the planned order is 4d (2 sessions) → Phase 5 (3–4 sessions) → Phase 6.
+`MovementSystem` (Java engine code) should migrate to a Kotlin demo mod subproject when convenient.

@@ -1,14 +1,14 @@
-# HANDOFF — Milestone K: Kotlin mod API (K1 ✅ K2 ✅)
+# HANDOFF — Milestone K: Kotlin mod API ✅ COMPLETE
 
-**Written:** 2026-06-02 (session 14 update)
-**Session:** Milestone K — K1 + K2 complete; 60 tests green. K3 next.
+**Written:** 2026-06-02 (session 14)
+**Session:** Milestone K — K1 + K2 + K3 complete; 62 tests green.
 **Next instance:** read `CLAUDE.md` and this file for state.
 
 ---
 
 ## 1. Where we are
 
-**Phase 0–4 PoC complete. Milestone S live gate DONE. Phase 4b: 4b.0–4b.3 done, 4b.4 deferred. Milestone K: K1 ✅, K2 ✅, K3 next.**
+**Phase 0–4 PoC complete. Milestone S live gate DONE. Phase 4b: 4b.0–4b.3 done, 4b.4 deferred. Milestone K: ✅ COMPLETE (K1+K2+K3). 62 tests green.**
 
 ### Session 14 (this session): Milestone K — K1 Kotlin toolchain
 
@@ -20,11 +20,23 @@ New/modified files:
 | `gradle.properties` | Added `kotlin.jvm.target.validation.mode=warning` — Kotlin 2.2.0 does not yet support jvmTarget=26 (falls back to JVM_24), which causes a Gradle consistency check against `compileTestJava` (JVM_26). Downgraded to warning. |
 | `src/test/kotlin/.../KotlinInteropTest.kt` | K1 interop proof (2 tests): Kotlin `data class` as `Component`, Kotlin lambda as `LatticeSystem` (SAM), `Access.builder()` via `::class.java`. Both pass. |
 
-**Test counts: 60 green** (`DeterminismHarnessTest` 23, `EcsTest` 11, `RegionCoordinatorTest` 15, `KotlinInteropTest` 2, `KtMovementSystemTest` 3, `LatticeServerTest` 6).
+**Test counts: 62 green** (`DeterminismHarnessTest` 23, `EcsTest` 11, `RegionCoordinatorTest` 15, `KotlinInteropTest` 2, `KtMovementSystemTest` 3, `KtExampleModTest` 2, `LatticeServerTest` 6).
 
 **K1 exit criterion met:** Kotlin 2.2.0 compiles against the engine at existing bytecode target; 55 prior Java tests still green + 2 new Kotlin interop tests.
 
 **K2 exit criterion met:** Kotlin `MovementSystem` twin produces bit-identical per-tick hash to Java twin through `DeterminismHarness` at `.at(1).at(2).at(4)`. Non-opaque assertion confirmed. 3 new K2 gate tests.
+
+**K3 exit criterion met:** `KtPhysicsWanderSystem` example mod (gravity + wander AI with `lattice.math.sin/cos` + per-entity RNG) is non-opaque and deterministic at 1/2/4 cores (flat hash). `KOTLIN_MODDING.md` authored.
+
+### K3 files
+
+| File | What |
+|---|---|
+| `src/main/kotlin/.../examplemod/KtPhysicsWanderSystem.kt` | Full-surface example: `access {}` DSL, `view.query<P,V>()`, `view.get<P>(id)`, `view.rng().forEntity(id)`, `lattice.math.cos/sin`, `FRICTION_XZ = 0.98f.toDouble()` |
+| `src/test/kotlin/.../KtExampleModTest.kt` | Non-opaque assertion + harness at `.at(1).at(2).at(4)` (2 tests) |
+| `KOTLIN_MODDING.md` | Porting guide: quick-start, enforcement gradient, API surface, determinism do/don't list, per-entity RNG guide |
+
+**Milestone K exit: Kotlin is a first-class authoring path with a green cross-language equivalence gate, a worked example exercising `lattice.math.*` + RNG, and a porting doc.**
 
 ### K2 files
 
