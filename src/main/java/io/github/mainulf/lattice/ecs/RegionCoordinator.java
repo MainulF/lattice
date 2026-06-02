@@ -94,6 +94,9 @@ public final class RegionCoordinator implements AutoCloseable {
                 src.store().kill(eid);
             }
         }
+        // Sync tick count so per-entity RNG streams are continuous across the split.
+        // Without this, the new scheduler starts at tick 0, diverging from the global tick.
+        newRegion.scheduler().setTickCount(src.scheduler().tickCount());
         regions.put(newRegion.id(), newRegion);
     }
 

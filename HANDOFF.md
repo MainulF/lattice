@@ -1,16 +1,40 @@
-# HANDOFF — Phase 4b: splitRegion + §1.6 split oracle
+# HANDOFF — Phase 4b: RNG keying audit (4b.3 ✅)
 
-**Written:** 2026-06-02 (session 11 update)
-**Session:** Phase 4b entry — `splitRegion` + two §1.6 split oracles, 54 tests green
+**Written:** 2026-06-02 (session 12 update)
+**Session:** Phase 4b continued — 4b.3 RNG keying audit + tick-count sync fix, 55 tests green
 **Next instance:** read `CLAUDE.md` and this file for state.
 
 ---
 
 ## 1. Where we are
 
-**Phase 0–4 PoC complete. Milestone S core done. Phase 4b started: `splitRegion` implemented and §1.6 split oracle green. 4b.3/4b.4/GlobalTickThread still remain.**
+**Phase 0–4 PoC complete. Milestone S core done. Phase 4b in progress: `splitRegion` ✅, §1.6 split oracle ✅, 4b.3 RNG audit ✅. 4b.4/GlobalTickThread remain.**
 
-### Session 11 (this session): Phase 4b entry
+### Session 12 (this session): Phase 4b — 4b.3 RNG keying audit
+
+New/modified source files:
+
+| Change | Detail |
+|---|---|
+| `PhaseScheduler.setTickCount(long)` | New public method. Sets the tick counter before the first tick. Required when a scheduler starts mid-game after a split so its RNG streams use the correct global tick, not 0. |
+| `RegionCoordinator.splitRegion` | Now automatically calls `newRegion.scheduler().setTickCount(src.scheduler().tickCount())` after migrating entity data. Tick-count sync is always correct (unlike inbox migration which is caller's responsibility). |
+| `LatticeRng` javadoc | Explains why regionId is intentionally excluded from `forSystem`'s seed (§1.6 split-invariance), and documents that entity-scoped streams are split-invariant when tick count is synced. |
+
+New test (+1, `RegionCoordinatorTest` now has 15 tests):
+
+| Test | What it proves |
+|---|---|
+| `split4b3_rngPerEntity_hashFlatAcrossSplitNeverSplitAndStatic` | **4b.3 oracle.** Declared "wander" system draws `forEntity(id).random().nextDouble()` each tick. Bit-identical across never-split / split-at-K / static-two-region. Without tick-count sync, the post-split config diverges at tick K (confirmed by reading code before fix). Without regionId in the seed, all three are identical by construction. |
+
+### Important: tick-count sync is now automatic in splitRegion
+
+`splitRegion` syncs `newRegion.scheduler().setTickCount(src.scheduler().tickCount())`.
+This is always correct: the new region must start at the same tick as the source so
+per-tick RNG streams (`forSystem(worldSeed, tick, sysId)`) are continuous.
+Unlike inbox migration (caller's responsibility — depends on which entities moved),
+tick sync has no ambiguity case and is done unconditionally.
+
+### Session 11 (previous session): Phase 4b entry
 
 New source/test files:
 
@@ -47,7 +71,7 @@ This is correct when all inbox-consuming entities moved. If the source region ha
 | 4b.0 — Oracle test (split = never-split = static) | ✅ Done (receiver-migration + sender-migration) |
 | 4b.1 — Atomicity (split only between ticks) | ✅ By contract (method doc) |
 | 4b.2 — Pure assignment (`LongPredicate` on stable entity id) | ✅ By design |
-| 4b.3 — Region-scoped RNG keying audit under split | ❌ Not exercised (no RNG in oracle systems) |
+| 4b.3 — Region-scoped RNG keying audit under split | ✅ Done (tick-count sync + `split4b3_rngPerEntity_hashFlatAcrossSplitNeverSplitAndStatic`) |
 | 4b.4 — Folia spatial adjacency / buffer-chunk invariant | ❌ Deferred (spatial mechanics, entityId % N model has no spatial notion yet) |
 | `GlobalTickThread` separation | ❌ Deferred (same as previous) |
 
@@ -115,9 +139,9 @@ Deferred from Phase 3: entity-column cleanse (§2.3) and lighting cleanse (§2.4
 |---|---|
 | `DeterminismHarnessTest` | 23 |
 | `EcsTest` | 11 |
-| `RegionCoordinatorTest` | 11 |
+| `RegionCoordinatorTest` | 15 |
 | `LatticeServerTest` | 6 |
-| **Total** | **51** |
+| **Total** | **55** |
 
 ---
 

@@ -10,10 +10,22 @@ import java.util.SplittableRandom;
  * arrival order. Systems that run in parallel therefore draw from independent,
  * reproducible streams; execution order cannot change any stream's sequence.
  *
+ * <p><b>regionId is intentionally excluded from the key (§1.6 / 4b.3).</b>
+ * Design §1.4 lists the key as {@code (worldSeed, regionId|entityId, tick, systemId)},
+ * where the {@code |} is a scope-dependent OR — you use regionId for region-scoped
+ * streams or entityId for entity-scoped ones. The current implementation uses only the
+ * entity-scoped form. Including regionId in the per-system root would make a stream
+ * diverge exactly when an entity migrates to a new region on a split — violating §1.6.
+ * <b>Do not add regionId to {@code forSystem}'s seed.</b>
+ * Region-scoped streams that key on regionId are forbidden in the deterministic tick
+ * path; if you need one, document the split-invariance constraint explicitly.
+ *
  * <p>Per-entity child streams: {@link #forEntity(long)} derives a child {@code LatticeRng}
  * from the per-system root, keyed by entity ID, without consuming the root's state.
- * Systems that iterate {@link View#query} (which returns IDs in sorted ascending order)
- * always encounter the same entity sequence, making per-entity draws reproducible.
+ * These streams are <em>split-invariant</em>: a region split changes which scheduler runs
+ * the entity but not the stream's seed, provided the new scheduler's tick count is
+ * initialized to the source region's tick count (see {@link PhaseScheduler#setTickCount}).
+ * {@link io.github.mainulf.lattice.ecs.RegionCoordinator#splitRegion} does this automatically.
  *
  * <p>Dev-mode detector: {@link #IN_SYSTEM_THREAD} is set by the scheduler while any
  * system is executing. Call {@link #assertNotInSystemThread()} at the entry of any

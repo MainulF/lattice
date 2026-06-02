@@ -118,6 +118,19 @@ public final class PhaseScheduler implements AutoCloseable {
         this.worldSeed = seed;
     }
 
+    /**
+     * Set the starting tick counter. Call this when a scheduler begins life mid-game
+     * (e.g. after {@link RegionCoordinator#splitRegion}) to align its RNG streams with the
+     * source region's tick count. The next call to {@link #tick()} will use this value as
+     * the tick key for {@link LatticeRng#forSystem}, then increment it.
+     *
+     * <p>{@link RegionCoordinator#splitRegion} calls this automatically; external callers
+     * only need it for custom coordinator-level setups.
+     */
+    public void setTickCount(long tick) {
+        this.tickCount = tick;
+    }
+
     /** Returns the number of ticks this scheduler has completed. */
     public long tickCount() {
         return tickCount;

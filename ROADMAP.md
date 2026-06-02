@@ -19,7 +19,7 @@ On any conflict, the design doc wins. This file is the *forward plan*; it does n
 | 5 — Native worldgen | ⬜ not started |
 | 6 — Block cascade + redstone hook | ⬜ not started |
 
-**51 tests green** (`DeterminismHarnessTest` 23, `EcsTest` 11, `RegionCoordinatorTest` 11, `LatticeServerTest` 6).
+**55 tests green** (`DeterminismHarnessTest` 23, `EcsTest` 11, `RegionCoordinatorTest` 15, `LatticeServerTest` 6).
 Peak measured speedup **3.85×** at (A=4, B=2), flat world-state hash across all configs — the thesis is demonstrated for the PoC.
 
 **The new directive (2026-06-02):** Kotlin becomes the **primary mod-development language**; Java stays fully supported. See Milestone K and `DECISIONS.md` 2026-06-02.
@@ -98,7 +98,7 @@ There are two layers, and only one moves:
 - **4b.0 — Write the oracle test FIRST.** A scenario that *splits a region at tick K* must produce a world-state hash sequence **identical** to (a) the same scenario that never splits, and (b) the existing static-two-region run. The split/merge code is only correct if it passes this. Do not write split machinery before this test exists and fails for the right reason.
 - **4b.1 — Atomicity:** split/merge happens only at a phase/commit boundary; no system ever observes a half-split world.
 - **4b.2 — Pure assignment:** post-split entity→region mapping is a pure function of position / stable id, never thread arrival.
-- **4b.3 — RNG keying audit (the subtle trap):** §1.4 keys streams by `(worldSeed, regionId | entityId, tick, systemId)`. Entity-scoped streams key on `entityId` → split-invariant, safe. Any **region-scoped** stream keys on `regionId` — which *changes on split* → its draws diverge exactly when a region splits mid-scene (the §1.6 "fight straddles a split" failure). Audit for region-scoped RNG systems; if any exist, re-key or document the constraint.
+- **4b.3 — RNG keying audit (the subtle trap) ✅ DONE:** Entity-scoped streams (`forEntity`) key on `entityId` only — no regionId, split-invariant by construction. The real gap was that a new scheduler after a split starts at `tickCount=0` instead of the global tick, causing stream divergence at tick K. Fixed: `splitRegion` now calls `newRegion.scheduler().setTickCount(src.scheduler().tickCount())`. Locked in by `split4b3_rngPerEntity_hashFlatAcrossSplitNeverSplitAndStatic` (3-way flat hash: never-split / split-at-K / static-two-region, 55 tests green). No region-scoped RNG exists in the engine; `LatticeRng` javadoc documents the constraint to prevent future regression.
 - **4b.4 — Folia invariant:** a ticking region may not grow; may not begin ticking adjacent to another ticking region; adjacent regions are forced to merge; own a buffer of chunks beyond the perimeter.
 
 **Tests:** the 4b.0 oracle + property tests for each invariant + harness at N cores. Flat hash through a split and a merge is the exit gate.
@@ -168,10 +168,10 @@ Sessions, not calendar days — the repo works in sessions. Calendar is a rough 
 
 ## 9. Immediate next action
 
-**Phase 4b started (session 11).** `splitRegion` implemented. §1.6 split oracle green (both sender-migrates and receiver-migrates cases, 54 tests). Open: 4b.3 (RNG keying audit), 4b.4 (Folia spatial adjacency), GlobalTickThread.
+**Phase 4b continued (session 12).** 4b.3 RNG keying audit done: tick-count sync fix in `splitRegion` + 3-way flat-hash test green (55 tests). Open: 4b.4 (Folia spatial adjacency / buffer-chunk invariant), GlobalTickThread.
 
 **Live server gate (outstanding):** run `./gradlew runServer -PlatticeTickLimit=100 -PlatticeMoveCarve -Dlattice.regions=4 -Dlattice.schedCores=4` and confirm the per-tick `VanillaStateHasher` hash sequence is identical to the N=1 baseline in `run/baseline-hash.log`. This requires a live MC server rebuild + run (not done yet; not a blocker for 4b continuation).
 
-**Next 4b steps:** 4b.3 RNG keying audit (no region-scoped RNG exists yet, but document the constraint), then 4b.4 Folia adjacency invariant once spatial region model is needed.
+**Next 4b steps:** 4b.4 Folia adjacency invariant (spatial region model, buffer-chunk, no-grow-while-ticking) — requires introducing a spatial notion to the region model (entityId % N has none). GlobalTickThread deferred until Milestone S full.
 
 **Mod-vs-engine boundary (future planning):** `MovementSystem` should migrate to a demo-mod subproject when Milestone K lands. Phase 5 should be a first-party reference mod, not engine-internal (see §6 note). The engine is the API; game logic and acceleration are mods.

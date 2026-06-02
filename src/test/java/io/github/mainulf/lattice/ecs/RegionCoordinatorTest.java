@@ -946,6 +946,137 @@ class RegionCoordinatorTest {
         }
     }
 
+    // ── 10. 4b.3 RNG keying audit: per-entity streams are split-invariant ────────
+
+    /**
+     * §1.4 / 4b.3 RNG-keying audit under region split.
+     *
+     * <p>Per-entity RNG streams ({@link LatticeRng#forEntity}) key on
+     * {@code (worldSeed, tick, systemId, entityId)} with no regionId. A region split
+     * changes which scheduler runs an entity but cannot change its RNG stream —
+     * provided the new region's tick count is initialized to the source region's tick
+     * count at split time (done automatically by {@link RegionCoordinator#splitRegion}).
+     *
+     * <p>A declared "wander" system draws {@code view.rng().forEntity(id).random().nextDouble()}
+     * each tick and overwrites the entity's {@code Wander} component. Three configs:
+     * <ol>
+     *   <li><b>Never-split:</b> entity 1 in region 0 for all ticks.</li>
+     *   <li><b>Split at K:</b> entity 1 starts in region 0, migrates to region 1 at tick K
+     *       via {@link RegionCoordinator#splitRegion} (which auto-syncs the tick count).</li>
+     *   <li><b>Static two-region:</b> entity 1 in region 1 from tick 0.</li>
+     * </ol>
+     *
+     * <p>The per-tick wander value must be bit-identical across all three configs.
+     * Without tick-count sync, the post-split config would diverge at tick K (the new
+     * scheduler starts at tick 0, not K, producing a different forSystem seed).
+     * Without regionId in the key, all three produce the same stream regardless of which
+     * region the entity is in.
+     */
+    @Test
+    void split4b3_rngPerEntity_hashFlatAcrossSplitNeverSplitAndStatic() {
+        record Wander(double val) implements Component {}
+
+        int ticks     = 40;
+        int splitK    = 15;
+        long seed     = 0xDEADBEEF_CAFEBABEL;
+
+        double[] neverSplit = new double[ticks];
+        double[] splitAtK   = new double[ticks];
+        double[] staticTwo  = new double[ticks];
+
+        // Config 1: entity 1 in region 0 throughout
+        {
+            ComponentStore store = new ComponentStore();
+            store.spawn(1L, new Wander(0.0));
+            try (RegionCoordinator coord = new RegionCoordinator()) {
+                Region r0 = new Region(0L, store, new PhaseScheduler(store));
+                r0.scheduler().setWorldSeed(seed);
+                coord.addRegion(r0);
+                r0.scheduler().register("wander", (view, commit) -> {
+                    for (long id : view.query(Wander.class)) {
+                        commit.set(id, new Wander(view.rng().forEntity(id).random().nextDouble()));
+                    }
+                }, Access.builder().reads(Wander.class).writes(Wander.class).build(), Phase.AI, 0);
+                for (int t = 0; t < ticks; t++) {
+                    coord.tick();
+                    neverSplit[t] = store.get(1L, Wander.class).val();
+                }
+            }
+        }
+
+        // Config 2: entity 1 starts in region 0, migrates to region 1 at tick K.
+        // splitRegion auto-syncs the tick count so RNG streams continue uninterrupted.
+        {
+            ComponentStore store0 = new ComponentStore();
+            store0.spawn(1L, new Wander(0.0));
+            ComponentStore store1 = new ComponentStore();
+            try (RegionCoordinator coord = new RegionCoordinator()) {
+                Region r0 = new Region(0L, store0, new PhaseScheduler(store0));
+                r0.scheduler().setWorldSeed(seed);
+                coord.addRegion(r0);
+                r0.scheduler().register("wander", (view, commit) -> {
+                    for (long id : view.query(Wander.class)) {
+                        commit.set(id, new Wander(view.rng().forEntity(id).random().nextDouble()));
+                    }
+                }, Access.builder().reads(Wander.class).writes(Wander.class).build(), Phase.AI, 0);
+
+                Region r1 = new Region(1L, store1, new PhaseScheduler(store1));
+                r1.scheduler().setWorldSeed(seed);
+                r1.scheduler().register("wander", (view, commit) -> {
+                    for (long id : view.query(Wander.class)) {
+                        commit.set(id, new Wander(view.rng().forEntity(id).random().nextDouble()));
+                    }
+                }, Access.builder().reads(Wander.class).writes(Wander.class).build(), Phase.AI, 0);
+
+                for (int t = 0; t < ticks; t++) {
+                    if (t == splitK) {
+                        coord.splitRegion(0L, r1, eid -> eid == 1L);
+                    }
+                    coord.tick();
+                    Wander w = store0.get(1L, Wander.class);
+                    if (w == null) w = store1.get(1L, Wander.class);
+                    splitAtK[t] = w.val();
+                }
+            }
+        }
+
+        // Config 3: entity 1 in region 1 from tick 0
+        {
+            ComponentStore store1 = new ComponentStore();
+            store1.spawn(1L, new Wander(0.0));
+            try (RegionCoordinator coord = new RegionCoordinator()) {
+                Region r1 = new Region(1L, store1, new PhaseScheduler(store1));
+                r1.scheduler().setWorldSeed(seed);
+                coord.addRegion(r1);
+                r1.scheduler().register("wander", (view, commit) -> {
+                    for (long id : view.query(Wander.class)) {
+                        commit.set(id, new Wander(view.rng().forEntity(id).random().nextDouble()));
+                    }
+                }, Access.builder().reads(Wander.class).writes(Wander.class).build(), Phase.AI, 0);
+                for (int t = 0; t < ticks; t++) {
+                    coord.tick();
+                    staticTwo[t] = store1.get(1L, Wander.class).val();
+                }
+            }
+        }
+
+        // All three configs must produce bit-identical per-tick wander values.
+        for (int t = 0; t < ticks; t++) {
+            long a = Double.doubleToRawLongBits(neverSplit[t]);
+            long b = Double.doubleToRawLongBits(splitAtK[t]);
+            long c = Double.doubleToRawLongBits(staticTwo[t]);
+            if (a != b || a != c) {
+                throw new AssertionError(String.format(
+                    "4b.3 RNG-keying mismatch at tick %d: " +
+                    "never-split=%016x  split-at-K=%016x  static=%016x",
+                    t + 1, a, b, c));
+            }
+        }
+        // Liveness: the wander values must have changed from the initial 0.0
+        assertNotEquals(0L, Double.doubleToRawLongBits(neverSplit[ticks - 1]),
+            "4b.3 liveness: wander values must be non-zero after " + ticks + " ticks");
+    }
+
     /**
      * Run a 2-region scenario: N sender entities (region 0, scheduler parallelism B) each
      * message their entity ID to region 1 every tick. Region 1 records the received inbox
