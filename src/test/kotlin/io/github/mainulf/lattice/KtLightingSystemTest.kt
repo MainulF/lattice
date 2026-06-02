@@ -73,53 +73,54 @@ class KtLightingSystemTest {
     fun ktLightingSystem_crossRegionEquivalentToIntraRegion() {
         val ticks = 8
 
-        // Config A: intra-region
-        val intraLevels = mutableListOf<Int>()
-        run {
-            val store = ComponentStore()
-            store.spawn(0L, BlockState(15), LightData(0))
-            store.spawn(1L, BlockState(0),  LightData(0))
-            val r0 = Region(0L, store, PhaseScheduler(store))
-            r0.scheduler().register(
-                "lighting", KtLightingSystem(1L, 0L),
-                KtLightingSystem.ACCESS, Phase.LIGHTING, 0
-            )
-            RegionCoordinator().use { coord ->
-                coord.addRegion(r0)
-                repeat(ticks) {
-                    coord.tick()
-                    intraLevels += store.get(1L, LightData::class.java)?.level ?: -1
+        fun runConfig(intra: Boolean, schedCores: Int): List<Int> {
+            val levels = mutableListOf<Int>()
+            if (intra) {
+                val store = ComponentStore()
+                store.spawn(0L, BlockState(15), LightData(0))
+                store.spawn(1L, BlockState(0),  LightData(0))
+                val sched = PhaseScheduler(store).also { it.setParallelism(schedCores) }
+                val r0 = Region(0L, store, sched)
+                r0.scheduler().register("lighting", KtLightingSystem(1L, 0L),
+                    KtLightingSystem.ACCESS, Phase.LIGHTING, 0)
+                RegionCoordinator().use { coord ->
+                    coord.addRegion(r0)
+                    repeat(ticks) { coord.tick(); levels += store.get(1L, LightData::class.java)?.level ?: -1 }
+                }
+            } else {
+                val store0 = ComponentStore(); store0.spawn(0L, BlockState(15), LightData(0))
+                val store1 = ComponentStore(); store1.spawn(1L, BlockState(0),  LightData(0))
+                val r0 = Region(0L, store0, PhaseScheduler(store0).also { it.setParallelism(schedCores) })
+                val r1 = Region(1L, store1, PhaseScheduler(store1).also { it.setParallelism(schedCores) })
+                r0.scheduler().register("lighting", KtLightingSystem(1L, 1L),
+                    KtLightingSystem.ACCESS, Phase.LIGHTING, 0)
+                r1.scheduler().register("lighting", KtLightingSystem(1L, 1L),
+                    KtLightingSystem.ACCESS, Phase.LIGHTING, 0)
+                RegionCoordinator().use { coord ->
+                    coord.addRegion(r0); coord.addRegion(r1)
+                    repeat(ticks) { coord.tick(); levels += store1.get(1L, LightData::class.java)?.level ?: -1 }
                 }
             }
+            return levels
         }
 
-        // Config B: cross-region — entity 0 in region 0, entity 1 in region 1
-        val crossLevels = mutableListOf<Int>()
-        run {
-            val store0 = ComponentStore(); store0.spawn(0L, BlockState(15), LightData(0))
-            val store1 = ComponentStore(); store1.spawn(1L, BlockState(0),  LightData(0))
-            val r0 = Region(0L, store0, PhaseScheduler(store0))
-            val r1 = Region(1L, store1, PhaseScheduler(store1))
-            r0.scheduler().register(
-                "lighting", KtLightingSystem(1L, 1L),
-                KtLightingSystem.ACCESS, Phase.LIGHTING, 0
-            )
-            r1.scheduler().register(
-                "lighting", KtLightingSystem(1L, 1L),
-                KtLightingSystem.ACCESS, Phase.LIGHTING, 0
-            )
-            RegionCoordinator().use { coord ->
-                coord.addRegion(r0)
-                coord.addRegion(r1)
-                repeat(ticks) {
-                    coord.tick()
-                    crossLevels += store1.get(1L, LightData::class.java)?.level ?: -1
-                }
-            }
-        }
+        // Config A: intra-region (serial and parallel)
+        val intraLevels  = runConfig(intra = true,  schedCores = 1)
+        val intraLevels2 = runConfig(intra = true,  schedCores = 2)
 
+        // Config B: cross-region (serial and parallel)
+        val crossLevels  = runConfig(intra = false, schedCores = 1)
+        val crossLevels2 = runConfig(intra = false, schedCores = 2)
+
+        // Self-prove: tick 1 = 0 (no message delivered yet), tick 2 onward = 15 (one-tick latency).
+        // This pins both the §1.6 invariant AND the deferred-delivery latency claim concretely,
+        // so the oracle is not hollow even if the sibling flat-hash test is modified.
+        val expected = listOf(0) + List(ticks - 1) { 15 }
+        assertEquals(expected, intraLevels,  "intra-region serial: propagation timing")
+        assertEquals(expected, intraLevels2, "intra-region parallel: propagation timing")
         assertEquals(intraLevels, crossLevels,
-            "Cross-region lighting must be outcome-identical to intra-region (§1.6). " +
-            "intra=$intraLevels cross=$crossLevels")
+            "Cross-region (serial) must match intra-region (§1.6). cross=$crossLevels")
+        assertEquals(intraLevels, crossLevels2,
+            "Cross-region (parallel) must match intra-region (§1.6). cross=$crossLevels2")
     }
 }

@@ -30,9 +30,16 @@ public final class ComponentStore {
 
     /**
      * Throws if called from inside a declared system body (i.e. while
-     * {@link LatticeRng#IN_SYSTEM_THREAD} is set). Catches the case where a system
-     * bypasses {@link CommitBuffer} and writes the store directly — a data race under
-     * parallel execution and a determinism violation regardless of core count.
+     * {@link LatticeRng#IN_SYSTEM_THREAD} is set). Catches the case where a declared
+     * system bypasses {@link CommitBuffer} and writes the store directly — a data race
+     * under parallel execution and a determinism violation regardless of core count.
+     *
+     * <p><b>Scope:</b> only catches writes from declared (non-opaque) system threads.
+     * Opaque systems legitimately have full serial store access; {@code IN_SYSTEM_THREAD}
+     * is never set for them, so their direct writes are not flagged. Cross-region /
+     * wrong-thread writes from outside system execution are also not caught — the
+     * single-writer invariant is enforced structurally (one region → one scheduler →
+     * one caller thread for {@code applyCommits}) rather than by this tripwire.
      */
     static void assertWritable() {
         if (Boolean.TRUE.equals(LatticeRng.IN_SYSTEM_THREAD.get())) {
