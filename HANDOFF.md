@@ -1,14 +1,14 @@
-# HANDOFF — Phase 4 PoC exit: A+B composing benchmark green
+# HANDOFF — Milestone S: multi-region coordinator wired into live server
 
-**Written:** 2026-06-02 (session 9 update)
-**Session:** Phase 4 (4e — A+B composing PoC): multi-region benchmark + determinism test, 48 tests green
+**Written:** 2026-06-02 (session 10 update)
+**Session:** Milestone S (live server integration): LatticeServer redesign + multi-region wiring, 51 tests green
 **Next instance:** read `CLAUDE.md` and this file for state.
 
 ---
 
 ## 1. Where we are
 
-**Phase 0 complete. Phase 1 complete. Phase 2 complete. Phase 3 complete. Phase 4: 4a+4c+4e done; 4b (dynamic split/merge) remains.**
+**Phase 0–4 PoC complete. Milestone S (live server integration): core done; GlobalTickThread + close() deferred. Phase 4b (dynamic split/merge) remains.**
 
 Phase 3 PoC done this session:
 - **Entity-range splitting** — `PhaseScheduler` now fans out each declared system's entity set into N contiguous chunks (one per core), each running as a separate pool task via a `ChunkedView`. This is data parallelism (MCMT axis), not task parallelism.
@@ -69,12 +69,48 @@ Deferred from Phase 3: entity-column cleanse (§2.3) and lighting cleanse (§2.4
 | `DeterminismHarnessTest` | 23 |
 | `EcsTest` | 11 |
 | `RegionCoordinatorTest` | 11 |
-| `LatticeServerTest` | 4 |
-| **Total** | **49** |
+| `LatticeServerTest` | 6 |
+| **Total** | **51** |
 
 ---
 
-## 2. What was built session 9 (Phase 4 — 4e A+B composing PoC)
+## 2. What was built session 10 (Milestone S — live server integration)
+
+### Modified source files
+
+| File | Change |
+|---|---|
+| `LatticeServer.java` | Full redesign: now holds `RegionCoordinator` + N regions. `LatticeServer(int numRegions)` ctor distributes entities by `entityId % numRegions`. OPAQUE vanilla-tick wrapper stays in region 0 (GlobalTickThread deferred). `setCoordinatorParallelism`/`setSchedulerParallelism` new methods. `worldStateHash()` uses multi-store hash. Implements `AutoCloseable`. Backward-compatible via `LatticeServer()` = `LatticeServer(1)`, `store()`/`scheduler()` = region 0. |
+| `WorldStateHasher.java` | Added `hash(Collection<ComponentStore>, ...)` overloads: merges all entity IDs via `TreeMap` in globally-sorted order, then runs identical FNV-1a. Equivalent to single-store hash when entity IDs are globally unique — proven in tests. |
+
+### New tests (`LatticeServerTest.java`, +2)
+
+| Test | What it proves |
+|---|---|
+| `multiRegion_coordinatorPath_hashMatchesSingleRegionAndFlatAcrossConfigs` | N=4 multi-store hash == N=1 single-store hash (partition is outcome-neutral in integration layer); flat across (A=1,B=1) and (A=1,B=4). |
+| `multiRegion_close_doesNotThrow` | `LatticeServer.close()` shuts down coordinator + schedulers cleanly. |
+
+### New patch (`patches/server/0005-Milestone-S-multi-region-RegionCoordinator-wiring-in.patch`)
+
+Wires multi-region config into live MC server:
+- `LatticeServer` field: `new LatticeServer(Integer.getInteger("lattice.regions", 1))`.
+- At tick 1: reads `lattice.coordCores` and `lattice.schedCores` system properties, configures coordinator and per-region scheduler parallelism.
+- Live server test command:
+  ```
+  ./gradlew runServer -PlatticeTickLimit=100 -PlatticeMoveCarve \
+      -Dlattice.regions=4 -Dlattice.schedCores=4
+  ```
+  Expected: same per-tick VanillaStateHasher hash sequence as the N=1 baseline.
+
+### Deferred (noted in ROADMAP §3)
+
+- **`GlobalTickThread`** — `tickChildren` stays as the OPAQUE system in region 0 for now. The headless scenario has no player-join/save/console to route through a separate thread. Deferred until real MC integration (Milestone S full, after 4b stabilises).
+- **`LatticeServer.close()` in `MinecraftServer`** — JVM exits on server halt, so no pool leak in practice; wiring the `AutoCloseable` chain into the shutdown path is deferred.
+- **A-axis live-server parallelism (`lattice.coordCores > 1`)** — `tickChildren` runs as an OPAQUE system inside the coordinator pool. With `coordCores=1` (default), regions tick serially and `tickChildren` runs on the calling thread (safe). Enabling `coordCores > 1` is technically possible but moves `tickChildren` to a pool thread — defer until GlobalTickThread properly separates global from regional work.
+
+---
+
+## 2b. What was built session 9 (Phase 4 — 4e A+B composing PoC)
 
 ### New test (`src/test/java/.../ecs/RegionCoordinatorTest.java`)
 

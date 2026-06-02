@@ -2,8 +2,11 @@ package io.github.mainulf.lattice.ecs;
 
 import java.lang.reflect.RecordComponent;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
 
 /**
  * Produces a deterministic hash of the world state for use as a replay-diff oracle (§3.5).
@@ -56,6 +59,43 @@ public final class WorldStateHasher {
 
         long h = FNV_OFFSET;
         for (long entityId : store.entityIds()) {
+            h = fnv(h, entityId);
+            for (Class<?> type : sorted) {
+                @SuppressWarnings("unchecked")
+                Component c = store.get(entityId, (Class<? extends Component>) type);
+                h = fnv(h, c != null ? hashComponent(c) : 0L);
+            }
+        }
+        return h;
+    }
+
+    /**
+     * Hash world state across multiple stores. Entity IDs are merged globally in sorted order,
+     * then hashed identically to the single-store variant. Equivalent to the single-store hash
+     * when entity IDs are globally unique across stores — which is the invariant held by all
+     * multi-region scenarios (entity IDs come from the MC stable network ID, unique per level).
+     */
+    @SafeVarargs
+    public static long hash(Collection<ComponentStore> stores, Class<? extends Component>... componentTypes) {
+        return hash(stores, List.of(componentTypes));
+    }
+
+    public static long hash(Collection<ComponentStore> stores, List<Class<? extends Component>> componentTypes) {
+        Class<?>[] sorted = componentTypes.toArray(Class[]::new);
+        Arrays.sort(sorted, Comparator.comparing(Class::getName));
+
+        // Merge entity IDs from all stores in globally-sorted order (TreeMap key order).
+        TreeMap<Long, ComponentStore> entityToStore = new TreeMap<>();
+        for (ComponentStore store : stores) {
+            for (long id : store.entityIds()) {
+                entityToStore.put(id, store);
+            }
+        }
+
+        long h = FNV_OFFSET;
+        for (Map.Entry<Long, ComponentStore> entry : entityToStore.entrySet()) {
+            long entityId = entry.getKey();
+            ComponentStore store = entry.getValue();
             h = fnv(h, entityId);
             for (Class<?> type : sorted) {
                 @SuppressWarnings("unchecked")

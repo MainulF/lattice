@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mainul Fahad <mfahad70@stuy.edu>
+Date: Tue, 2 Jun 2026 08:47:35 -0400
+Subject: [PATCH] Milestone S: multi-region RegionCoordinator wiring in
+ MinecraftServer
+
+- LatticeServer field initialised with Integer.getInteger("lattice.regions", 1)
+  so numRegions is configurable at runtime (default 1 = backward-compatible).
+- At tick 1: configure coordinator parallelism (lattice.coordCores) and
+  per-region scheduler parallelism (lattice.schedCores) from system properties.
+- Log line now prints region count so it's visible in the server log.
+
+Usage:
+  ./gradlew runServer -PlatticeTickLimit=100 -PlatticeMoveCarve \
+      -Dlattice.regions=4 -Dlattice.coordCores=1 -Dlattice.schedCores=4
+
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index 0414eae47e185ff7b3a6729a9ed3a0516d4fff91..1bb5bba080d41031b36aca8c3760692b7eb22d1c 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -257,7 +257,8 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+     private final NotificationManager notificationManager;
+     private final ServerActivityMonitor serverActivityMonitor;
+     private long lastServerStatus;
+-    private final io.github.mainulf.lattice.LatticeServer lattice = new io.github.mainulf.lattice.LatticeServer();
++    private final io.github.mainulf.lattice.LatticeServer lattice = new io.github.mainulf.lattice.LatticeServer(
++        Integer.getInteger("lattice.regions", 1));
+     private final Thread serverThread;
+     private long lastTickNanos = Util.getNanos();
+     private long taskExecutionStartNanos = Util.getNanos();
+@@ -994,8 +995,12 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         this.tickCount++;
+         this.tickRateManager.tick();
+         if (this.tickCount == 1) {
+-            LOGGER.info("[Lattice] seam alive — tick 1");
++            LOGGER.info("[Lattice] seam alive — tick 1 (regions={})", this.lattice.numRegions());
+             this.lattice.setWorldSeed(this.worldGenSettings.options().seed());
++            int coordCores = Integer.getInteger("lattice.coordCores", 1);
++            int schedCores = Integer.getInteger("lattice.schedCores", 1);
++            if (coordCores > 1) this.lattice.setCoordinatorParallelism(coordCores);
++            if (schedCores > 1) this.lattice.setSchedulerParallelism(schedCores);
+         }
+         // Scenario init before first tickChildren: gamerules + item spawns are set before any physics runs.
+         if (this.tickCount == 1 && System.getProperty("lattice.tickLimit") != null) {

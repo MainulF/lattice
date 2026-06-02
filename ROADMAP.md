@@ -1,6 +1,6 @@
 # ROADMAP — Lattice
 
-**Written:** 2026-06-02 (session 10)
+**Written:** 2026-06-02 (session 10, updated session 10 end)**
 **Anchors:** `lattice-design.md` (authoritative spec), `HANDOFF.md` (state), `DECISIONS.md` (pinned choices).
 On any conflict, the design doc wins. This file is the *forward plan*; it does not restate §5, it sequences it.
 
@@ -15,10 +15,11 @@ On any conflict, the design doc wins. This file is the *forward plan*; it does n
 | 2 — Determinism harness + RNG/registry cleanse | ✅ complete |
 | 3 — Intra-region parallelism (axis B) | ✅ PoC complete (entity-range splitting, flat hash) |
 | 4 — Inter-region parallelism (axis A) | ⚠️ **PoC exit met** (4a+4c+4e); 4b/4d/GlobalTickThread remain |
+| S — Live server integration | ⚠️ **Core done** (LatticeServer redesign, multi-region wiring, 0005 patch); GlobalTickThread + close() deferred |
 | 5 — Native worldgen | ⬜ not started |
 | 6 — Block cascade + redstone hook | ⬜ not started |
 
-**49 tests green** (`DeterminismHarnessTest` 23, `EcsTest` 11, `RegionCoordinatorTest` 11, `LatticeServerTest` 4).
+**51 tests green** (`DeterminismHarnessTest` 23, `EcsTest` 11, `RegionCoordinatorTest` 11, `LatticeServerTest` 6).
 Peak measured speedup **3.85×** at (A=4, B=2), flat world-state hash across all configs — the thesis is demonstrated for the PoC.
 
 **The new directive (2026-06-02):** Kotlin becomes the **primary mod-development language**; Java stays fully supported. See Milestone K and `DECISIONS.md` 2026-06-02.
@@ -165,4 +166,8 @@ Sessions, not calendar days — the repo works in sessions. Calendar is a rough 
 
 ## 9. Immediate next action
 
-Begin **Milestone S**: wire `RegionCoordinator` into the live `MinecraftServer.tickServer` tick loop, generalize the Phase-1 `syncFromMC`/`applyToMC` pattern to N regions, add `GlobalTickThread`, and make `LatticeServer` `AutoCloseable`. This closes the gap between the proven-in-isolation engine and the actual live server. Kotlin (Milestone K) is on standby — do not start it yet.
+**Milestone S core is done.** `LatticeServer` redesigned with `RegionCoordinator`, multi-region hash verified in JUnit, patch 0005 generated. GlobalTickThread and `LatticeServer.close()` wiring deferred (nothing exercises them yet).
+
+**Live server gate (outstanding):** run `./gradlew runServer -PlatticeTickLimit=100 -PlatticeMoveCarve -Dlattice.regions=4 -Dlattice.schedCores=4` and confirm the per-tick `VanillaStateHasher` hash sequence is identical to the N=1 baseline in `run/baseline-hash.log`. This requires a live MC server rebuild + run (not done yet; it's the final S gate, not a blocker for proceeding to 4b).
+
+**Next milestone: 4b** — dynamic split/merge (the hardest invariant; write the oracle test first per ROADMAP §4). **Kotlin (K) remains on standby** — activate only after 4b or S full, whichever stabilises first.

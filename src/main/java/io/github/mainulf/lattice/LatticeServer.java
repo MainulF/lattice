@@ -4,80 +4,114 @@ import io.github.mainulf.lattice.ecs.*;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.phys.Vec3;
 
+import java.util.Arrays;
+import java.util.List;
+
 /**
  * Integration point between the Lattice ECS engine and the vanilla MC server.
  *
- * <h2>Phase 1 strategy</h2>
- * The entire vanilla tick is wrapped as one {@link Access#OPAQUE} system, registered
- * <em>once</em> in the constructor. Each call to {@link #tick(Runnable)} swaps in the
- * current tick's closure and runs the scheduler. Additional declared systems registered
- * on the scheduler are preserved across ticks and compose correctly with the opaque wrapper.
+ * <h2>Multi-region architecture (Milestone S)</h2>
+ * {@code LatticeServer(numRegions)} creates {@code numRegions} independent regions, each
+ * with its own {@link ComponentStore} and {@link PhaseScheduler}, coordinated by a single
+ * {@link RegionCoordinator}. Entities are assigned to regions by
+ * {@code entityId % numRegions} — a deterministic pure function of the stable MC network ID.
  *
- * <h2>Carved movement (Phase 1)</h2>
- * When {@link #MOVEMENT_CARVED} is set (via {@code -Dlattice.movementCarved}):
- * <ol>
- *   <li>Call {@link #syncFromMC(Iterable)} before {@link #tick(Runnable)} to load
- *       current MC positions/velocities into the ECS store.</li>
- *   <li>After {@link #tick(Runnable)}, call {@link #applyToMC(Iterable)} to write the
- *       ECS-computed positions/velocities back to MC entities.</li>
- *   <li>{@code ItemEntity.tick()} skips {@code applyGravity()} and the move/friction
- *       block when {@code MOVEMENT_CARVED} is set.</li>
- * </ol>
+ * <p>The default no-arg constructor creates a single region, preserving the Phase-1/2/3
+ * behaviour exactly.
  *
- * <h2>Migration path</h2>
- * Each ported subsystem follows this pattern:
- * <ol>
- *   <li>Remove that work from the vanilla-tick opaque system (patch {@code work/server/}).</li>
- *   <li>Register a declared {@link LatticeSystem} with a real {@link Access} in its place.</li>
- *   <li>Diff {@link WorldStateHasher} output — identical hash = correct port.</li>
- * </ol>
+ * <h2>Vanilla tick seam</h2>
+ * An OPAQUE vanilla-tick system is registered in region 0 at Phase.MOVEMENT, priority 0.
+ * It calls the {@code vanillaTick} runnable passed to {@link #tick(Runnable)} each tick.
+ * Other regions carry only declared ECS systems. GlobalTickThread integration (Folia §2.2)
+ * is deferred until Milestone S full — the coordinator's calling thread is the
+ * global-tick context for now.
+ *
+ * <h2>Carved movement (Phase 1+)</h2>
+ * When {@link #MOVEMENT_CARVED} is set (via {@code -Dlattice.movementCarved}), a
+ * {@link MovementSystem} is registered on every region's scheduler. Call
+ * {@link #syncFromMC(Iterable)} before {@link #tick(Runnable)} and
+ * {@link #applyToMC(Iterable)} after; each routes to the owning region via entity ID.
  */
-public final class LatticeServer {
+public final class LatticeServer implements AutoCloseable {
 
     /** Set via {@code -Dlattice.movementCarved} to enable the MovementSystem carve. */
     public static final boolean MOVEMENT_CARVED =
         System.getProperty("lattice.movementCarved") != null;
 
-    private final ComponentStore store;
-    private final PhaseScheduler scheduler;
+    private final int numRegions;
+    private final ComponentStore[] stores;
+    private final PhaseScheduler[] schedulers;
+    private final Region[] regions;
+    private final RegionCoordinator coordinator;
 
     private Runnable currentVanillaTick = () -> {};
 
-    public LatticeServer() {
-        this.store     = new ComponentStore();
-        this.scheduler = new PhaseScheduler(store);
-        scheduler.register(
+    /** Single-region constructor (Phase 0–4 backward-compatible). */
+    public LatticeServer() { this(1); }
+
+    /**
+     * Multi-region constructor. Each region gets its own store + scheduler.
+     * Entity assignment: {@code entityId % numRegions}.
+     */
+    public LatticeServer(int numRegions) {
+        if (numRegions < 1) throw new IllegalArgumentException("numRegions must be >= 1, got " + numRegions);
+        this.numRegions = numRegions;
+        this.stores     = new ComponentStore[numRegions];
+        this.schedulers = new PhaseScheduler[numRegions];
+        this.regions    = new Region[numRegions];
+        this.coordinator = new RegionCoordinator();
+
+        for (int i = 0; i < numRegions; i++) {
+            stores[i]     = new ComponentStore();
+            schedulers[i] = new PhaseScheduler(stores[i]);
+            regions[i]    = new Region(i, stores[i], schedulers[i]);
+            coordinator.addRegion(regions[i]);
+        }
+
+        // Opaque vanilla-tick wrapper in region 0 — runs tickChildren on the coordinator thread
+        // for region 0. Other regions carry declared ECS systems only.
+        schedulers[0].register(
             "vanilla-tick",
             (view, commit) -> currentVanillaTick.run(),
             Access.OPAQUE,
             Phase.MOVEMENT,
             0
         );
+
         if (MOVEMENT_CARVED) {
-            scheduler.register("movement", new MovementSystem(), MovementSystem.ACCESS,
-                Phase.MOVEMENT, 50);
+            for (int i = 0; i < numRegions; i++) {
+                schedulers[i].register("movement", new MovementSystem(), MovementSystem.ACCESS,
+                    Phase.MOVEMENT, 50);
+            }
         }
     }
 
+    // ── Tick ─────────────────────────────────────────────────────────────────
+
     /**
-     * Run one tick. {@code vanillaTick} wraps the current tick's
-     * {@code tickChildren(haveTime)} call.
+     * Run one tick. {@code vanillaTick} wraps the current tick's vanilla server work
+     * (e.g. {@code tickChildren(haveTime)}); it runs as the OPAQUE system in region 0.
+     * After the opaque system, the coordinator ticks all regions (axis A) and
+     * each region's scheduler fans out declared systems (axis B).
      */
     public void tick(Runnable vanillaTick) {
         this.currentVanillaTick = vanillaTick;
-        scheduler.tick();
+        coordinator.tick();
     }
 
+    // ── MC ↔ ECS sync ────────────────────────────────────────────────────────
+
     /**
-     * Sync current MC entity positions/velocities into the ECS store.
-     * Call this BEFORE {@link #tick(Runnable)} so the MOVEMENT-phase snapshot
-     * sees fresh data. Safe to call every tick — idempotent for existing entities.
+     * Sync current MC entity positions/velocities into the ECS stores.
+     * Each entity is routed to its owning region via {@code entityId % numRegions}.
+     * Call BEFORE {@link #tick(Runnable)} so the MOVEMENT-phase snapshot sees fresh data.
+     * Safe to call every tick — idempotent for existing entities.
      */
     public void syncFromMC(Iterable<? extends Entity> entities) {
         for (Entity e : entities) {
             long id = e.getId();
-            Vec3 v = e.getDeltaMovement();
-            store.spawn(id,
+            Vec3 v  = e.getDeltaMovement();
+            stores[regionFor(id)].spawn(id,
                 new Position(e.getX(), e.getY(), e.getZ()),
                 new Velocity(v.x, v.y, v.z));
         }
@@ -85,42 +119,77 @@ public final class LatticeServer {
 
     /**
      * Write ECS-computed positions and velocities back to MC entities.
-     * Call this AFTER {@link #tick(Runnable)} so entities reflect the committed values
-     * before the remainder of {@code ItemEntity.tick()} runs.
+     * Each entity is read from its owning region's store.
+     * Call AFTER {@link #tick(Runnable)} so entities reflect the committed values.
      */
     public void applyToMC(Iterable<? extends Entity> entities) {
         for (Entity e : entities) {
-            long id = e.getId();
-            Position pos = store.get(id, Position.class);
-            Velocity vel = store.get(id, Velocity.class);
+            long id      = e.getId();
+            int  ri      = regionFor(id);
+            Position pos = stores[ri].get(id, Position.class);
+            Velocity vel = stores[ri].get(id, Velocity.class);
             if (pos != null) e.setPos(pos.x(), pos.y(), pos.z());
             if (vel != null) e.setDeltaMovement(vel.dx(), vel.dy(), vel.dz());
         }
     }
 
+    // ── Hash ─────────────────────────────────────────────────────────────────
+
     /**
-     * Hash the current ECS world state.
+     * Hash the current ECS world state across all regions. Entity IDs are merged globally
+     * in sorted order, matching the single-store baseline when numRegions == 1.
      */
     @SafeVarargs
     public final long worldStateHash(Class<? extends Component>... componentTypes) {
-        return WorldStateHasher.hash(store, componentTypes);
+        return WorldStateHasher.hash(Arrays.asList(stores), componentTypes);
     }
+
+    // ── Configuration ─────────────────────────────────────────────────────────
 
     /**
-     * Set the world seed used to key per-system RNG streams (§1.4).
-     * Call this once at server startup (before the first tick) so declared systems that
-     * draw from {@code view.rng()} get streams keyed by the actual world seed.
-     * Wired from {@code MinecraftServer} via the Phase 3 patch.
+     * Set the world seed for all region schedulers (§1.4).
+     * Call before the first tick.
      */
     public void setWorldSeed(long seed) {
-        scheduler.setWorldSeed(seed);
+        for (PhaseScheduler s : schedulers) s.setWorldSeed(seed);
     }
 
-    public ComponentStore store() {
-        return store;
+    /** Set coordinator parallelism (axis A — regions in parallel). */
+    public void setCoordinatorParallelism(int cores) {
+        coordinator.setParallelism(cores);
     }
 
-    public PhaseScheduler scheduler() {
-        return scheduler;
+    /** Set per-region scheduler parallelism (axis B — entity-range fan-out). */
+    public void setSchedulerParallelism(int cores) {
+        for (PhaseScheduler s : schedulers) s.setParallelism(cores);
+    }
+
+    @Override
+    public void close() {
+        coordinator.close();
+    }
+
+    // ── Accessors ─────────────────────────────────────────────────────────────
+
+    /** Region 0's store (backward-compatible single-region accessor). */
+    public ComponentStore store() { return stores[0]; }
+
+    /** Region {@code i}'s store. */
+    public ComponentStore store(int i) { return stores[i]; }
+
+    /** Region 0's scheduler (backward-compatible single-region accessor). */
+    public PhaseScheduler scheduler() { return schedulers[0]; }
+
+    /** Region {@code i}'s scheduler. */
+    public PhaseScheduler scheduler(int i) { return schedulers[i]; }
+
+    /** Number of regions configured at construction. */
+    public int numRegions() { return numRegions; }
+
+    // ── Internal ──────────────────────────────────────────────────────────────
+
+    private int regionFor(long entityId) {
+        int r = (int)(entityId % numRegions);
+        return r < 0 ? r + numRegions : r;
     }
 }
