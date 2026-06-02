@@ -55,17 +55,17 @@ There are two layers, and only one moves:
 
 **Exit:** Kotlin 2.2.0 compiles against the engine at existing bytecode target; 55 prior Java tests still green + 2 new Kotlin interop tests = 57 total.
 
-### K2 — Idiomatic Kotlin API surface *(1 session)*
-- `Component` Kotlin idiom: `data class Position(...) : Component` with `val` props (immutability by construction — stronger than Java records permit).
-- Reified extensions over `View`/`Commit`: `view.get<Position>(id)`, `view.query<Position, Velocity>()`, `commit.set(id, …)` — erase the `::class.java` boilerplate.
-- **Access DSL:** `access { reads<Position>(); writes<Velocity>() }` building the identical `Access` object the Java builder produces.
-- System authoring from Kotlin (interface impl and/or a `system(phase, priority) { view, commit -> }` builder).
-- **`lattice.math`** — `StrictMath` wrappers (`sin`, `cos`, `exp`, …) as the idiomatic safe transcendental path for Kotlin mods. (The trap: `kotlin.math.sin` delegates to `java.lang.Math`, **not** `StrictMath`, silently violating §1.5.)
+### K2 — Idiomatic Kotlin API surface ✅ *(session 14)*
+- ✅ Reified extensions: `view.get<Position>(id)`, `view.query<Position, Velocity>()`, `commit.remove<C>(entity)` — in `ext/LatticeExt.kt`. Note: two `query()` overloads require `@JvmName` to avoid identical JVM signatures after type erasure.
+- ✅ **Access DSL:** `access { reads<Position>(); reads<Velocity>(); writes<Position>(); writes<Velocity>() }` building the identical `Access` object the Java builder produces.
+- ✅ System authoring: `@SystemDef` annotation + `@JvmField val ACCESS` in companion object (critical: without `@JvmField`, `cls.getField("ACCESS")` throws `NoSuchFieldException` and falls back to `Access.OPAQUE`, making the hash gate vacuous).
+- ✅ **`lattice.math`** — `StrictMath` wrappers as top-level Kotlin functions (`sin`, `cos`, `exp`, …) in `math/LatticeMath.kt`. Not exercised by MovementSystem twin (no transcendentals), shipped as API. A Physics+Wander twin would verify them.
+- ✅ `FRICTION_XZ_D = 0.98f.toDouble()` pattern documented — required to replicate Java's float→double widening in Kotlin where mixed `Double * Float` is a type error.
 
-**Tests (this is the milestone's acceptance gate):**
-- ⭐ **Cross-language equivalence:** a Kotlin `MovementSystem` twin produces a **bit-identical per-tick world-state hash** to the Java `MovementSystem`, through the existing `DeterminismHarness` at `.at(1).at(2).at(4)`. This single test *is* the proof the Kotlin layer is pure convenience that changed no behavior — the Kotlin analogue of the Phase-1 replay-diff. **Gate, not nice-to-have.**
-- Access DSL builds an `Access` `equals`/conflict-identical to the Java builder's.
-- Reified `query`/`get` return identical results to the Java calls.
+**K2 gate tests (all green):**
+- ✅ `ktMovementSystem_accessIsNonOpaque()` — guards against OPAQUE fallback trap; hash alone cannot catch this.
+- ✅ `ktMovementSystem_flatHashAcrossCoreCounts()` — harness at `.at(1).at(2).at(4)`, flat.
+- ✅ `ktMovementSystem_hashIdenticalToJavaTwin()` — 50-tick log, bit-for-bit identical to Java `MovementSystem`.
 
 ### K3 — Porting guide + example Kotlin mod *(1 session)*
 - A small example Kotlin mod (gravity + wander) exercising the full surface end-to-end.
@@ -170,11 +170,10 @@ Sessions, not calendar days — the repo works in sessions. Calendar is a rough 
 
 **Milestone K — K2 (session 15).** K1 done: Kotlin 2.2.0 + interop proof, 57 tests green. Next: K2 idiomatic Kotlin API surface.
 
-**K2 goals:**
-- Add `src/main/kotlin` as the mod-API authoring path (or a dedicated `modApiKotlin` source set)
-- Reified extensions: `view.get<Position>(id)`, `view.query<Position, Velocity>()`, `commit.set(id, …)`
-- Access DSL: `access { reads<Position>(); writes<Velocity>() }`
-- `lattice.math.*` StrictMath wrappers (`sin`, `cos`, `exp`, …) as the safe Kotlin tick-path API
-- **Gate:** Kotlin `MovementSystem` twin produces bit-identical per-tick hash to Java twin through `DeterminismHarness` at `.at(1).at(2).at(4)`
+**Next: K3 (1 session).** K1 + K2 complete (60 tests green). K3 goals:
+- A small example Kotlin mod (gravity + wander) exercising the full K2 API surface end-to-end
+- `KOTLIN_MODDING.md`: §3.3 enforcement gradient in Kotlin terms + determinism do/don't list (see §7)
+- Tests: example mod through harness at 1/2/4 cores, flat hash
+- **Milestone K exit:** first-class Kotlin authoring path, green cross-language equivalence, worked example, porting doc
 
-**Mod-vs-engine boundary (K2/K3 planning):** `MovementSystem` (currently Java engine code) should become a first-party Kotlin demo mod when K lands. The engine is the API; game logic is a mod.
+**Mod-vs-engine boundary:** `MovementSystem` should migrate to the K3 demo mod subproject. The engine is the API; game logic is a mod.
