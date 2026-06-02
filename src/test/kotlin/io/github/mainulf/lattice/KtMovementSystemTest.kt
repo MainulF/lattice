@@ -64,6 +64,16 @@ class KtMovementSystemTest {
         assertFalse(KtMovementSystem.ACCESS.isOpaque)
     }
 
+    // Guard: verifies that @JvmField on the companion hoists ACCESS to a public static
+    // field that cls.getField("ACCESS") resolves. Without @JvmField, the scheduler's
+    // reflection registration (PhaseScheduler.register(id, system)) silently falls back
+    // to Access.OPAQUE — the exact failure the primary KOTLIN_MODDING.md path warns about.
+    @Test
+    fun ktMovementSystem_accessFieldFoundBySchedulerReflection() {
+        val field = KtMovementSystem::class.java.getField("ACCESS")
+        assertFalse((field.get(null) as io.github.mainulf.lattice.ecs.Access).isOpaque)
+    }
+
     // K2 gate, part 1: Kotlin twin is deterministic — flat hash at 1/2/4 cores.
     @Test
     fun ktMovementSystem_flatHashAcrossCoreCounts() {

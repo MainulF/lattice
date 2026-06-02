@@ -16,6 +16,15 @@ class KtExampleModTest {
         assertFalse(KtPhysicsWanderSystem.ACCESS.isOpaque)
     }
 
+    // Verifies @JvmField hoists ACCESS to a public static field that the scheduler's
+    // cls.getField("ACCESS") reflection path can find. This backs KOTLIN_MODDING.md's
+    // primary recommendation (scheduler.register(id, system) with no explicit access arg).
+    @Test
+    fun ktPhysicsWanderSystem_accessFieldFoundBySchedulerReflection() {
+        val field = KtPhysicsWanderSystem::class.java.getField("ACCESS")
+        assertFalse((field.get(null) as io.github.mainulf.lattice.ecs.Access).isOpaque)
+    }
+
     @Test
     fun ktPhysicsWanderSystem_flatHashAcrossCoreCounts() {
         DeterminismHarness.replay(object : DeterminismHarness.Scenario {

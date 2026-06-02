@@ -4,6 +4,33 @@ Lightweight ADR log. Append a dated entry for every pinned choice.
 
 ---
 
+## 2026-06-02 — Milestone K actual toolchain: Kotlin 2.2.0, jvmTarget=JVM_24
+
+**Supersedes the pin in the 2026-06-02 Kotlin decision below.** That entry specified Kotlin
+2.4.0 stable + `jvmTarget = 26`. The actual shipped version is different:
+
+- **Kotlin version: 2.2.0** — Kotlin 2.4.0 is not yet available on Maven Central as of
+  the session that shipped Milestone K (2026-06-02). The DECISIONS.md planned for a future
+  release; the build uses the latest stable version found on Maven Central at the time.
+- **jvmTarget: JVM_24** — Kotlin 2.2.0 does not support jvmTarget=26; it logs a fallback
+  warning and uses JVM_24. Engine Java bytecode stays at 26 (unchanged, as required).
+- **gradle.properties addition:** `kotlin.jvm.target.validation.mode=warning` — downgrade
+  the Gradle consistency check from error to warning. The check fires because `compileJava`
+  (26) and `compileKotlin` (24) are at different targets. Benign on JDK 26.
+
+**Revert recipe when Kotlin 2.4.0 ships:**
+1. Update `kotlin("jvm") version "..."` in `build.gradle.kts`
+2. Change `jvmTarget.set(JvmTarget.JVM_24)` to `jvmTarget.set(JvmTarget.JVM_26)`
+3. Remove `kotlin.jvm.target.validation.mode=warning` from `gradle.properties`
+4. Rerun all tests — must stay green
+
+**Known Kotlin interop constraints discovered during K (not in the original Kotlin decision):**
+- `@JvmField` on companion `ACCESS` is mandatory for the scheduler's reflection path
+- Two `query()` overloads (1-type, 2-type) require `@JvmName` to avoid JVM signature clash
+- `Double * Float` is a type error in Kotlin; use `0.98f.toDouble()` as a non-const `val`
+
+---
+
 ## 2026-06-02 — Kotlin as the primary mod-development language
 
 Kotlin becomes the **primary mod-authoring language**; Java stays fully supported. This is a
