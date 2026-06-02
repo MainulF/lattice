@@ -1,20 +1,36 @@
-# HANDOFF — Milestone 4d: Subsystem cleanses ✅ COMPLETE
+# HANDOFF — Milestone S-complete: close() wiring ✅ DONE
 
-**Written:** 2026-06-02 (session 15)
-**Session:** Milestone 4d — §2.3 entity-column single-writer assertion + §2.4 stateless lighting reference mod; 68 tests green.
+**Written:** 2026-06-02 (session 16)
+**Session:** Milestone S-complete — `LatticeServer.close()` wired into `MinecraftServer.stopServer()` via patch 0006; session-16 roadmap + DECISIONS.md docs committed. 68 tests green (unchanged).
 **Next instance:** read `CLAUDE.md` and this file for state.
 
 ---
 
 ## 1. Where we are
 
-**Phase 0–4 PoC complete. Milestone S live gate DONE. Phase 4b: 4b.0–4b.3 done, 4b.4 deferred. Milestone K: ✅ COMPLETE (K1+K2+K3). Milestone 4d: ✅ COMPLETE (§2.3 + §2.4). 68 tests green.**
+**Phase 0–4 PoC complete. Milestone S: ✅ COMPLETE (session 16; close() wired, live gate green). Phase 4b: 4b.0–4b.3 done, 4b.4 deferred. Milestone K: ✅ COMPLETE. Milestone 4d: ✅ COMPLETE. 68 tests green.**
 
-Actual baseline at session 15 start: 65 tests (the HANDOFF said 62, but the K3-hardening commit added 3 more tests for `@JvmField` reflection assertions). This session adds 3 more → 68 total.
+### Session 16 (this session): Milestone S-complete
 
-**Next milestone: Phase 5 (native worldgen, as a reference mod) or any remaining 4d/S deferred items.**
+**S was ~90% done from session 13.** The live gate (4 regions / 4 schedCores / 100 ticks bit-identical to `run/baseline-hash.log`) was already green. Remaining item: wire `LatticeServer.close()` into the server shutdown path.
 
-### Session 15 (this session): Milestone 4d
+**Key decision confirmed by review:** the `registerSync` framework (generic callback-based sync for arbitrary component types) was **not built** — it is YAGNI with no second consumer in S-complete's scope and no unit-testable verification path. The single caller (`MOVEMENT_CARVED`) stays hardcoded. The seam belongs to the ecosystem-cut milestone when a second subsystem is actually being synced.
+
+**GlobalTickThread intentionally deferred** — no test exists to prove the global/regional split is outcome-neutral; the headless scenario has no player-join/save/console to route through it. It is not needed for the correctness gate at `coordCores=1`. When it's needed, write the test first (4b.0 method).
+
+New/modified files:
+
+| Change | Detail |
+|---|---|
+| `patches/server/0006-Milestone-S-complete-wire-LatticeServer.close-into-M.patch` | Adds `this.lattice.close()` to `MinecraftServer.stopServer()` right after `LOGGER.info("Stopping server")`, before `getConnection().stop()`. Shuts down RegionCoordinator thread pool and all per-region scheduler pools on server halt. |
+| `DECISIONS.md` | Engine-boundary mechanism-vs-policy ADR (3-layer model, supersedes "chunk management → mod" framing). |
+| `ROADMAP.md` | Session-16 direction update: S marked ✅ complete, GlobalTickThread deferred note, timeline resequenced (S-complete → 4b.4 spatial region model). |
+
+**S-complete scope (what "complete" means here):** live gate green + close() wired. GlobalTickThread is its own future item. The N-component sync generalization is YAGNI (no second synced subsystem exists until ecosystem-cut milestone).
+
+**Next milestone: 4b.4 — spatial region model.** Replace `entityId % N` sharding with a position-based region model. This is the design's hardest invariant. Write the spatial-split oracle test first (4b.0 method). See ROADMAP §4.
+
+### Session 15 (previous): Milestone 4d
 
 New/modified files:
 

@@ -15,11 +15,11 @@ On any conflict, the design doc wins. This file is the *forward plan*; it does n
 | 2 — Determinism harness + RNG/registry cleanse | ✅ complete |
 | 3 — Intra-region parallelism (axis B) | ✅ PoC complete (entity-range splitting, flat hash) |
 | 4 — Inter-region parallelism (axis A) | ⚠️ **PoC exit met** (4a+4c+4e); 4b/GlobalTickThread remain; 4d ✅ complete |
-| S — Live server integration | ⚠️ **Core done** (LatticeServer redesign, multi-region wiring, 0005 patch); GlobalTickThread + close() deferred |
+| S — Live server integration | ✅ **S-complete** (session 16): close() wired; live gate green (4 regions / 4 schedCores / 100 ticks bit-identical). GlobalTickThread deferred (no test, no headless scenario) |
 | 5 — Native worldgen | ⬜ not started |
 | 6 — Block cascade + redstone hook | ⬜ not started |
 
-**68 tests green** (session 15; +4d §2.3 + §2.4). `DeterminismHarnessTest` 23, `EcsTest` 12, `RegionCoordinatorTest` 15, `LatticeServerTest` 6, `KotlinInteropTest` 2, `KtMovementSystemTest` 4, `KtExampleModTest` 3, `KtLightingSystemTest` 3.
+**68 tests green** (sessions 15–16; unchanged). `DeterminismHarnessTest` 23, `EcsTest` 12, `RegionCoordinatorTest` 15, `LatticeServerTest` 6, `KotlinInteropTest` 2, `KtMovementSystemTest` 4, `KtExampleModTest` 3, `KtLightingSystemTest` 3.
 Peak measured speedup **3.85×** at (A=4, B=2), flat world-state hash across all configs — the thesis is demonstrated for the PoC.
 
 **The new directive (2026-06-02):** Kotlin becomes the **primary mod-development language**; Java stays fully supported. See Milestone K and `DECISIONS.md` 2026-06-02.
