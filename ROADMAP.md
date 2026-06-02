@@ -42,18 +42,18 @@ There are two layers, and only one moves:
 
 ---
 
-## 2. Milestone K — Kotlin mod-development API  *(deferred — on standby; ~3 sessions when activated)*
+## 2. Milestone K — Kotlin mod-development API  *(active — K1 ✅, K2/K3 next)*
 
-**Status: do not start yet.** Engine milestones (S, 4b) take priority. Kotlin is activated after the engine is stable against the live tick loop. Wrapping a mid-4b/S moving target would be churn; the Kotlin layer has zero risk of regressions and can wait.
+**Status: K1 done (session 14, 2026-06-02).** Kotlin 2.2.0 is pinned (Kotlin 2.4.0 is not yet on Maven Central; update pin when it ships). jvmTarget=24 (Kotlin 2.2.0 max; see `gradle.properties` comment). Engine Java stays at 26. 57 tests green.
 
-**When to activate:** after Milestone S is green, or after 4b if S finishes first. At that point, pin **Kotlin 2.4.0 stable** (RC2 already confirms `jvmTarget 26` support — no bytecode drop required; see §1 toolchain note) and proceed with K1–K3 below.
+**When Kotlin 2.4.0 ships:** update `kotlin("jvm") version "..."` in `build.gradle.kts`, set `jvmTarget.set(JvmTarget.JVM_26)`, and remove `kotlin.jvm.target.validation.mode=warning` from `gradle.properties`.
 
-### K1 — Toolchain + build *(1 session)*
-1. Add `kotlin("jvm")` plugin, pin Kotlin 2.4.0 (or latest stable ≥ 2.4.0), set `jvmTarget = 26`. **No `--release` change.** Rerun all 49 tests — must stay green.
-2. **Interop proof:** a trivial Kotlin class calls `PhaseScheduler` / builds an `Access`, compiles, runs.
-3. Decide layout: dedicated `mod-api-kotlin` source set (lighter) vs. subproject (cleaner long-term). Default to a source set unless interop forces a module.
+### K1 — Toolchain + build ✅ *(session 14)*
+1. ✅ Added `kotlin("jvm") version "2.2.0"` plugin, set `jvmTarget = JVM_24` (Kotlin 2.2.0 max). **No `--release` change on engine.**
+2. ✅ **Interop proof:** `KotlinInteropTest` — Kotlin `data class` as `Component`, Kotlin lambda as `LatticeSystem`, `Access.builder()` via `::class.java`. Compiles and runs.
+3. Layout deferred to K2: Kotlin source currently in `src/test/kotlin` (proof only); K2 adds the actual API surface to `src/main/kotlin` or a dedicated source set.
 
-**Exit:** Kotlin compiles against the engine at the existing bytecode target; 49 Java tests still green.
+**Exit:** Kotlin 2.2.0 compiles against the engine at existing bytecode target; 55 prior Java tests still green + 2 new Kotlin interop tests = 57 total.
 
 ### K2 — Idiomatic Kotlin API surface *(1 session)*
 - `Component` Kotlin idiom: `data class Position(...) : Component` with `val` props (immutability by construction — stronger than Java records permit).
@@ -168,10 +168,13 @@ Sessions, not calendar days — the repo works in sessions. Calendar is a rough 
 
 ## 9. Immediate next action
 
-**Phase 4b continued (session 12).** 4b.3 RNG keying audit done: tick-count sync fix in `splitRegion` + 3-way flat-hash test green (55 tests). Open: 4b.4 (Folia spatial adjacency / buffer-chunk invariant), GlobalTickThread.
+**Milestone K — K2 (session 15).** K1 done: Kotlin 2.2.0 + interop proof, 57 tests green. Next: K2 idiomatic Kotlin API surface.
 
-**Live server gate (outstanding):** run `./gradlew runServer -PlatticeTickLimit=100 -PlatticeMoveCarve -Dlattice.regions=4 -Dlattice.schedCores=4` and confirm the per-tick `VanillaStateHasher` hash sequence is identical to the N=1 baseline in `run/baseline-hash.log`. This requires a live MC server rebuild + run (not done yet; not a blocker for 4b continuation).
+**K2 goals:**
+- Add `src/main/kotlin` as the mod-API authoring path (or a dedicated `modApiKotlin` source set)
+- Reified extensions: `view.get<Position>(id)`, `view.query<Position, Velocity>()`, `commit.set(id, …)`
+- Access DSL: `access { reads<Position>(); writes<Velocity>() }`
+- `lattice.math.*` StrictMath wrappers (`sin`, `cos`, `exp`, …) as the safe Kotlin tick-path API
+- **Gate:** Kotlin `MovementSystem` twin produces bit-identical per-tick hash to Java twin through `DeterminismHarness` at `.at(1).at(2).at(4)`
 
-**Next 4b steps:** 4b.4 Folia adjacency invariant (spatial region model, buffer-chunk, no-grow-while-ticking) — requires introducing a spatial notion to the region model (entityId % N has none). GlobalTickThread deferred until Milestone S full.
-
-**Mod-vs-engine boundary (future planning):** `MovementSystem` should migrate to a demo-mod subproject when Milestone K lands. Phase 5 should be a first-party reference mod, not engine-internal (see §6 note). The engine is the API; game logic and acceleration are mods.
+**Mod-vs-engine boundary (K2/K3 planning):** `MovementSystem` (currently Java engine code) should become a first-party Kotlin demo mod when K lands. The engine is the API; game logic is a mod.

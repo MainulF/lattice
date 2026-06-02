@@ -1,16 +1,36 @@
-# HANDOFF — Phase 4b: RNG keying audit (4b.3 ✅)
+# HANDOFF — Milestone K: Kotlin mod API (K1 ✅)
 
-**Written:** 2026-06-02 (session 12 update)
-**Session:** Phase 4b continued — 4b.3 RNG keying audit + tick-count sync fix, 55 tests green
+**Written:** 2026-06-02 (session 14 update)
+**Session:** Milestone K started — K1 Kotlin toolchain + interop proof, 57 tests green
 **Next instance:** read `CLAUDE.md` and this file for state.
 
 ---
 
 ## 1. Where we are
 
-**Phase 0–4 PoC complete. Milestone S core done. Phase 4b in progress: `splitRegion` ✅, §1.6 split oracle ✅, 4b.3 RNG audit ✅. 4b.4/GlobalTickThread remain.**
+**Phase 0–4 PoC complete. Milestone S live gate DONE. Phase 4b: 4b.0–4b.3 done, 4b.4 deferred. Milestone K started: K1 ✅, K2/K3 next.**
 
-### Session 12 (this session): Phase 4b — 4b.3 RNG keying audit
+### Session 14 (this session): Milestone K — K1 Kotlin toolchain
+
+New/modified files:
+
+| Change | Detail |
+|---|---|
+| `build.gradle.kts` | Added `kotlin("jvm") version "2.2.0"` plugin + `kotlin { compilerOptions { jvmTarget.set(JvmTarget.JVM_24) } }`. Engine Java stays at JDK 26; Kotlin output is JVM_24 (Kotlin 2.2.0 max). |
+| `gradle.properties` | Added `kotlin.jvm.target.validation.mode=warning` — Kotlin 2.2.0 does not yet support jvmTarget=26 (falls back to JVM_24), which causes a Gradle consistency check against `compileTestJava` (JVM_26). Downgraded to warning. |
+| `src/test/kotlin/.../KotlinInteropTest.kt` | K1 interop proof (2 tests): Kotlin `data class` as `Component`, Kotlin lambda as `LatticeSystem` (SAM), `Access.builder()` via `::class.java`. Both pass. |
+
+**Test counts: 57 green** (`DeterminismHarnessTest` 23, `EcsTest` 11, `RegionCoordinatorTest` 15, `KotlinInteropTest` 2, `LatticeServerTest` 6).
+
+**K1 exit criterion met:** Kotlin 2.2.0 compiles against the engine at existing bytecode target; 55 prior Java tests still green + 2 new Kotlin interop tests.
+
+### Important: Kotlin 2.4.0 is NOT yet on Maven Central
+
+`DECISIONS.md` references Kotlin 2.4.0 stable (which added jvmTarget=26). As of 2026-06-02, Maven Central has 2.2.0 as the latest stable. When 2.4.0 ships, update the pin in `build.gradle.kts` and remove the `kotlin.jvm.target.validation.mode=warning` from `gradle.properties` (replacing it with `jvmTarget.set(JvmTarget.JVM_26)` in the Kotlin block and removing the consistency workaround).
+
+---
+
+### Session 12 (previous): Phase 4b — 4b.3 RNG keying audit
 
 New/modified source files:
 

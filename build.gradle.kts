@@ -1,7 +1,9 @@
 import java.util.zip.ZipInputStream
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
     java
+    kotlin("jvm") version "2.2.0"
     id("org.spongepowered.gradle.vanilla") version "0.3.2"
 }
 
@@ -36,6 +38,15 @@ java {
         languageVersion = JavaLanguageVersion.of(26)
     }
 }
+
+kotlin {
+    // Kotlin 2.2.0 does not yet support jvmTarget=26; explicitly pin to 24 (highest supported).
+    // Engine Java stays at 26. Kotlin output at 24 runs fine on JDK 26.
+    compilerOptions {
+        jvmTarget.set(JvmTarget.JVM_24)
+    }
+}
+
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -126,6 +137,13 @@ tasks.named<JavaExec>("runServer") {
     if (moveCarve != null) {
         jvmArgs("-Dlattice.movementCarved=1")
         logger.lifecycle("[Lattice] MovementSystem carve enabled")
+    }
+    // Multi-region / parallelism flags: accept via -Dlattice.* on the Gradle command line.
+    // Gradle sets -D args as JVM properties on the build JVM; we read them here and forward
+    // to the server JVM so the syntax ./gradlew runServer -Dlattice.regions=4 works as written.
+    listOf("lattice.regions", "lattice.coordCores", "lattice.schedCores").forEach { key ->
+        val v = System.getProperty(key)
+        if (v != null) jvmArgs("-D$key=$v")
     }
 }
 
