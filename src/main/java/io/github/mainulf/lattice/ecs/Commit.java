@@ -39,4 +39,23 @@ public interface Commit {
      * {@code targetId} field (the established pattern, following {@code KtLightingSystem}).
      */
     void messageToEntity(long targetEntityId, Object payload);
+
+    /**
+     * Enqueue a block update for cascade processing in BLOCK_FX sub-phases (§2.5).
+     *
+     * <p>After all main-tick phases complete, the {@link PhaseScheduler} drains the queue,
+     * sorts entries by {@link BlockPos} (deterministic position order), partitions them via
+     * the registered {@link BlockUpdatePartitioner}, and delivers each partition as a
+     * {@link java.util.List} of {@link BlockUpdateEntry} objects in the BLOCK_FX inbox.
+     * BLOCK_FX systems that handle cascade filter their inbox for {@link BlockUpdateEntry}
+     * instances and may call this method again to propagate further hops.
+     *
+     * <p>Updates that exceed {@link PhaseScheduler#setMaxCascadeDepth the max cascade depth}
+     * in a single tick are dropped (not carried to the next tick). This is the intended
+     * "bounded sub-phases per tick" policy from §2.5.
+     *
+     * @param pos      block-space position; used for position-sorted firing order
+     * @param payload  arbitrary payload delivered verbatim inside the {@link BlockUpdateEntry}
+     */
+    void enqueueBlockUpdate(BlockPos pos, Object payload);
 }

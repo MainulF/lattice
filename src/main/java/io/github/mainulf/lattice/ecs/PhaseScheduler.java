@@ -73,6 +73,15 @@ public final class PhaseScheduler implements AutoCloseable {
     /** Pending entity-addressed messages from the last completed tick. Cleared at tick start. */
     private final List<CommitBuffer.EntityMessageOp> pendingEntityMessages = new ArrayList<>();
 
+    /** Block updates enqueued this tick; drained into cascade sub-phases after the main loop. */
+    private final List<BlockUpdateEntry> pendingBlockUpdates = new ArrayList<>();
+
+    /** Max cascade sub-phases per tick; updates beyond this depth are dropped (§2.5). */
+    private int maxCascadeDepth = 8;
+
+    /** Partitioner for block-update cascade; default is serial identity. */
+    private BlockUpdatePartitioner blockUpdatePartitioner = BlockUpdatePartitioner.IDENTITY;
+
     /**
      * Messages delivered to this region before the current tick (populated by
      * {@link RegionCoordinator} or {@link Region#deliverMessages}). Immutable during
@@ -111,6 +120,25 @@ public final class PhaseScheduler implements AutoCloseable {
             pool.shutdown();
             pool = null;
         }
+    }
+
+    /**
+     * Set the maximum number of BLOCK_FX cascade sub-phases per tick.
+     * Updates that remain in the queue after this many hops are dropped (§2.5 "bounded
+     * sub-phases per tick"). Default is 8. Must be called before the first tick.
+     */
+    public void setMaxCascadeDepth(int depth) {
+        if (depth < 0) throw new IllegalArgumentException("maxCascadeDepth must be >= 0");
+        maxCascadeDepth = depth;
+    }
+
+    /**
+     * Set the block-update partitioner used during cascade sub-phases.
+     * Default is {@link BlockUpdatePartitioner#IDENTITY} (serial, always correct).
+     * Must be set before the first tick; changing mid-run voids determinism.
+     */
+    public void setBlockUpdatePartitioner(BlockUpdatePartitioner p) {
+        this.blockUpdatePartitioner = (p != null) ? p : BlockUpdatePartitioner.IDENTITY;
     }
 
     /**
@@ -199,10 +227,11 @@ public final class PhaseScheduler implements AutoCloseable {
         register(id, system, access, def.phase(), def.priority());
     }
 
-    /** Run one full tick: every phase in enum order. */
+    /** Run one full tick: every phase in enum order, followed by BLOCK_FX cascade sub-phases. */
     public void tick() {
         pendingMessages.clear();
         pendingEntityMessages.clear();
+        pendingBlockUpdates.clear();
         accComputeNs = 0;
         accCommitNs  = 0;
         // Capture the inbox snapshot for this tick; reset for next tick.
@@ -211,6 +240,20 @@ public final class PhaseScheduler implements AutoCloseable {
         for (Phase phase : Phase.values()) {
             runPhase(phase, tickInbox);
         }
+        // Block-update cascade sub-phases (§2.5). Position-sorted, partition-parallel if a
+        // partitioner is registered. Updates beyond maxCascadeDepth are dropped.
+        // NOTE: cascade BLOCK_FX runs re-derive the same RNG stream (tickCount not yet
+        // incremented), so a cascade system draws identical values each hop — documented
+        // limitation; do not rely on RNG within cascade handlers.
+        int depth = 0;
+        while (!pendingBlockUpdates.isEmpty() && depth < maxCascadeDepth) {
+            List<BlockUpdateEntry> batch = new ArrayList<>(pendingBlockUpdates);
+            pendingBlockUpdates.clear();
+            batch.sort(Comparator.comparing(BlockUpdateEntry::pos));
+            runCascadePartitions(blockUpdatePartitioner.partition(batch));
+            depth++;
+        }
+        pendingBlockUpdates.clear(); // drop any remaining updates that exceeded max depth
         tickCount++;
         lastComputeNs = accComputeNs;
         lastCommitNs  = accCommitNs;
@@ -430,6 +473,73 @@ public final class PhaseScheduler implements AutoCloseable {
         for (CommitBuffer buf : buffers) {
             pendingMessages.addAll(buf.messages());
             pendingEntityMessages.addAll(buf.entityMessages());
+        }
+
+        // 5. Block update ops — collect for the cascade loop in tick()
+        for (CommitBuffer buf : buffers) {
+            for (CommitBuffer.BlockUpdateOp op : buf.blockUpdateOps()) {
+                pendingBlockUpdates.add(new BlockUpdateEntry(op.pos(), op.payload()));
+            }
+        }
+    }
+
+    /**
+     * Run a sorted-and-partitioned batch of block updates as BLOCK_FX cascade sub-phases.
+     *
+     * <p>Serial path (single partition or no pool): each partition runs serially via
+     * {@link #runPhaseSerial}. Parallel path (pool present + multiple partitions): each
+     * partition runs serially on a pool thread concurrently with other partitions. Within a
+     * partition, entity-range parallelism is intentionally not applied — parallelism here is
+     * at the partition level (independent networks), not the entity level.
+     */
+    private void runCascadePartitions(List<List<BlockUpdateEntry>> partitions) {
+        List<Registration> blockFxSystems = registrations.stream()
+            .filter(r -> r.phase() == Phase.BLOCK_FX)
+            .sorted(Comparator.comparingInt(Registration::priority).thenComparing(Registration::id))
+            .toList();
+        if (blockFxSystems.isEmpty()) return;
+        validateNoAmbiguities(blockFxSystems);
+
+        if (pool != null && partitions.size() > 1) {
+            // Each partition executes serially on a pool thread (partition-level parallelism).
+            List<Future<List<CommitBuffer>>> futures = new ArrayList<>(partitions.size());
+            for (List<BlockUpdateEntry> partition : partitions) {
+                if (partition.isEmpty()) continue;
+                List<Object> inbox = List.copyOf(partition);
+                futures.add(pool.submit(() -> runPhaseSerial(blockFxSystems, inbox)));
+            }
+            List<CommitBuffer> allBuffers = new ArrayList<>();
+            long t0 = System.nanoTime();
+            for (Future<List<CommitBuffer>> f : futures) {
+                try {
+                    allBuffers.addAll(f.get());
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new RuntimeException("Cascade interrupted during partition execution", e);
+                } catch (ExecutionException e) {
+                    Throwable cause = e.getCause();
+                    if (cause instanceof RuntimeException re) throw re;
+                    if (cause instanceof Error err) throw err;
+                    throw new RuntimeException("System threw during cascade partition execution", cause);
+                }
+            }
+            long t1 = System.nanoTime();
+            applyCommits(allBuffers);
+            long t2 = System.nanoTime();
+            accComputeNs += t1 - t0;
+            accCommitNs  += t2 - t1;
+        } else {
+            for (List<BlockUpdateEntry> partition : partitions) {
+                if (partition.isEmpty()) continue;
+                List<Object> inbox = List.copyOf(partition);
+                long t0 = System.nanoTime();
+                List<CommitBuffer> buffers = runPhaseSerial(blockFxSystems, inbox);
+                long t1 = System.nanoTime();
+                applyCommits(buffers);
+                long t2 = System.nanoTime();
+                accComputeNs += t1 - t0;
+                accCommitNs  += t2 - t1;
+            }
         }
     }
 }
