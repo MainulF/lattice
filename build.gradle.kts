@@ -169,6 +169,24 @@ tasks.register<JavaExec>("runBenchmark") {
     })
 }
 
+tasks.register<JavaExec>("runWorldgenBenchmark") {
+    group = "lattice"
+    description = "Run the Phase 5 worldgen noise throughput benchmark (scalar vs. Vector API)"
+    dependsOn("classes")
+    classpath = sourceSets.main.get().runtimeClasspath
+    mainClass.set("io.github.mainulf.lattice.worldgen.WorldgenBenchmark")
+    javaLauncher.set(javaToolchains.launcherFor {
+        languageVersion.set(JavaLanguageVersion.of(26))
+    })
+    // Vector API (incubating) needed for VectorNoiseKernel; without it the probe falls
+    // back to scalar and "speedup" reads 1.0× — a green-looking lie.
+    // FFM flag suppresses the restricted-API warning from OffTickContext's Arena.ofShared().
+    jvmArgs(
+        "--add-modules", "jdk.incubator.vector",
+        "--enable-native-access=ALL-UNNAMED"
+    )
+}
+
 tasks.register("applyPatches") {
     group = "lattice"
     description = "Extract decompiled MC sources to work/server and apply committed patches"

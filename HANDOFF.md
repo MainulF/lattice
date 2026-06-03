@@ -1,14 +1,64 @@
-# HANDOFF — Phase 5 PoC: OffTickContext + PerlinNoise oracle + VectorNoiseKernel (complete)
+# HANDOFF — Phase 5 deep: WorldgenBenchmark throughput measurement (complete)
 
-**Written:** 2026-06-03 (session 23)
-**Session:** Phase 5 native worldgen PoC — OffTickContext engine seam + PerlinNoise scalar oracle + VectorNoiseKernel FMA shim + NoiseKernelProvider capability probe + fallback branch test coverage; 7 new tests; 91 total green, 0 skipped.
+**Written:** 2026-06-03 (session 24)
+**Session:** Phase 5 deep — `WorldgenBenchmark` throughput benchmark + `runWorldgenBenchmark` Gradle task; 91 tests green, 0 skipped (unchanged).
 **Next instance:** read `CLAUDE.md` and this file for state.
 
 ---
 
 ## 1. Where we are
 
-**Phase 0–4 PoC complete. Milestone S: ✅ COMPLETE. GlobalTickThread: ✅ COMPLETE. Phase 4b: 4b.0–4b.4(a) done; 4b.4(b) deferred. Milestone K: ✅ COMPLETE. Milestone 4d: ✅ COMPLETE. Ecosystem Cut Thread A: ✅ COMPLETE. Ecosystem Cut Thread B: ✅ COMPLETE. `regionFor()` port: ✅ COMPLETE. Phase 5 PoC: ✅ COMPLETE. 91 tests green, 0 skipped.**
+**Phase 0–4 PoC complete. Milestone S: ✅ COMPLETE. GlobalTickThread: ✅ COMPLETE. Phase 4b: 4b.0–4b.4(a) done; 4b.4(b) deferred. Milestone K: ✅ COMPLETE. Milestone 4d: ✅ COMPLETE. Ecosystem Cut Thread A: ✅ COMPLETE. Ecosystem Cut Thread B: ✅ COMPLETE. `regionFor()` port: ✅ COMPLETE. Phase 5 PoC: ✅ COMPLETE. Phase 5 throughput bench: ✅ COMPLETE. 91 tests green, 0 skipped.**
+
+### Session 24 (this session): Phase 5 deep — WorldgenBenchmark
+
+**What was built:** `WorldgenBenchmark` class + `runWorldgenBenchmark` Gradle task. Completes the Phase 5 quantitative story: proves throughput at 64/256/1024/4096 batch sizes, embeds the §4.3 tolerance gate, mirrors the `EcsBenchmark` discipline.
+
+New files:
+
+| File | Role |
+|---|---|
+| `worldgen/WorldgenBenchmark.java` | Phase 5 throughput benchmark. Sweeps `fill()` at 4 batch sizes, warmup + 3-trial median, embedded tolerance gate (max abs diff < 1e-4). Scalar oracle always runs; Vector shim runs when `jdk.incubator.vector` is present. |
+
+Build change: `runWorldgenBenchmark` Gradle task in `build.gradle.kts` — `JavaExec` on `WorldgenBenchmark.main`, carries `--add-modules jdk.incubator.vector` and `--enable-native-access=ALL-UNNAMED` (without the module flag, the probe falls back to scalar and "speedup" reads 1.0× — a green-looking lie). Mirrors `runBenchmark` task structure.
+
+**Key benchmark results (5700G / JDK 26, RTX 3060 Ti — Java Vector API, SPECIES_PREFERRED = 8-wide float)**
+
+| Kernel | Batch | Throughput (Msamples/s) | Speedup |
+|---|---|---|---|
+| scalar | 64   | 48.4 | 1.00× |
+| vector | 64   | 23.4 | **0.48×** |
+| scalar | 256  | 44.6 | 1.00× |
+| vector | 256  | 35.3 | **0.79×** |
+| scalar | 1024 | 45.4 | 1.00× |
+| vector | 1024 | 35.7 | **0.79×** |
+| scalar | 4096 | 44.7 | 1.00× |
+| vector | 4096 | 32.9 | **0.74×** |
+
+**Tolerance gate: PASS** (max diff = 8.34e-07, well within 1e-4 limit).
+
+**Diagnosis — why the Vector shim is slower than scalar:**
+- `VectorNoiseKernel` vectorizes ONLY the fade polynomial (5 FP ops per coord, `t^3*(t*(6t-15)+10)` via FMA).
+- All 8 permutation-table lookups per sample remain scalar (no efficient gather over `int[]` in Java Vector API).
+- The overhead of: loading floats into vectors → FMA fade → extract back to `float[]` → scalar perm lookups → scalar gradient + trilinear interp **exceeds** the FMA savings.
+- The scalar oracle `PerlinNoise` is a straight-line hot path with no Java object overhead — JIT compiles it very tightly.
+
+**What this tells us for Phase 5 deep / Phase 6:**
+- A genuinely fast worldgen noise kernel needs native (C/CUDA) downcalls where the permutation table is a `short[]` that can be loaded into a SIMD gather, not a reflection-loaded Java class.
+- The current `VectorNoiseKernel` is a correct architecture *demonstration* (engine seam, capability probe, tolerance gate) — it proves the plumbing works. It is **not** a performance win on this JVM.
+- For the Phase 5 "headline curve" (throughput vs scalar), native downcalls via `Linker.downcallHandle` (FFM §4) are the correct next step when GPU/C work is in scope.
+
+**What was NOT done (intentionally deferred):**
+- Live chunk-gen wiring (needs Phase 6 block state).
+- GPU/CUDA native downcalls (needs C shim; the benchmark result above quantifies why they're needed).
+- Off-heap SoA buffers sharing ECS column layout (full §4.2 story).
+- 4b.4(b) Folia adjacency invariant — still deferred.
+
+**Key design invariants (do not break):**
+- `runWorldgenBenchmark` task MUST carry both `--add-modules jdk.incubator.vector` AND `--enable-native-access=ALL-UNNAMED`. Removing either causes the probe to fall back to scalar, making the speedup column a lie.
+- The tolerance gate is embedded before the timing loop (same discipline as `EcsBenchmark`). If it fails, the benchmark prints FAIL but continues — timing still runs.
+
+---
 
 ### Session 23 (this session): Phase 5 native worldgen PoC
 

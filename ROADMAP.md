@@ -16,10 +16,10 @@ On any conflict, the design doc wins. This file is the *forward plan*; it does n
 | 3 — Intra-region parallelism (axis B) | ✅ PoC complete (entity-range splitting, flat hash) |
 | 4 — Inter-region parallelism (axis A) | ⚠️ **PoC exit met** (4a+4c+4e); 4b/GlobalTickThread remain; 4d ✅ complete |
 | S — Live server integration | ✅ **S-complete** (session 16+22): close() wired; live gate green (4 regions / 4 schedCores / 100 ticks bit-identical). GlobalTickThread ✅ complete (session 22). |
-| 5 — Native worldgen | ⚠️ **PoC complete** (session 23): OffTickContext seam + PerlinNoise oracle + VectorNoiseKernel + NoiseKernelProvider; 7 new tests green (incl. fallback branch coverage) |
+| 5 — Native worldgen | ⚠️ **PoC + bench complete** (sessions 23–24): OffTickContext seam + PerlinNoise oracle + VectorNoiseKernel + NoiseKernelProvider + WorldgenBenchmark; 7 tests green. Throughput bench: scalar ~45 Msamples/s; FMA-only shim ~33–35 Msamples/s (slower — perm lookups dominate; native downcalls needed for real speedup) |
 | 6 — Block cascade + redstone hook | ⬜ not started |
 
-**91 tests green, 0 skipped** (session 23). `DeterminismHarnessTest` 23, `EcsTest` 12, `RegionCoordinatorTest` 18, `LatticeServerTest` 15, `KotlinInteropTest` 2, `KtMovementSystemTest` 4, `KtExampleModTest` 3, `KtLightingSystemTest` 3, `DemoMovementSystemTest` 4, `WorldgenNoiseTest` 7 (+7: scalar oracle determinism, fill==sample loop, FFM off-heap pipeline, provider probe, vector-vs-scalar tolerance gate, select(false) fallback, select(true) accelerated path).
+**91 tests green, 0 skipped** (session 24). `DeterminismHarnessTest` 23, `EcsTest` 12, `RegionCoordinatorTest` 18, `LatticeServerTest` 15, `KotlinInteropTest` 2, `KtMovementSystemTest` 4, `KtExampleModTest` 3, `KtLightingSystemTest` 3, `DemoMovementSystemTest` 4, `WorldgenNoiseTest` 7.
 Peak measured speedup **3.85×** at (A=4, B=2), flat world-state hash across all configs — the thesis is demonstrated for the PoC.
 
 **The new directive (2026-06-02):** Kotlin becomes the **primary mod-development language**; Java stays fully supported. See Milestone K and `DECISIONS.md` 2026-06-02.
@@ -180,10 +180,11 @@ sharding with no spatial notion (4b.4). The next two milestones close that gap.
 | Window | Milestone | Sessions | Confidence |
 |---|---|---|---|
 | ~~now~~ **✅ done** | **GlobalTickThread** — `vanillaTick.run()` before `coordinator.tick()` on calling thread; OPAQUE seam removed; 84 tests green | 1 | ✅ |
-| ~~now~~ **✅ done** | **Phase 5 native worldgen PoC** — `OffTickContext` FFM seam; `PerlinNoise` scalar oracle; `VectorNoiseKernel` FMA shim; `NoiseKernelProvider` capability probe; 5 tests green; 89 total | 1 | ✅ |
-| **now** | **Phase 5 deep / Phase 6 pre-work** — live chunk-gen wiring (needs Phase 6 block state), OR 4b.4(b) Folia adjacency invariant (Phase-6 pre-work), OR Phase 6 block cascade | 4+ | Low |
+| ~~now~~ **✅ done** | **Phase 5 native worldgen PoC** — `OffTickContext` FFM seam; `PerlinNoise` scalar oracle; `VectorNoiseKernel` FMA shim; `NoiseKernelProvider` capability probe; 7 tests green; 91 total | 1 | ✅ |
+| ~~now~~ **✅ done** | **Phase 5 throughput bench** — `WorldgenBenchmark` + `runWorldgenBenchmark` task; scalar ~45 Msamples/s; FMA shim ~33–35 Msamples/s (slower — perm lookups dominate; quantifies why native downcalls are needed) | 1 | ✅ |
+| **now** | **Phase 6 block cascade** — block-update enqueue; `BLOCK_FX` sub-phases; deterministic firing order; §2.5 partition hook. Oracle-test-first (4b.0 method). | 4+ | Low |
 
-*Done and out of the timeline:* **K** (Kotlin mod API, session 14), **4d** (cleanses, session 15), **S-complete** (session 16), **4b.4(a)** (spatial repartition mechanism, session 17), **Thread A** (DemoMovementSystem reference mod, session 18), **Thread B partial** (spatial API + non-inbox-mover gate, session 19), **Thread B complete** (`messageToEntity` entity-addressed messages + mixed-consumer §1.6 oracle, session 20), **`regionFor()` port** (`entityRegionIndex` map + `syncEntity` extraction + fail-first oracle, session 21), **GlobalTickThread** (vanilla tick moved to calling thread; OPAQUE seam removed; 84 tests green, session 22).
+*Done and out of the timeline:* **K** (Kotlin mod API, session 14), **4d** (cleanses, session 15), **S-complete** (session 16), **4b.4(a)** (spatial repartition mechanism, session 17), **Thread A** (DemoMovementSystem reference mod, session 18), **Thread B partial** (spatial API + non-inbox-mover gate, session 19), **Thread B complete** (`messageToEntity` entity-addressed messages + mixed-consumer §1.6 oracle, session 20), **`regionFor()` port** (`entityRegionIndex` map + `syncEntity` extraction + fail-first oracle, session 21), **GlobalTickThread** (vanilla tick moved to calling thread; OPAQUE seam removed; 84 tests green, session 22), **Phase 5 throughput bench** (`WorldgenBenchmark` + `runWorldgenBenchmark` task; scalar ~45 Msamples/s, session 24).
 
 **4b.4 is the high-variance item** — the design calls split/merge "the single hardest invariant in
 the whole design," and 4b.4 specifically needs a *spatial* region model the current `entityId % N`
@@ -196,26 +197,19 @@ previously absent from the roadmap.
 
 ## 9. Immediate next action
 
-**Phase 5 native worldgen PoC: ✅ COMPLETE (session 23).** 89 tests green. `OffTickContext` FFM seam in engine (`ecs/`); `PerlinNoise` scalar oracle + `VectorNoiseKernel` FMA shim + `NoiseKernelProvider` capability probe in `worldgen/` reference mod. Five tests: scalar determinism, fill==sample, FFM Arena pipeline, provider probe, vector-vs-scalar tolerance gate (max diff < 1e-4).
+**Phase 5 throughput bench: ✅ COMPLETE (session 24).** 91 tests green (unchanged). `WorldgenBenchmark` + `runWorldgenBenchmark` Gradle task. Scalar oracle: ~45 Msamples/s. FMA-only Vector shim: ~33–35 Msamples/s (**slower** — permutation-table lookups are scalar and dominate; FMA on the fade polynomial alone is not enough). Tolerance gate: PASS (max diff = 8.34e-07).
 
-**What Phase 5 PoC proves:**
-- Engine seam (`OffTickContext`) provides Arena + fenced executor; mod consumes only public API — boundary discipline holds.
-- Scalar oracle is bit-deterministic; fill() == loop of sample() — the oracle contract is provably correct.
-- FMA-accelerated Vector API path produces output within 1e-4 of scalar — the tolerance gate works.
-- FFM off-heap pipeline (Arena → MemorySegment → off-tick submit → read back) works end-to-end.
-
-**What Phase 5 PoC deliberately omits (deferred):**
-- Live chunk-gen wiring into `MinecraftServer` — needs block state (Phase 6 prerequisite).
-- GPU/CUDA native downcalls — needs a C shim; separate lift.
-- Off-heap SoA sharing ECS column layout — the full §4.2 story; next Phase 5 session.
-- Throughput benchmark for worldgen (`runWorldgenBenchmark` task) — next session.
+**Key finding:** the current `VectorNoiseKernel` is an architecture demonstration, not a performance win. A real throughput improvement requires native (C/CUDA) downcalls via `Linker.downcallHandle` (FFM §4) where the permutation table can be loaded into a SIMD gather register. This quantifies the motivation for GPU/native work in the Phase 5 long tail.
 
 **Open items on the horizon (choose next):**
 
-1. **Phase 5 deep** — live chunk-gen wiring OR off-heap SoA buffer OR `runWorldgenBenchmark` task. No hard blocker except chunk-gen needs block state.
+1. **Phase 6 block cascade + redstone hook** — the next major milestone; 4+ sessions; high variance. Oracle-test-first: write a failing `blockUpdate_firingOrder_deterministicAcrossCoreCounts` oracle before touching the update machinery. **This is the next major lift.**
 
-2. **4b.4(b) Folia adjacency invariant** — deferred to Phase-6 pre-work (needs chunk block state).
+2. **Phase 5 long tail (unblocked items):**
+   - Native downcall via `Linker.downcallHandle` (C shim; quantified need: benchmark above)
+   - Off-heap SoA buffers sharing ECS column layout (§4.2 story)
+   - Both require effort; neither is a pre-Phase-6 blocker.
 
-3. **Phase 6 block cascade + redstone hook** — the next major milestone; high variance; 4+ sessions.
+3. **4b.4(b) Folia adjacency invariant** — deferred to Phase-6 pre-work (needs chunk block state).
 
-Per §8 timeline: Phase 6 is the natural next major lift. Phase 5 deep (throughput bench + SoA buffers) can be a session pre-work or interleaved.
+Per §8 timeline: Phase 6 is the natural next major lift. Phase 5 native downcall work can be interleaved but is not on the critical path for the engine's correctness story.
