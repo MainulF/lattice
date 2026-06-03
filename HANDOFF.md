@@ -1,14 +1,36 @@
-# HANDOFF — Phase 6 oracle (session 25, 2026-06-03)
+# HANDOFF — Phase 6 COMPLETE (session 27, 2026-06-03)
 
-**Written:** 2026-06-03 (session 25)
-**Session:** Phase 6 oracle-test-first — block-update firing-order oracle; 3 new tests (94 total, 0 skipped).
+**Written:** 2026-06-03 (session 27)
+**Session:** Phase 6 complete — `ConnectedComponentPartitioner` (graph-topology partition hook, Layer 3 reference mod) + Oracle 7 (`cascade_connectedComponents_fourChains_resultNeutralAndHashFlat`); 98 tests green, 0 skipped.
 **Next instance:** read `CLAUDE.md` and this file for state.
 
 ---
 
 ## 1. Where we are
 
-**Phase 0–4 PoC complete. Milestone S: ✅ COMPLETE. GlobalTickThread: ✅ COMPLETE. Phase 4b: 4b.0–4b.4(a) done; 4b.4(b) deferred. Milestone K: ✅ COMPLETE. Milestone 4d: ✅ COMPLETE. Ecosystem Cut Thread A: ✅ COMPLETE. Ecosystem Cut Thread B: ✅ COMPLETE. `regionFor()` port: ✅ COMPLETE. Phase 5 PoC: ✅ COMPLETE. Phase 5 throughput bench: ✅ COMPLETE. Phase 6 oracle: ✅ PARTIAL (firing-order + message-pipeline oracles done; cascade machinery not yet built). 94 tests green, 0 skipped.**
+**Phase 0–4 PoC complete. Milestone S: ✅ COMPLETE. GlobalTickThread: ✅ COMPLETE. Phase 4b: 4b.0–4b.4(a) done; 4b.4(b) deferred. Milestone K: ✅ COMPLETE. Milestone 4d: ✅ COMPLETE. Ecosystem Cut Thread A: ✅ COMPLETE. Ecosystem Cut Thread B: ✅ COMPLETE. `regionFor()` port: ✅ COMPLETE. Phase 5 PoC: ✅ COMPLETE. Phase 5 throughput bench: ✅ COMPLETE. Phase 6: ✅ COMPLETE. 98 tests green, 0 skipped.**
+
+### Session 27 (this session): Phase 6 complete — ConnectedComponentPartitioner + Oracle 7
+
+**What was built:** `ConnectedComponentPartitioner` (Layer 3 reference mod in `demomods/`) + Oracle 7 in `BlockCascadeTest`.
+
+New files:
+
+| File | Role |
+|---|---|
+| `demomods/ConnectedComponentPartitioner.java` | Union-Find `BlockUpdatePartitioner` taking a `BiPredicate<BlockPos,BlockPos> adjacent`. O(n²) per batch. Path-halving find, union-by-index. Groups entries into connected components → each component is one partition. |
+
+New test (+1, 98 total):
+
+| Test | What it proves |
+|---|---|
+| `cascade_connectedComponents_fourChains_resultNeutralAndHashFlat` | 4 independent chains (A={1,2}, B={10,11}, C={20,21}, D={30,31}) with 1D adjacency (|Δx|≤1, same y/z). Graph partitioner produces 4 partitions. Assertions: result-neutral vs IDENTITY, hash-flat at 1/2/4 cores, spot-check heat values. Demonstrates N>2 parallel partitions (extends Oracle 6's 2-partition proof). |
+
+**Phase 6 exit criteria (ROADMAP §7):**
+- ✅ Independent-network parallelism flat hash (Oracle 6: 2-partition spatial split; Oracle 7: 4-partition graph topology)
+- ✅ Within-network serial correctness (Oracle 4: 4-hop heat wave; Oracle 5: depth limit)
+
+**Next: Phase 7 PoC workload** — fixed-seed entity arena (~10k entities), MSPT-vs-core-count + world-state-hash-vs-core-count curves. The flat line is the thesis demonstration.
 
 ### Session 25 (this session): Phase 6 oracle — block-update firing order
 

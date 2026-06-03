@@ -1,5 +1,6 @@
 package io.github.mainulf.lattice.ecs;
 
+import io.github.mainulf.lattice.demomods.ConnectedComponentPartitioner;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -329,6 +330,88 @@ class BlockCascadeTest {
             scheduler.setParallelism(cores);
             scheduler.setBlockUpdatePartitioner(partitioner);
             registerCascadeSystems(scheduler, triggers, 22L);
+            scheduler.tick();
+            return WorldStateHasher.hash(store, HeatLevel.class);
+        }
+    }
+
+    /**
+     * Graph-topology partition oracle (§2.5): a {@link ConnectedComponentPartitioner} with
+     * 1D adjacency (|Δx| ≤ 1, same y/z) auto-detects four independent 2-entity chains and
+     * produces four partitions, yielding a result-neutral, hash-flat outcome.
+     *
+     * <p>Chains: A = {1,2}, B = {10,11}, C = {20,21}, D = {30,31}.
+     * Each chain head is triggered with heat=1; the cascade handler propagates one hop to the
+     * tail (heat=0). The four chains are not adjacent to each other (Δx ≥ 8 between any
+     * cross-chain pair), so the partitioner emits exactly four independent partitions.
+     *
+     * <p>This oracle verifies:
+     * <ol>
+     *   <li><b>Result-neutrality</b>: four-partition hash == identity (serial) hash.
+     *   <li><b>Hash-flat</b>: identical at 1, 2, and 4 cores with the graph partitioner.
+     *   <li><b>Correctness</b>: spot-check that each chain propagates heat as expected.
+     * </ol>
+     *
+     * <p>Demonstrates N > 2 parallel partitions — extending Oracle 6's 2-partition proof.
+     */
+    @Test
+    void cascade_connectedComponents_fourChains_resultNeutralAndHashFlat() {
+        ConnectedComponentPartitioner graphPartitioner = new ConnectedComponentPartitioner(
+            (a, b) -> a.y() == b.y() && a.z() == b.z() && Math.abs(a.x() - b.x()) <= 1
+        );
+
+        List<HeatWaveMsg> triggers = List.of(
+            new HeatWaveMsg(1L, 1),
+            new HeatWaveMsg(10L, 1),
+            new HeatWaveMsg(20L, 1),
+            new HeatWaveMsg(30L, 1)
+        );
+
+        long identityHash = runFourChainScenario(1, BlockUpdatePartitioner.IDENTITY, triggers);
+        long graphHash1   = runFourChainScenario(1, graphPartitioner, triggers);
+        long graphHash2   = runFourChainScenario(2, graphPartitioner, triggers);
+        long graphHash4   = runFourChainScenario(4, graphPartitioner, triggers);
+
+        assertEquals(identityHash, graphHash1,
+            "ConnectedComponentPartitioner must not change the world-state hash (result-neutrality, §2.5)");
+        assertEquals(identityHash, graphHash2,
+            "Graph partitioner hash must be flat at 2 cores");
+        assertEquals(identityHash, graphHash4,
+            "Graph partitioner hash must be flat at 4 cores");
+
+        // Spot-check heat values via a plain identity run
+        ComponentStore store = buildFourChainStore();
+        try (PhaseScheduler scheduler = new PhaseScheduler(store)) {
+            registerCascadeSystems(scheduler, triggers, 31L);
+            scheduler.tick();
+        }
+        assertEquals(1, store.get(1L,  HeatLevel.class).value(), "chain A: entity  1 → heat 1");
+        assertEquals(0, store.get(2L,  HeatLevel.class).value(), "chain A: entity  2 → heat 0");
+        assertEquals(1, store.get(10L, HeatLevel.class).value(), "chain B: entity 10 → heat 1");
+        assertEquals(0, store.get(11L, HeatLevel.class).value(), "chain B: entity 11 → heat 0");
+        assertEquals(1, store.get(20L, HeatLevel.class).value(), "chain C: entity 20 → heat 1");
+        assertEquals(0, store.get(21L, HeatLevel.class).value(), "chain C: entity 21 → heat 0");
+        assertEquals(1, store.get(30L, HeatLevel.class).value(), "chain D: entity 30 → heat 1");
+        assertEquals(0, store.get(31L, HeatLevel.class).value(), "chain D: entity 31 → heat 0");
+    }
+
+    private static ComponentStore buildFourChainStore() {
+        ComponentStore store = new ComponentStore();
+        for (long id : new long[]{1L, 2L, 10L, 11L, 20L, 21L, 30L, 31L}) {
+            store.spawn(id, new BlockPos((int) id, 0, 0), new HeatLevel(0));
+        }
+        return store;
+    }
+
+    private static long runFourChainScenario(
+            int cores,
+            BlockUpdatePartitioner partitioner,
+            List<HeatWaveMsg> triggers) {
+        ComponentStore store = buildFourChainStore();
+        try (PhaseScheduler scheduler = new PhaseScheduler(store)) {
+            scheduler.setParallelism(cores);
+            scheduler.setBlockUpdatePartitioner(partitioner);
+            registerCascadeSystems(scheduler, triggers, 31L);
             scheduler.tick();
             return WorldStateHasher.hash(store, HeatLevel.class);
         }
