@@ -5,6 +5,7 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.phys.Vec3;
 
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
 import java.util.function.Function;
 
@@ -46,6 +47,14 @@ public final class LatticeServer implements AutoCloseable {
     private final RegionCoordinator coordinator;
 
     private Runnable currentVanillaTick = () -> {};
+
+    // Routing cache: entity ID → region index. Rebuilt by repartitionByPosition after
+    // the coordinator migrates entities. repartitionByPosition is the sole mutation path
+    // for existing entities; new entities fall through to defaultRegionFor (entityId%N).
+    // This is intentionally separate from RegionCoordinator.buildEntityToRegion(), which
+    // is rebuilt every tick for entity-addressed message routing — this map serves
+    // between-tick sync (syncFromMC / applyToMC) and is only valid after a repartition.
+    private final HashMap<Long, Integer> entityRegionIndex = new HashMap<>();
 
     /** Single-region constructor (Phase 0–4 backward-compatible). */
     public LatticeServer() { this(1); }
@@ -110,11 +119,8 @@ public final class LatticeServer implements AutoCloseable {
      */
     public void syncFromMC(Iterable<? extends Entity> entities) {
         for (Entity e : entities) {
-            long id = e.getId();
-            Vec3 v  = e.getDeltaMovement();
-            stores[regionFor(id)].spawn(id,
-                new Position(e.getX(), e.getY(), e.getZ()),
-                new Velocity(v.x, v.y, v.z));
+            Vec3 v = e.getDeltaMovement();
+            syncEntity(e.getId(), e.getX(), e.getY(), e.getZ(), v.x, v.y, v.z);
         }
     }
 
@@ -166,6 +172,13 @@ public final class LatticeServer implements AutoCloseable {
      */
     public void repartitionByPosition(Function<Position, Long> assigner) {
         coordinator.repartitionByPosition(assigner);
+        // Rebuild entity→region routing map from post-repartition store contents.
+        entityRegionIndex.clear();
+        for (int i = 0; i < numRegions; i++) {
+            for (long eid : stores[i].entityIds()) {
+                entityRegionIndex.put(eid, i);
+            }
+        }
     }
 
     /**
@@ -208,9 +221,27 @@ public final class LatticeServer implements AutoCloseable {
     /** Number of regions configured at construction. */
     public int numRegions() { return numRegions; }
 
+    /**
+     * Primitive sync — routes entity data to the correct region store.
+     * Extracted from {@link #syncFromMC} so tests can drive the routing path
+     * without requiring real MC {@code Entity} instances.
+     *
+     * <p>Package-private for unit tests; called by {@link #syncFromMC}.
+     */
+    void syncEntity(long id, double x, double y, double z, double dx, double dy, double dz) {
+        stores[regionFor(id)].spawn(id, new Position(x, y, z), new Velocity(dx, dy, dz));
+    }
+
+    /** Package-private test accessor — returns the current routing-region index for an entity. */
+    int regionIndexFor(long entityId) { return regionFor(entityId); }
+
     // ── Internal ──────────────────────────────────────────────────────────────
 
     private int regionFor(long entityId) {
+        return entityRegionIndex.getOrDefault(entityId, defaultRegionFor(entityId));
+    }
+
+    private int defaultRegionFor(long entityId) {
         int r = (int)(entityId % numRegions);
         return r < 0 ? r + numRegions : r;
     }

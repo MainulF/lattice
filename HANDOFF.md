@@ -1,16 +1,43 @@
-# HANDOFF — Ecosystem Cut Thread B: entity-addressed messages (complete)
+# HANDOFF — `LatticeServer.regionFor()` port: spatial routing after repartition (complete)
 
-**Written:** 2026-06-02 (session 20)
-**Session:** Ecosystem Cut Thread B complete — entity-addressed messages (`commit.messageToEntity`) implementing migration-safe inbox delivery for the mixed-consumer hazard. 80 tests green, 0 skipped (was 79+1@Disabled at session start, +1 newly green).
+**Written:** 2026-06-03 (session 21)
+**Session:** `LatticeServer.regionFor()` port complete — `entityRegionIndex` map replaces stale `entityId % N` routing after `repartitionByPosition`; `syncEntity()` extracted; 82 tests green, 0 skipped.
 **Next instance:** read `CLAUDE.md` and this file for state.
 
 ---
 
 ## 1. Where we are
 
-**Phase 0–4 PoC complete. Milestone S: ✅ COMPLETE. Phase 4b: 4b.0–4b.4(a) done; 4b.4(b) Folia adjacency deferred. Milestone K: ✅ COMPLETE. Milestone 4d: ✅ COMPLETE. Ecosystem Cut Thread A: ✅ COMPLETE. Ecosystem Cut Thread B: ✅ COMPLETE. 80 tests green, 0 skipped.**
+**Phase 0–4 PoC complete. Milestone S: ✅ COMPLETE. Phase 4b: 4b.0–4b.4(a) done; 4b.4(b) Folia adjacency deferred. Milestone K: ✅ COMPLETE. Milestone 4d: ✅ COMPLETE. Ecosystem Cut Thread A: ✅ COMPLETE. Ecosystem Cut Thread B: ✅ COMPLETE. `regionFor()` port: ✅ COMPLETE. 82 tests green, 0 skipped.**
 
-### Session 20 (this session): Ecosystem Cut Thread B — entity-addressed messages
+### Session 21 (this session): `LatticeServer.regionFor()` port
+
+**What was built:** after `repartitionByPosition` migrates entities spatially, subsequent `syncFromMC`/`applyToMC` now route to the correct region store rather than the stale `entityId % N` default.
+
+New/modified files:
+
+| Change | Detail |
+|---|---|
+| `LatticeServer.java` | Added `HashMap<Long,Integer> entityRegionIndex` routing cache. `repartitionByPosition` clears+rebuilds the map by scanning store contents after coordinator migration. `regionFor(id)` uses map with `defaultRegionFor(entityId%N)` fallback. Extracted `syncEntity(long id, x,y,z, dx,dy,dz)` primitive (package-private); `syncFromMC` delegates to it. Added `regionIndexFor(long)` package-private test accessor. Added `HashMap` import. Updated Javadoc for `syncFromMC`. |
+| `LatticeServerTest.java` | Two new tests: `regionFor_updatesAfterRepartition` (gate 1b: routing map reflects post-repartition region), `syncEntity_routesToCorrectStoreAfterRepartition` (gate 1c: no stale copy in old region, value written to new region). |
+
+New tests (+2, LatticeServerTest now 13 tests):
+
+| Test | What it proves |
+|---|---|
+| `regionFor_updatesAfterRepartition` | After entity 2 repartitions from region 0 to region 1, `regionIndexFor(2L)` returns 1 (not 0 from `2%2`). Fail-first confirmed: returned 0 before fix. |
+| `syncEntity_routesToCorrectStoreAfterRepartition` | `syncEntity(2L, +0.6, ...)` after repartition writes to store[1] only; store[0].get(2L, Position.class) remains null. Fail-first confirmed: before fix, wrote stale copy to store[0]. |
+
+**Key design invariants (do not break):**
+- `entityRegionIndex` is the sole routing authority for existing entities. `repartitionByPosition` is its **only mutation path**. Between repartitions, the map is read-only.
+- First `syncFromMC` of a brand-new entity (never repartitioned) falls through to `defaultRegionFor(entityId % N)` and is recorded in the map. This is correct for the initial assignment and is corrected on the next repartition.
+- `entityRegionIndex` is intentionally separate from `RegionCoordinator.buildEntityToRegion()` (which is rebuilt every tick for entity-addressed message routing). This map serves between-tick sync; that method serves within-tick delivery.
+
+**What was NOT done (intentionally deferred):**
+- `GlobalTickThread` — still deferred; requires test-first per 4b.0 rule.
+- 4b.4(b) Folia adjacency invariant — still deferred to Phase-6 pre-work.
+
+### Session 20 (previous): Ecosystem Cut Thread B — entity-addressed messages
 
 **What was built:** `commit.messageToEntity(long targetEntityId, Object payload)` — a §3 contract extension that resolves the mixed inbox-consumer hazard. The coordinator defers resolution to the start of the next tick (after repartition), so messages follow migrating entities. The `@Disabled` test is now green.
 

@@ -175,6 +175,48 @@ class LatticeServerTest {
     }
 
     /**
+     * Gate 1b: {@link LatticeServer#regionIndexFor} reflects the post-repartition region.
+     * Before the fix, regionFor uses entityId%N and returns 0 for entity 2 even after it
+     * has migrated to region 1. After the fix, the routing map returns 1.
+     */
+    @Test
+    void regionFor_updatesAfterRepartition() {
+        try (LatticeServer server = new LatticeServer(2)) {
+            // Entity 2 (id=2): 2%2=0 → starts in region 0, at x=+0.5 → belongs in region 1.
+            server.store(0).spawn(2L, new Position(+0.5, 0, 0));
+
+            server.repartitionByPosition(pos -> pos.x() >= 0.0 ? 1L : 0L);
+
+            assertEquals(1, server.regionIndexFor(2L),
+                "regionIndexFor(2) must return 1 after spatial repartition");
+        }
+    }
+
+    /**
+     * Gate 1c: {@link LatticeServer#syncEntity} writes to the post-repartition region,
+     * not the stale entityId%N region. Before the fix, syncEntity writes a stale copy
+     * into store[0] (the old region). After the fix, it writes to store[1].
+     */
+    @Test
+    void syncEntity_routesToCorrectStoreAfterRepartition() {
+        try (LatticeServer server = new LatticeServer(2)) {
+            server.store(0).spawn(2L, new Position(+0.5, 0, 0));
+
+            server.repartitionByPosition(pos -> pos.x() >= 0.0 ? 1L : 0L);
+            // Entity 2 is now in store[1]; store[0] has no record of it.
+
+            server.syncEntity(2L, +0.6, 0.0, 0.0, 0.15, 0.0, 0.0);
+
+            assertNull(server.store(0).get(2L, Position.class),
+                "syncEntity must not write a stale copy into the old region");
+            assertNotNull(server.store(1).get(2L, Position.class),
+                "syncEntity must write into the entity's current region");
+            assertEquals(+0.6, server.store(1).get(2L, Position.class).x(), 1e-9,
+                "synced position must reflect the new x value");
+        }
+    }
+
+    /**
      * Gate 2: the mixed-migrating/non-migrating inbox consumer case (§1.6 hazard).
      *
      * <p>Entity 1 sends {@code commit.message(0L, vy)} each tick (always targets region 0).

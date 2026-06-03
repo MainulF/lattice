@@ -19,7 +19,7 @@ On any conflict, the design doc wins. This file is the *forward plan*; it does n
 | 5 — Native worldgen | ⬜ not started |
 | 6 — Block cascade + redstone hook | ⬜ not started |
 
-**80 tests green, 0 skipped** (session 20). `DeterminismHarnessTest` 23, `EcsTest` 12, `RegionCoordinatorTest` 18, `LatticeServerTest` 11 (was 10+1@Disabled; mixed-consumer test now green), `KotlinInteropTest` 2, `KtMovementSystemTest` 4, `KtExampleModTest` 3, `KtLightingSystemTest` 3, `DemoMovementSystemTest` 4.
+**82 tests green, 0 skipped** (session 21). `DeterminismHarnessTest` 23, `EcsTest` 12, `RegionCoordinatorTest` 18, `LatticeServerTest` 13 (+2: `regionFor_updatesAfterRepartition`, `syncEntity_routesToCorrectStoreAfterRepartition`), `KotlinInteropTest` 2, `KtMovementSystemTest` 4, `KtExampleModTest` 3, `KtLightingSystemTest` 3, `DemoMovementSystemTest` 4.
 Peak measured speedup **3.85×** at (A=4, B=2), flat world-state hash across all configs — the thesis is demonstrated for the PoC.
 
 **The new directive (2026-06-02):** Kotlin becomes the **primary mod-development language**; Java stays fully supported. See Milestone K and `DECISIONS.md` 2026-06-02.
@@ -179,12 +179,12 @@ sharding with no spatial notion (4b.4). The next two milestones close that gap.
 
 | Window | Milestone | Sessions | Confidence |
 |---|---|---|---|
-| **now** | **`regionFor()` port or GlobalTickThread** — choose next based on what the MC integration path needs first; both require test-first | 1–2 | Medium |
-| +2/3 → +4/5 | **GlobalTickThread** — write test first (4b.0 method), then implement; lets `coordCores > 1` safely move `tickChildren` off calling thread | 1–2 | Medium |
+| **now** | **GlobalTickThread** — write test first (4b.0 method), then implement; lets `coordCores > 1` safely move `tickChildren` off calling thread | 1–2 | Medium |
+| +2/3 → +4/5 | **Phase 5 native worldgen** *(first-party reference mod; engine ships only the FFM off-tick hook)* | 3–4 | Medium |
 | +4/5 → +8/9 | 5 — Native worldgen *(first-party reference mod; engine ships only the FFM off-tick hook)* | 3–4 | Medium |
 | +8/9 → +13+ | 6 — Block cascade + redstone hook (4b.4(b) Folia adjacency is Phase-6 pre-work) | 4+ | Low (scoped honestly) |
 
-*Done and out of the timeline:* **K** (Kotlin mod API, session 14), **4d** (cleanses, session 15), **S-complete** (session 16), **4b.4(a)** (spatial repartition mechanism, session 17), **Thread A** (DemoMovementSystem reference mod, session 18), **Thread B partial** (spatial API + non-inbox-mover gate, session 19), **Thread B complete** (`messageToEntity` entity-addressed messages + mixed-consumer §1.6 oracle, session 20).
+*Done and out of the timeline:* **K** (Kotlin mod API, session 14), **4d** (cleanses, session 15), **S-complete** (session 16), **4b.4(a)** (spatial repartition mechanism, session 17), **Thread A** (DemoMovementSystem reference mod, session 18), **Thread B partial** (spatial API + non-inbox-mover gate, session 19), **Thread B complete** (`messageToEntity` entity-addressed messages + mixed-consumer §1.6 oracle, session 20), **`regionFor()` port** (`entityRegionIndex` map + `syncEntity` extraction + fail-first oracle, session 21).
 
 **4b.4 is the high-variance item** — the design calls split/merge "the single hardest invariant in
 the whole design," and 4b.4 specifically needs a *spatial* region model the current `entityId % N`
@@ -197,14 +197,14 @@ previously absent from the roadmap.
 
 ## 9. Immediate next action
 
-**Ecosystem Cut Thread B: ✅ COMPLETE (session 20).** 80 tests green. `commit.messageToEntity` delivers messages to migrating entities post-repartition. The mixed-consumer §1.6 oracle is green.
+**`LatticeServer.regionFor()` port: ✅ COMPLETE (session 21).** 82 tests green. `entityRegionIndex` map rebuilt after `repartitionByPosition`; `syncEntity` extracted; `syncFromMC` delegates. Fail-first confirmed for both new gate tests.
 
 **Open items on the horizon (choose next):**
 
-1. **`LatticeServer.regionFor()` port** — still uses `entityId % N`; `syncFromMC`/`applyToMC` don't reflect spatial repartition. Requires a sync-across-repartition test first (4b.0 rule). No blocker until a second synced subsystem is added in the live server path.
+1. **GlobalTickThread** (deferred from S-complete) — player join, world save, console; owns no chunks. Prerequisite: write the test first (4b.0 method: prove the global/regional split is outcome-neutral before implementing it).
 
-2. **GlobalTickThread** (deferred from S-complete) — player join, world save, console; owns no chunks. Prerequisite: write the test first (4b.0 method: prove the global/regional split is outcome-neutral before implementing it).
+2. **4b.4(b) Folia adjacency invariant** — deferred to Phase-6 pre-work (needs chunk block state, Phase 6 prerequisite).
 
-3. **4b.4(b) Folia adjacency invariant** — deferred to Phase-6 pre-work (needs chunk block state, Phase 6 prerequisite).
+3. **Phase 5 native worldgen** — FFM off-tick hook in engine; noise kernel + GPU shim as a first-party reference mod. No blocker; engine milestones are stable.
 
 Per the boundary model (§1, `DECISIONS.md` 2026-06-02): ecosystem-cut work (moving policy to mods), GlobalTickThread (cleansed host), and Phase 5 worldgen (FFM hook = engine, noise kernel + GPU shim = mod) are all in different layers — sequence them by impact and readiness. See §8 timeline.
