@@ -2,6 +2,7 @@ package io.github.mainulf.lattice.ecs;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -48,6 +49,17 @@ public final class RegionCoordinator implements AutoCloseable {
      * ids at drain time, not by relying on insertion order.
      */
     private final Map<Long, Region> regions = new LinkedHashMap<>();
+
+    /**
+     * Entity-addressed messages staged during the last tick, pending delivery at the START
+     * of the next tick — after any between-tick repartition has updated entity locations.
+     *
+     * IMPORTANT: Do NOT resolve these at end-of-tick routing time. Resolving before
+     * repartition strands the crossing-tick message in the pre-migration region, which
+     * is the mixed-consumer inbox hazard this mechanism is designed to prevent (§1.6).
+     * The late-binding (start-of-next-tick resolution) is load-bearing, not an accident.
+     */
+    private final List<CommitBuffer.EntityMessageOp> pendingEntityMessages = new ArrayList<>();
 
     private int parallelism = 1;
     private ExecutorService pool = null;
@@ -159,11 +171,48 @@ public final class RegionCoordinator implements AutoCloseable {
     }
 
     /**
-     * Run one tick across all regions: tick → barrier → drain → route.
-     * See class-level javadoc for the protocol.
+     * Run one tick across all regions: resolve entity-messages → tick → barrier → drain → route.
+     *
+     * <h2>Per-tick protocol</h2>
+     * <ol>
+     *   <li><b>Build entity→region index</b> — scans current stores; reflects any repartition
+     *       that ran after the previous tick.
+     *   <li><b>Deliver pending entity-addressed messages</b> — resolved to each entity's current
+     *       region now (after repartition), so messages follow migrating entities (§1.6). See
+     *       {@link #pendingEntityMessages} for why this cannot be merged with end-of-tick routing.
+     *   <li><b>Tick all regions</b> — possibly in parallel (axis A).
+     *   <li><b>Global barrier</b> — all regions complete before any routing.
+     *   <li><b>Drain and route region-addressed messages</b> in sorted-region-id order.
+     *   <li><b>Collect entity-addressed messages</b> into {@link #pendingEntityMessages} for the
+     *       next tick's start-of-tick delivery.
+     * </ol>
      */
     public void tick() {
-        // 1. Tick all regions, possibly in parallel (axis A).
+        // 1. Build entity→region index from current stores (post-repartition state).
+        Map<Long, Long> entityToRegion = buildEntityToRegion();
+
+        // 2. Deliver pending entity-addressed messages from the previous tick, resolved now
+        //    that repartition has updated entity locations. Grouped by target region in
+        //    pendingEntityMessages insertion order (which is sorted-source-region-id order
+        //    from step 6 of the previous tick) for determinism.
+        if (!pendingEntityMessages.isEmpty()) {
+            Map<Long, List<Object>> byEntity = new LinkedHashMap<>();
+            for (CommitBuffer.EntityMessageOp op : pendingEntityMessages) {
+                Long targetRegion = entityToRegion.get(op.targetEntityId());
+                if (targetRegion != null) {
+                    byEntity.computeIfAbsent(targetRegion, k -> new ArrayList<>())
+                            .add(op.payload());
+                }
+                // Entity not found → message silently dropped (entity killed between ticks).
+            }
+            pendingEntityMessages.clear();
+            for (Map.Entry<Long, List<Object>> entry : byEntity.entrySet()) {
+                Region target = regions.get(entry.getKey());
+                if (target != null) target.deliverMessages(entry.getValue());
+            }
+        }
+
+        // 3. Tick all regions, possibly in parallel (axis A).
         if (pool != null) {
             List<Future<?>> futures = new ArrayList<>(regions.size());
             for (Region r : regions.values()) {
@@ -174,16 +223,17 @@ public final class RegionCoordinator implements AutoCloseable {
             for (Region r : regions.values()) r.tick();
         }
 
-        // 2. Drain messages in deterministic region-id order.
+        // 4. Drain all staged messages in deterministic sorted-region-id order.
         List<Long> sortedIds = new ArrayList<>(regions.keySet());
         Collections.sort(sortedIds);
 
         List<CommitBuffer.MessageOp> allMessages = new ArrayList<>();
         for (long id : sortedIds) {
             allMessages.addAll(regions.get(id).drainMessages());
+            pendingEntityMessages.addAll(regions.get(id).drainEntityMessages()); // 6.
         }
 
-        // 3. Route to target region inboxes, grouped by target.
+        // 5. Route region-addressed messages to target region inboxes.
         //    Self-messages (targetRegion == sourceRegion) are routed back identically —
         //    same one-tick latency as cross-region messages (§1.6 latency symmetry).
         Map<Long, List<Object>> byTarget = new LinkedHashMap<>();
@@ -199,6 +249,7 @@ public final class RegionCoordinator implements AutoCloseable {
             // Messages targeting unknown regions are silently dropped (region may not
             // exist yet during split/merge; Phase 4b will handle the gap window).
         }
+        // Entity-addressed messages (step 6) are in pendingEntityMessages; delivered next tick.
     }
 
     @Override
@@ -208,6 +259,16 @@ public final class RegionCoordinator implements AutoCloseable {
     }
 
     // ── helpers ───────────────────────────────────────────────────────────────
+
+    private Map<Long, Long> buildEntityToRegion() {
+        Map<Long, Long> map = new HashMap<>();
+        for (Map.Entry<Long, Region> entry : regions.entrySet()) {
+            for (long eid : entry.getValue().store().entityIds()) {
+                map.put(eid, entry.getKey());
+            }
+        }
+        return map;
+    }
 
     private static void awaitAll(List<Future<?>> futures) {
         for (Future<?> f : futures) {

@@ -26,4 +26,17 @@ public interface Commit {
      * commit visibility — the contract that makes region split/merge outcome-neutral.
      */
     void message(long targetRegion, Object payload);
+
+    /**
+     * Send a message to a specific entity, delivered to that entity's <em>current region</em>
+     * at the start of the next tick. The coordinator resolves the entity's region after any
+     * between-tick repartition, so the message follows the entity across migrations (§1.6) —
+     * unlike region-addressed {@link #message}, which strands the crossing-tick payload in the
+     * pre-migration region when the target entity is an inbox consumer that migrates.
+     *
+     * <p><b>Note:</b> delivery is to the entity's <em>region inbox</em>, not a private mailbox.
+     * Co-resident entities share the inbox; receivers must filter by payload type or a
+     * {@code targetId} field (the established pattern, following {@code KtLightingSystem}).
+     */
+    void messageToEntity(long targetEntityId, Object payload);
 }

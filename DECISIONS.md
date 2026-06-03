@@ -4,6 +4,50 @@ Lightweight ADR log. Append a dated entry for every pinned choice.
 
 ---
 
+## 2026-06-02 — Entity-addressed messages: §3 contract extension for migration-safe inbox delivery
+
+**Context:** the mixed inbox-consumer hazard (Ecosystem Cut Thread B). Two inbox consumers share a
+region; one migrates, one stays. Region-addressed `commit.message(targetRegion, msg)` cannot be
+correctly split at migration time: the crossing-tick message is already in the pre-migration region's
+inbox when repartition runs, so the migrating entity's receiver misses it.
+
+**Decision:** extend the §3 API with `commit.messageToEntity(long targetEntityId, Object payload)`.
+The coordinator defers resolution to the **start of the next tick, after repartition**, not at
+end-of-tick routing time. This is load-bearing: resolving at routing time (before repartition) still
+strands the crossing-tick message and does not fix the hazard.
+
+### Invariants preserved (§1.6 is NOT weakened)
+
+- **One-tick latency:** identical to region-addressed messages — staged during tick N, delivered at
+  the start of tick N+1.
+- **Deterministic order:** entity messages are drained in sorted-source-region-id order (same
+  discipline as region-addressed drain); grouped by target region in that order for delivery.
+- **Split-invariance:** delivery follows the entity's post-repartition region, which is exactly the
+  §1.6 requirement: region boundaries must not change outcomes.
+
+### Design constraints (do not break these)
+
+- **Delivery is to the entity's region inbox, not a private mailbox.** Co-resident entities see each
+  other's entity-addressed messages; receivers must filter by payload type or a `targetId` field
+  (the established pattern: `EntityMsg(targetId, payload)`, mirroring `KtLightingSystem`'s
+  `LightPayload`).
+- **`pendingEntityMessages` in `RegionCoordinator` must not be collapsed into end-of-tick routing.**
+  The deferral (collect at end-of-tick, deliver at start-of-next-tick) is the fix. A future
+  "simplification" that delivers at routing time restores the hazard.
+
+### Files changed
+
+| File | Change |
+|---|---|
+| `Commit.java` | New `messageToEntity(long, Object)` method |
+| `CommitBuffer.java` | `EntityMessageOp` record + `messageToEntity` impl + `entityMessages()` drain |
+| `PhaseScheduler.java` | `pendingEntityMessages` list; collected in `applyCommits`; drained via `drainEntityMessages()` |
+| `Region.java` | `drainEntityMessages()` delegation |
+| `RegionCoordinator.java` | `pendingEntityMessages` field (with load-bearing comment); `buildEntityToRegion()`; restructured `tick()` to deliver entity messages at start, collect at end |
+| `LatticeServerTest.java` | `EntityMsg` tagged-payload record; rewritten `registerMixedConsumerSystems`; `spatialThreadB_mixedInboxConsumers_entityAddressedMessages_hashFlatAcrossAllConfigs` (was `@Disabled`) now green |
+
+---
+
 ## 2026-06-02 — Engine boundary: mechanism-vs-policy, not API-vs-implementation (3-layer model)
 
 **Refines and supersedes the imprecise "loader = API only" framing.** The earlier directive

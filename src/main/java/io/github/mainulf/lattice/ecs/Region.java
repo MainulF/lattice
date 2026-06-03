@@ -76,11 +76,20 @@ public final class Region implements AutoCloseable {
     }
 
     /**
-     * Drain messages staged during the last tick for cross-region routing.
+     * Drain region-addressed messages staged during the last tick for routing.
      * Delegates to the underlying {@link PhaseScheduler#drainMessages()}.
      */
     public List<CommitBuffer.MessageOp> drainMessages() {
         return scheduler.drainMessages();
+    }
+
+    /**
+     * Drain entity-addressed messages staged during the last tick.
+     * The coordinator collects these and resolves them at the start of the next tick,
+     * after any between-tick repartition.
+     */
+    public List<CommitBuffer.EntityMessageOp> drainEntityMessages() {
+        return scheduler.drainEntityMessages();
     }
 
     @Override

@@ -67,8 +67,11 @@ public final class PhaseScheduler implements AutoCloseable {
     private long lastComputeNs;
     private long lastCommitNs;
 
-    /** Pending cross-region messages from the last completed tick. Cleared at tick start. */
+    /** Pending region-addressed messages from the last completed tick. Cleared at tick start. */
     private final List<CommitBuffer.MessageOp> pendingMessages = new ArrayList<>();
+
+    /** Pending entity-addressed messages from the last completed tick. Cleared at tick start. */
+    private final List<CommitBuffer.EntityMessageOp> pendingEntityMessages = new ArrayList<>();
 
     /**
      * Messages delivered to this region before the current tick (populated by
@@ -147,13 +150,23 @@ public final class PhaseScheduler implements AutoCloseable {
     }
 
     /**
-     * Drain and return cross-region messages staged during the last tick.
-     * The region infrastructure (Phase 4) calls this to route messages to their
-     * target schedulers before the next tick begins.
+     * Drain and return region-addressed messages staged during the last tick.
+     * The region infrastructure calls this to route messages to target inboxes.
      */
     public List<CommitBuffer.MessageOp> drainMessages() {
         List<CommitBuffer.MessageOp> out = new ArrayList<>(pendingMessages);
         pendingMessages.clear();
+        return out;
+    }
+
+    /**
+     * Drain and return entity-addressed messages staged during the last tick.
+     * The coordinator defers resolution to the start of the next tick, after any
+     * between-tick repartition, so messages follow migrating entities (§1.6).
+     */
+    public List<CommitBuffer.EntityMessageOp> drainEntityMessages() {
+        List<CommitBuffer.EntityMessageOp> out = new ArrayList<>(pendingEntityMessages);
+        pendingEntityMessages.clear();
         return out;
     }
 
@@ -189,6 +202,7 @@ public final class PhaseScheduler implements AutoCloseable {
     /** Run one full tick: every phase in enum order. */
     public void tick() {
         pendingMessages.clear();
+        pendingEntityMessages.clear();
         accComputeNs = 0;
         accCommitNs  = 0;
         // Capture the inbox snapshot for this tick; reset for next tick.
@@ -412,9 +426,10 @@ public final class PhaseScheduler implements AutoCloseable {
             store.kill(op.entity());
         }
 
-        // 4. Cross-region messages — accumulate for drainMessages(); not applied locally
+        // 4. Cross-region messages — accumulate for drain(); not applied locally
         for (CommitBuffer buf : buffers) {
             pendingMessages.addAll(buf.messages());
+            pendingEntityMessages.addAll(buf.entityMessages());
         }
     }
 }

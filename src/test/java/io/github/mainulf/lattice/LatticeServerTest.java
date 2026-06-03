@@ -7,7 +7,6 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
-import org.junit.jupiter.api.Disabled;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -17,6 +16,13 @@ class LatticeServerTest {
 
     /** Receiver component for Thread B: stores a vy value delivered via inbox. */
     record SpeedTag(double value) implements Component {}
+
+    /**
+     * Tagged payload for entity-addressed messages in the mixed-consumer scenario.
+     * Receivers filter by {@code targetId} to distinguish messages in a shared region inbox.
+     * Mirrors the {@code KtLightingSystem} {@code LightPayload} pattern.
+     */
+    record EntityMsg(long targetId, double vy) {}
 
     // ── Opaque vanilla-tick seam ──────────────────────────────────────────────
 
@@ -466,43 +472,25 @@ class LatticeServerTest {
     // ── Thread B hazard demonstration ─────────────────────────────────────────
 
     /**
-     * Demonstrates the true mixed inbox-consumer hazard — two inbox consumers share a
-     * source region; one migrates, one stays. This test is <em>disabled</em> because the
-     * correct fix requires a model-level decision that is not yet made.
+     * §1.6 oracle for the true mixed inbox-consumer case: two inbox consumers share a source
+     * region; one migrates, one stays. Resolved via {@code commit.messageToEntity} — the
+     * coordinator defers resolution to the start of the next tick (after repartition), so
+     * messages follow the migrating entity across region boundaries (§1.6).
      *
      * <h3>Scenario</h3>
-     * Entity 1 (gravity + sender) stays in region 0 and sends <em>two</em> messages per
-     * tick: one to region 0 (always, for entity 3) and one to entity 4's current region
-     * (tracks migration). Entity 3 (inbox consumer) stays in region 0 throughout. Entity 4
-     * (mover + inbox consumer) starts in region 0 and migrates to region 1 when x crosses 0
-     * around tick 2.
+     * Entity 1 (gravity + sender) stays in region 0. It sends entity-addressed messages to
+     * entity 3 and entity 4 each tick. Entity 3 (inbox consumer) stays in region 0. Entity 4
+     * (mover + inbox consumer) starts in region 0 and migrates to region 1 when x crosses 0.
      *
-     * <h3>Why it fails at tick K+1 = 3</h3>
-     * During tick K=2 entity 4 is still in region 0; entity 1 targets region 0 twice → TWO
-     * messages go to region 0. After tick 2, entity 4 migrates; entity4Region updates to 1L.
-     * Tick 2's messages are in region 0's pendingInbox; region 1 has received nothing for
-     * tick 2. At tick 3, region 1's inbox is empty → entity 4's SpeedTag is not updated
-     * (stuck at vy from tick 1). Static-final has tick 2's message in region 1 (entity 1
-     * sent there during tick 2) → entity 4's SpeedTag = vy from tick 2. Hash diverges.
-     *
-     * <h3>Model decisions needed</h3>
-     * <ul>
-     *   <li><b>Entity-addressed messages</b>: {@code commit.message(entityId, payload)} resolved
-     *       to the entity's current region at delivery time — the cleanest fix but a §3 contract
-     *       extension that is not yet design-doc-settled.</li>
-     *   <li><b>Sender-side duplication + post-migration re-send</b>: sender sends to both old
-     *       and new region during the migration tick — requires the tick body to anticipate
-     *       migration, which it cannot do (migration is a between-ticks operation).</li>
-     *   <li><b>Accepted one-tick staleness</b>: weaken §1.6 to allow a single-tick gap for
-     *       migrating inbox consumers — violates the design-doc invariant and must be surfaced.</li>
-     * </ul>
-     *
-     * <p>Per {@code CLAUDE.md}: "do not weaken the contract without surfacing the tradeoff
-     * explicitly." None of the candidates are settled; the decision is the user's to make.
+     * <h3>Three configs must produce bit-identical per-tick hashes</h3>
+     * <ol>
+     *   <li><b>Never-repartitioned:</b> single region; entity 4 never migrates.</li>
+     *   <li><b>Live-spatial:</b> entity 4 migrates; entity-addressed routing follows it.</li>
+     *   <li><b>Static-final:</b> entity 4 in region 1 from tick 0.</li>
+     * </ol>
      */
-    @Disabled("Deferred: mixed-inbox-consumer hazard requires model decision — see javadoc")
     @Test
-    void spatialThreadB_mixedInboxConsumers_hazardDemonstrated_pendingModelDecision() {
+    void spatialThreadB_mixedInboxConsumers_entityAddressedMessages_hashFlatAcrossAllConfigs() {
         int ticks = 10;
         long[] neverRepartitioned = runMixedConsumersNeverRepartitioned(ticks);
         long[] liveSpatial        = runMixedConsumersLiveSpatial(ticks);
@@ -513,8 +501,7 @@ class LatticeServerTest {
             if (nr != ls || nr != sf) {
                 throw new AssertionError(String.format(
                     "Mixed-consumer §1.6 oracle hash mismatch at tick %d: " +
-                    "never=%016x  live=%016x  static=%016x%n" +
-                    "(expected divergence at tick 3 — entity 4 misses inbox-migration message)",
+                    "never=%016x  live=%016x  static=%016x",
                     t + 1, nr, ls, sf));
             }
         }
@@ -522,16 +509,15 @@ class LatticeServerTest {
 
     /**
      * Config A (never-repartitioned): single region, both entity 3 and entity 4 stay.
-     * Entity 1 sends two messages to region 0 per tick; both consumers read msgs.get(0).
+     * Entity 1 sends entity-addressed messages to entity 3 and entity 4 each tick.
      */
     private long[] runMixedConsumersNeverRepartitioned(int ticks) {
-        long[] e4region = {0L};  // always region 0
         try (LatticeServer server = new LatticeServer(1)) {
             server.store(0).spawn(1L, new Position(-10, 0, 0), new Velocity(0, 0, 0));
             server.store(0).spawn(3L, new SpeedTag(Double.NaN));
             server.store(0).spawn(4L, new Position(-0.4, 0, 0), new Velocity(0.15, 0, 0),
                                       new SpeedTag(Double.NaN));
-            registerMixedConsumerSystems(server, 1, e4region);
+            registerMixedConsumerSystems(server, 1);
 
             long[] log = new long[ticks];
             for (int t = 0; t < ticks; t++) {
@@ -543,32 +529,25 @@ class LatticeServerTest {
     }
 
     /**
-     * Config B (live-spatial): two regions; entity 4 migrates at tick 2, entity 3 stays.
-     * The mixed-consumer hazard: entity 4 misses the tick-2 message at tick 3.
+     * Config B (live-spatial): two regions; entity 4 migrates when x crosses 0, entity 3 stays.
+     * Entity-addressed messages follow entity 4 to its new region — no manual target tracking.
      */
     private long[] runMixedConsumersLiveSpatial(int ticks) {
         Function<Position, Long> assigner = pos -> pos.x() >= 0.0 ? 1L : 0L;
-        long[] e4region = {0L};  // updated when entity 4 migrates
 
         try (LatticeServer server = new LatticeServer(2)) {
             server.store(0).spawn(1L, new Position(-10, 0, 0), new Velocity(0, 0, 0));
             server.store(0).spawn(3L, new SpeedTag(Double.NaN));
             server.store(0).spawn(4L, new Position(-0.4, 0, 0), new Velocity(0.15, 0, 0),
                                       new SpeedTag(Double.NaN));
-            registerMixedConsumerSystems(server, 2, e4region);
+            registerMixedConsumerSystems(server, 2);
 
             long[] log = new long[ticks];
             for (int t = 0; t < ticks; t++) {
                 server.tick(() -> {});
-                boolean wasInR0 = server.store(0).get(4L, Position.class) != null;
+                // Repartition: entity 4 migrates to region 1 when its x crosses 0.
+                // No inbox transfer needed — entity-addressed routing follows the entity.
                 server.repartitionByPosition(assigner);
-                boolean isNowInR1 = server.store(1).get(4L, Position.class) != null;
-                if (wasInR0 && isNowInR1) {
-                    // Entity 4 just migrated. Update sender target to region 1.
-                    // No inbox transfer: entity 3 (staying consumer) still needs region 0's inbox.
-                    // Entity 4 misses tick-K's message — the mixed-consumer stranding hazard.
-                    e4region[0] = 1L;
-                }
                 log[t] = server.worldStateHash(Position.class, Velocity.class, SpeedTag.class);
             }
             return log;
@@ -577,16 +556,15 @@ class LatticeServerTest {
 
     /**
      * Config C (static-final): entity 4 in region 1 from tick 0; entity 3 in region 0.
-     * Entity 1 sends to region 0 (entity 3) and region 1 (entity 4) from tick 0.
+     * Entity-addressed messages route to each entity's region from tick 0.
      */
     private long[] runMixedConsumersStaticFinal(int ticks) {
-        long[] e4region = {1L};  // entity 4 always in region 1
         try (LatticeServer server = new LatticeServer(2)) {
             server.store(0).spawn(1L, new Position(-10, 0, 0), new Velocity(0, 0, 0));
             server.store(0).spawn(3L, new SpeedTag(Double.NaN));
             server.store(1).spawn(4L, new Position(-0.4, 0, 0), new Velocity(0.15, 0, 0),
                                       new SpeedTag(Double.NaN));
-            registerMixedConsumerSystems(server, 2, e4region);
+            registerMixedConsumerSystems(server, 2);
 
             long[] log = new long[ticks];
             for (int t = 0; t < ticks; t++) {
@@ -599,11 +577,14 @@ class LatticeServerTest {
 
     /**
      * Register systems for the mixed-consumer scenario on a LatticeServer with 1 or 2 regions.
-     * {@code e4region[0]} is the sender's target for entity 4 — updated externally when entity 4
-     * migrates (live-spatial config), fixed at 0L (single-region) or 1L (static-final).
+     *
+     * <p>Entity 1 sends entity-addressed messages to entity 3 and entity 4 each tick using
+     * {@code commit.messageToEntity} — the coordinator resolves the target region after any
+     * between-tick repartition, so messages follow entity 4 across migrations. Receivers filter
+     * by {@code EntityMsg.targetId} (the established pattern from {@code KtLightingSystem}).
      */
-    private void registerMixedConsumerSystems(LatticeServer server, int numRegions, long[] e4region) {
-        // Region 0: all systems; entity-4 systems null-safe (no-op after migration)
+    private void registerMixedConsumerSystems(LatticeServer server, int numRegions) {
+        // Region 0: gravity, mover4 (null-safe after migration), sender, receiver3, receiver4
         server.scheduler(0).register("gravity1", (view, commit) -> {
             Velocity v = view.get(1L, Velocity.class);
             if (v != null) commit.set(1L, new Velocity(v.dx(), v.dy() - 0.04, v.dz()));
@@ -613,38 +594,44 @@ class LatticeServerTest {
             Velocity v = view.get(4L, Velocity.class);
             if (p != null && v != null) commit.set(4L, new Position(p.x() + v.dx(), p.y(), p.z()));
         }, Access.OPAQUE, Phase.MOVEMENT, 0);
+        // Sender uses entity-addressed messages — coordinator resolves target region after repartition.
         server.scheduler(0).register("sender1", (view, commit) -> {
             Velocity v = view.get(1L, Velocity.class);
             if (v != null) {
-                commit.message(0L, v.dy());          // for entity 3 (always region 0)
-                commit.message(e4region[0], v.dy()); // for entity 4 (tracks migration)
+                commit.messageToEntity(3L, new EntityMsg(3L, v.dy()));
+                commit.messageToEntity(4L, new EntityMsg(4L, v.dy()));
             }
         }, Access.OPAQUE, Phase.COLLISION, 0);
+        // Receiver 3 filters inbox for its own EntityMsg; ignores messages for entity 4.
         server.scheduler(0).register("receiver3", (view, commit) -> {
-            List<Object> msgs = view.inbox();
-            if (!msgs.isEmpty()) commit.set(3L, new SpeedTag((double) msgs.get(0)));
+            for (Object msg : view.inbox()) {
+                if (msg instanceof EntityMsg m && m.targetId() == 3L)
+                    commit.set(3L, new SpeedTag(m.vy()));
+            }
         }, Access.OPAQUE, Phase.BLOCK_FX, 0);
+        // Receiver 4 in region 0: active only while entity 4 is here (before migration).
         server.scheduler(0).register("receiver4_r0", (view, commit) -> {
-            // Null-safe: only acts when entity 4 is in region 0 (before migration)
             if (view.get(4L, Position.class) != null) {
-                List<Object> msgs = view.inbox();
-                if (!msgs.isEmpty()) commit.set(4L, new SpeedTag((double) msgs.get(0)));
+                for (Object msg : view.inbox()) {
+                    if (msg instanceof EntityMsg m && m.targetId() == 4L)
+                        commit.set(4L, new SpeedTag(m.vy()));
+                }
             }
         }, Access.OPAQUE, Phase.BLOCK_FX, 1);
 
         if (numRegions > 1) {
-            // Region 1: entity-4 systems (no-ops until entity 4 migrates here)
+            // Region 1: mover4 + receiver4 (active after entity 4 migrates here).
             server.scheduler(1).register("mover4", (view, commit) -> {
                 Position p = view.get(4L, Position.class);
                 Velocity v = view.get(4L, Velocity.class);
                 if (p != null && v != null) commit.set(4L, new Position(p.x() + v.dx(), p.y(), p.z()));
             }, Access.OPAQUE, Phase.MOVEMENT, 0);
             server.scheduler(1).register("receiver4_r1", (view, commit) -> {
-                List<Object> msgs = view.inbox();
-                if (!msgs.isEmpty()) {
-                    // Only act when entity 4 is in this region
-                    if (view.get(4L, Position.class) != null)
-                        commit.set(4L, new SpeedTag((double) msgs.get(0)));
+                if (view.get(4L, Position.class) != null) {
+                    for (Object msg : view.inbox()) {
+                        if (msg instanceof EntityMsg m && m.targetId() == 4L)
+                            commit.set(4L, new SpeedTag(m.vy()));
+                    }
                 }
             }, Access.OPAQUE, Phase.BLOCK_FX, 0);
         }
