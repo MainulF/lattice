@@ -1,16 +1,62 @@
-# HANDOFF — Phase 5 deep: WorldgenBenchmark throughput measurement (complete)
+# HANDOFF — Phase 6 oracle (session 25, 2026-06-03)
 
-**Written:** 2026-06-03 (session 24)
-**Session:** Phase 5 deep — `WorldgenBenchmark` throughput benchmark + `runWorldgenBenchmark` Gradle task; 91 tests green, 0 skipped (unchanged).
+**Written:** 2026-06-03 (session 25)
+**Session:** Phase 6 oracle-test-first — block-update firing-order oracle; 3 new tests (94 total, 0 skipped).
 **Next instance:** read `CLAUDE.md` and this file for state.
 
 ---
 
 ## 1. Where we are
 
-**Phase 0–4 PoC complete. Milestone S: ✅ COMPLETE. GlobalTickThread: ✅ COMPLETE. Phase 4b: 4b.0–4b.4(a) done; 4b.4(b) deferred. Milestone K: ✅ COMPLETE. Milestone 4d: ✅ COMPLETE. Ecosystem Cut Thread A: ✅ COMPLETE. Ecosystem Cut Thread B: ✅ COMPLETE. `regionFor()` port: ✅ COMPLETE. Phase 5 PoC: ✅ COMPLETE. Phase 5 throughput bench: ✅ COMPLETE. 91 tests green, 0 skipped.**
+**Phase 0–4 PoC complete. Milestone S: ✅ COMPLETE. GlobalTickThread: ✅ COMPLETE. Phase 4b: 4b.0–4b.4(a) done; 4b.4(b) deferred. Milestone K: ✅ COMPLETE. Milestone 4d: ✅ COMPLETE. Ecosystem Cut Thread A: ✅ COMPLETE. Ecosystem Cut Thread B: ✅ COMPLETE. `regionFor()` port: ✅ COMPLETE. Phase 5 PoC: ✅ COMPLETE. Phase 5 throughput bench: ✅ COMPLETE. Phase 6 oracle: ✅ PARTIAL (firing-order + message-pipeline oracles done; cascade machinery not yet built). 94 tests green, 0 skipped.**
 
-### Session 24 (this session): Phase 5 deep — WorldgenBenchmark
+### Session 25 (this session): Phase 6 oracle — block-update firing order
+
+**What was built:** firing-order and message-pipeline oracles for Phase 6 block cascade. Four new ECS component/record types + `BlockFxSystem` + `BlockCascadeTest` (3 oracle tests). No cascade *machinery* built yet — oracle-test-first discipline (4b.0 method).
+
+New files:
+
+| File | Role |
+|---|---|
+| `ecs/BlockPos.java` | `record (int x,y,z) implements Component, Comparable<BlockPos>` — block-space position; sort order x→y→z. Source entity marker for block-update oracles. |
+| `ecs/HeatLevel.java` | `record (int value) implements Component` — heat accumulator; marks an entity as a block-heat receiver. |
+| `ecs/BlockHeatMessage.java` | `record (int sourceX, long targetEntityId, int heat)` — **NOT** Component; message payload for the message-based pipeline oracle. Staged via `commit.message()`, routed by `RegionCoordinator`, read from `view.inbox()`. |
+| `ecs/BlockFxSystem.java` | Opaque (`@SystemDef(phase=BLOCK_FX, priority=10)`, no `ACCESS` field). Queries all `BlockPos` entities, sorts by `BlockPos.compareTo` ascending (x→y→z), writes `HeatLevel(pos.x())` to all `HeatLevel`-carrying entities in that order. Last write wins = highest-x source. |
+| `test/.../BlockCascadeTest.java` | 3 oracle tests (see below). |
+
+New tests (+3, 94 total):
+
+| Test | What it proves | Fail-first |
+|---|---|---|
+| `blockUpdate_firingOrder_positionSortedWins` | Golden value: after 1 tick, entity 99's `HeatLevel == 4`. Direct store approach — `BlockFxSystem` reads `BlockPos` entities, sorts by x, writes to entity 99 in order. | Confirmed: removing sort gives `HeatLevel = 2` (entity-ID order: 10→x=3, 20→x=1, 30→x=4, 40→x=2; last=2). `AssertionFailedError: expected: <4> but was: <2>`. |
+| `blockUpdate_firingOrder_deterministicAcrossCoreCounts` | Hash of `HeatLevel` is identical at 1/2/4 scheduler cores over 5 ticks. `BlockFxSystem` is opaque → always serial; test documents the guard against accidental de-opaquing. Note: trivially true since opaque systems are always serial; the §1.6 discriminating form is in the third test. | N/A (opaque serial by construction). |
+| `blockUpdate_messagePipeline_positionSortedWins` | Message-pipeline path: declared `HeatEmitterSystem` (MOVEMENT, reads BlockPos) stages 4 `BlockHeatMessages` via `commit.message(0L, ...)` in tick 0; `RegionCoordinator` routes them; inline opaque `block_fx_msg` (BLOCK_FX) reads inbox, **sorts by `sourceX`**, applies `HeatLevel`. Golden value after tick 1: `HeatLevel == 4`. Exercises `BlockHeatMessage` in real engine machinery. | Discriminating failure: removing the inbox sort → processing in emitted order (entity-ID order) → `HeatLevel = 2`. Assert == 4 fails. |
+
+**Discriminating scenario (all three tests):**
+4 source entities: IDs {10,20,30,40} at BlockPos x={3,1,4,2} — entity IDs and positions deliberately mismatched.
+- Position-sorted: x=1,2,3,4 → last write = heat=4 ✓
+- Entity-ID sorted: entities 10,20,30,40 → x=3,1,4,2 → last write = heat=2 ✗
+
+**Why `BlockFxSystem` is opaque (§2.5):**
+Global position-sort requires seeing ALL update sources simultaneously. Entity-range parallel execution would give each chunk only a partial view → no global ordering possible. BLOCK_FX stays serial. This aligns with the "within one coupled network it stays serial" invariant.
+
+**Coverage: what IS and IS NOT proven by these oracles:**
+
+| Proven | Not yet built |
+|---|---|
+| Position-sorted firing order produces the correct last-writer-wins outcome | Block update cascade (enqueue-rather-than-recurse, cross-tick propagation) |
+| Message-pipeline path (`commit.message` → coordinator route → inbox → sort → apply) | Multi-hop cascade across BLOCK_FX sub-phases |
+| `BlockFxSystem` opaque guard (trivial core-count invariance) | Partition hook for independent networks (§2.5 redstone wall) |
+| Fail-first confirmed behaviorally for both direct-store and message-based paths | Folia adjacency invariant (4b.4(b)) — still deferred to Phase-6 pre-work |
+
+**Next in Phase 6:** build the cascade machinery against these oracles.
+- `BlockUpdateQueue`: a per-region queue of `(BlockPos, updateType)` drained each BLOCK_FX phase
+- `blockUpdate_cascade_firingOrder_deterministicAcrossCoreCounts`: extend the existing oracle to cover multi-hop propagation
+- `blockUpdate_partitionHook_independentNetworks_parallelizable`: two independent update networks, one declared system per partition (§2.5 hook)
+
+---
+
+### Session 24 (previous session): Phase 5 deep — WorldgenBenchmark
 
 **What was built:** `WorldgenBenchmark` class + `runWorldgenBenchmark` Gradle task. Completes the Phase 5 quantitative story: proves throughput at 64/256/1024/4096 batch sizes, embeds the §4.3 tolerance gate, mirrors the `EcsBenchmark` discipline.
 
