@@ -6,6 +6,7 @@ import net.minecraft.world.phys.Vec3;
 
 import java.util.Arrays;
 import java.util.List;
+import java.util.function.Function;
 
 /**
  * Integration point between the Lattice ECS engine and the vanilla MC server.
@@ -145,6 +146,27 @@ public final class LatticeServer implements AutoCloseable {
     }
 
     // ── Configuration ─────────────────────────────────────────────────────────
+
+    /**
+     * Re-partition entities across regions based on their spatial {@link Position} component,
+     * using the given assigner. Delegates to {@link RegionCoordinator#repartitionByPosition}.
+     *
+     * <p>This is the live-server complement to the static {@code entityId % numRegions}
+     * initial assignment — call between ticks to keep entities in their spatially-correct
+     * region as they move. The first such call replaces the ID-hash partition with a
+     * position-driven one; subsequent calls are idempotent when entities are already placed.
+     *
+     * <p>Inbox transfer is the caller's responsibility: if inbox-consuming entities migrate,
+     * use {@link Region#takePendingInbox()} and {@link Region#deliverMessages} to avoid
+     * stranding staged messages. Entities that do not consume inbox (the common case for
+     * movers like item entities) require no inbox transfer — the inbox for staying consumers
+     * remains intact.
+     *
+     * @see RegionCoordinator#repartitionByPosition(Function)
+     */
+    public void repartitionByPosition(Function<Position, Long> assigner) {
+        coordinator.repartitionByPosition(assigner);
+    }
 
     /**
      * Set the world seed for all region schedulers (§1.4).

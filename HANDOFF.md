@@ -1,16 +1,53 @@
-# HANDOFF — Ecosystem Cut Thread A: DemoMovementSystem reference mod ✅ DONE
+# HANDOFF — Ecosystem Cut Thread B: spatial live path (partial) ⚠️ MIXED-CONSUMER DEFERRED
 
-**Written:** 2026-06-02 (session 18)
-**Session:** Ecosystem Cut Thread A — `DemoMovementSystem` reference mod (demomods package) + 4 gate tests. 75 tests green (was 71 + 2 committed stray tests = 73 at session start, +4 new).
+**Written:** 2026-06-02 (session 19)
+**Session:** Ecosystem Cut Thread B — `LatticeServer.repartitionByPosition()` API + 4 gate tests + 1 `@Disabled` hazard demonstration. 79 tests green + 1 skipped (was 75 at session start, +4 new).
 **Next instance:** read `CLAUDE.md` and this file for state.
 
 ---
 
 ## 1. Where we are
 
-**Phase 0–4 PoC complete. Milestone S: ✅ COMPLETE. Phase 4b: 4b.0–4b.4(a) done; 4b.4(b) Folia adjacency deferred. Milestone K: ✅ COMPLETE. Milestone 4d: ✅ COMPLETE. Ecosystem Cut Thread A: ✅ COMPLETE. 75 tests green.**
+**Phase 0–4 PoC complete. Milestone S: ✅ COMPLETE. Phase 4b: 4b.0–4b.4(a) done; 4b.4(b) Folia adjacency deferred. Milestone K: ✅ COMPLETE. Milestone 4d: ✅ COMPLETE. Ecosystem Cut Thread A: ✅ COMPLETE. Ecosystem Cut Thread B: ⚠️ PARTIAL (spatial API + non-inbox-mover case green; mixed inbox-consumer hazard deferred pending model decision). 79 tests green + 1 @Disabled hazard demonstration.**
 
-### Session 18 (this session): Ecosystem Cut Thread A — DemoMovementSystem reference mod
+### Session 19 (this session): Ecosystem Cut Thread B — spatial live path
+
+**What was built:** `LatticeServer.repartitionByPosition(Function<Position, Long> assigner)` — delegates to `RegionCoordinator.repartitionByPosition`. Four gate tests prove the spatial routing works at the `LatticeServer` integration level. One `@Disabled` test demonstrates the mixed-inbox-consumer hazard that is NOT yet solved.
+
+New/modified files:
+
+| Change | Detail |
+|---|---|
+| `LatticeServer.java` | Added `repartitionByPosition(Function<Position, Long> assigner)` — exposes spatial routing at the server level. Import added. Javadoc explains inbox-transfer responsibility and when it is NOT needed. |
+| `LatticeServerTest.java` | 4 new gate tests + 1 `@Disabled` hazard demonstration. `SpeedTag(double value)` record added at class level. |
+
+New tests in `LatticeServerTest.java`:
+
+| Test | What it proves |
+|---|---|
+| `spatialThreadB_repartitionMethod_migratesEntities` | Structural: `LatticeServer.repartitionByPosition()` delegates correctly and migrates entities between the server's internal regions. |
+| `spatialThreadB_inboxConsumerUnaffectedByPeerMigration` | Direct proof: when entity 2 (non-inbox mover) migrates from region 0 to region 1, entity 3 (inbox consumer, stays in region 0) receives all messages uninterrupted. No inbox transfer needed in this case. After 10 ticks, entity 3's `SpeedTag` = −0.36 (all messages delivered). |
+| `spatialThreadB_mixedInboxConsumer_hashFlatAcrossNeverSpatialAndStatic` | §1.6 oracle at server level: 3 configs (never-repartitioned / live-spatial / static-final), 40 ticks, flat per-tick hash. Proves that a non-inbox-consuming mover can safely migrate while an inbox consumer stays — the "easy mixed case". |
+| `spatialThreadB_hashFlatAcrossCoordCores` | Same live-spatial scenario at coordCores = 1/2/4. Flat hash. |
+| ~~`spatialThreadB_mixedInboxConsumers_hazardDemonstrated_pendingModelDecision`~~ | `@Disabled`. Two inbox consumers share a source region; entity 4 (inbox consumer, mover) migrates to region 1 while entity 3 (inbox consumer) stays in region 0. **Fails at tick 4 for the right reason**: `never=static ≠ live` — entity 4 misses the crossing-tick message because the region-addressed inbox cannot be split between migrating and staying consumers without a model-level decision. See §1.6 deferred hazard below. |
+
+**What was proven:** a non-inbox-consuming entity can spatially migrate between `LatticeServer` regions at runtime without disrupting inbox delivery to co-located inbox consumers. This is the "easy mixed case" — the non-trivial mixed case (two inbox consumers, one migrating) requires a model decision first.
+
+**What was NOT done:**
+- `LatticeServer.regionFor()` still uses `entityId % numRegions`. The spatial routing via `repartitionByPosition` is separate from `syncFromMC`/`applyToMC`, which still route by `entityId % N`. For the MC integration path to be fully spatial, `regionFor()` must reflect actual store membership (scan stores, or maintain a `Map<Long, Integer> entityToRegion` updated by repartition). Deferred — no test exercises `syncFromMC`/`applyToMC` with spatial routing.
+- The mixed inbox-consumer hazard (see below) is deferred pending a model decision.
+
+### §1.6 Deferred: mixed inbox-consumer hazard
+
+**The problem:** when two inbox consumers share a region and one migrates, the region-addressed inbox cannot be correctly split. Three candidate resolutions; none are design-doc-settled:
+
+1. **Entity-addressed messages** — `commit.message(entityId, payload)` resolved to the entity's current region at delivery time. The cleanest fix. Requires a §3 contract extension (`commit.message` currently takes a `targetRegion`, not `entityId`). Design doc does not settle this.
+2. **Sender-side duplication** — sender sends to both old and new region during the migration tick. Requires the sender to anticipate migration from inside a tick, which it cannot (migration is a between-ticks operation).
+3. **Accepted one-tick staleness** — weaken §1.6 to allow a single-tick gap for migrating inbox consumers. Violates the design-doc invariant. Must be surfaced explicitly per `CLAUDE.md`.
+
+**Next step for this hazard:** user decision on which model to adopt, then implement, then make the `@Disabled` test green (or replace it with the settled model).
+
+### Session 18 (previous): Ecosystem Cut Thread A — DemoMovementSystem reference mod
 
 **What was built:** `DemoMovementSystem` in `io.github.mainulf.lattice.demomods` — a declared `LatticeSystem` that uses only the public mod-facing API. Proves Tension #3: game logic can live outside the engine package and produce identical results.
 
