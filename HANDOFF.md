@@ -1,16 +1,54 @@
-# HANDOFF — GlobalTickThread: vanilla tick on calling thread (complete)
+# HANDOFF — Phase 5 PoC: OffTickContext + PerlinNoise oracle + VectorNoiseKernel (complete)
 
-**Written:** 2026-06-03 (session 22)
-**Session:** GlobalTickThread complete — `vanillaTick.run()` moved to calling-thread scope before `coordinator.tick()`; OPAQUE "vanilla-tick" system removed; 84 tests green, 0 skipped.
+**Written:** 2026-06-03 (session 23)
+**Session:** Phase 5 native worldgen PoC — OffTickContext engine seam + PerlinNoise scalar oracle + VectorNoiseKernel FMA shim + NoiseKernelProvider capability probe; 5 new tests; 89 total green, 0 skipped.
 **Next instance:** read `CLAUDE.md` and this file for state.
 
 ---
 
 ## 1. Where we are
 
-**Phase 0–4 PoC complete. Milestone S: ✅ COMPLETE. GlobalTickThread: ✅ COMPLETE. Phase 4b: 4b.0–4b.4(a) done; 4b.4(b) Folia adjacency deferred. Milestone K: ✅ COMPLETE. Milestone 4d: ✅ COMPLETE. Ecosystem Cut Thread A: ✅ COMPLETE. Ecosystem Cut Thread B: ✅ COMPLETE. `regionFor()` port: ✅ COMPLETE. 84 tests green, 0 skipped.**
+**Phase 0–4 PoC complete. Milestone S: ✅ COMPLETE. GlobalTickThread: ✅ COMPLETE. Phase 4b: 4b.0–4b.4(a) done; 4b.4(b) deferred. Milestone K: ✅ COMPLETE. Milestone 4d: ✅ COMPLETE. Ecosystem Cut Thread A: ✅ COMPLETE. Ecosystem Cut Thread B: ✅ COMPLETE. `regionFor()` port: ✅ COMPLETE. Phase 5 PoC: ✅ COMPLETE. 89 tests green, 0 skipped.**
 
-### Session 22 (this session): GlobalTickThread
+### Session 23 (this session): Phase 5 native worldgen PoC
+
+**What was built:** minimal but complete Phase 5 PoC per the first-party-reference-mod model (ROADMAP §6 architecture note).
+
+New files:
+
+| File | Role |
+|---|---|
+| `ecs/OffTickContext.java` | Engine seam: `Arena.ofShared()` + `Executors.newFixedThreadPool` in one `AutoCloseable`. Provides the §4 fenced zone where acceleration is legal. |
+| `worldgen/NoiseKernel.java` | Kernel interface: `sample(x,y,z)` + default `fill(count, x[], y[], z[], out[])`. |
+| `worldgen/PerlinNoise.java` | Scalar oracle: Ken Perlin improved noise, fixed PERM table, pure float arithmetic. `INSTANCE` singleton. Package-private `fade`/`lerp`/`grad` used by VectorNoiseKernel. |
+| `worldgen/VectorNoiseKernel.java` | FMA shim: vectorizes fade polynomial over `FloatVector.SPECIES_PREFERRED` lanes using `VectorOperators.FMA`. Scalar permutation lookups (gather not efficient in Java Vector API). |
+| `worldgen/NoiseKernelProvider.java` | Capability probe: `Class.forName` detects `jdk.incubator.vector.FloatVector`; loads `VectorNoiseKernel` via reflection. `best()` returns Vector shim if available, scalar otherwise. |
+| `test/.../WorldgenNoiseTest.java` | 5 tests (see below). |
+
+New tests (+5, `WorldgenNoiseTest` now 5 tests):
+
+| Test | What it proves |
+|---|---|
+| `scalarOracle_bitIdenticalAcrossRepeatedCalls` | Scalar oracle is deterministic: same coords → same output, always. |
+| `scalarOracle_fill_matchesSampleLoop` | `fill()` == loop of `sample()`, bit-for-bit. The oracle contract is correct. |
+| `offTickContext_arenaAllocatedSegment_storeAndRecoverNoiseSamples` | Full FFM pipeline: `OffTickContext.executor()` task writes to Arena `MemorySegment`; main thread reads back and matches direct `sample()`. |
+| `noiseKernelProvider_scalarAlwaysReturnsConsistentOracle` | `NoiseKernelProvider.scalar()` always returns a non-null consistent singleton. |
+| `vectorKernel_fill_withinToleranceOfScalarOracle` | FMA shim max abs diff vs scalar oracle < 1e-4 across 256 samples (skipped if Vector API module absent). Currently green on JDK 26 with `--add-modules jdk.incubator.vector`. |
+
+**Key design invariants (do not break):**
+- `VectorNoiseKernel` MUST NOT be used on the deterministic tick path (§1.5 — FMA is not bit-identical to scalar). Only legal in `OffTickContext`-fenced zones.
+- `NoiseKernelProvider.best()` uses reflection to load `VectorNoiseKernel` — never a direct static reference. This is the load-bearing line preventing startup failures when `--add-modules jdk.incubator.vector` is absent.
+- `PerlinNoise.PERM`, `PerlinNoise.grad`, `PerlinNoise.fade`, `PerlinNoise.lerp` are package-private for `VectorNoiseKernel` access. Do not make private.
+- `build.gradle.kts` `tasks.withType<JavaCompile>` carries `--add-modules jdk.incubator.vector` for compilation; `tasks.test` carries both that and `--enable-native-access=ALL-UNNAMED`. Do not remove.
+
+**What was NOT done (intentionally deferred):**
+- Live chunk-gen wiring into `MinecraftServer` (needs Phase 6 block state).
+- GPU/CUDA native downcalls via `Linker.downcallHandle` (needs C shim).
+- Off-heap SoA buffers sharing ECS column layout (full §4.2 story).
+- `runWorldgenBenchmark` Gradle task.
+- 4b.4(b) Folia adjacency invariant — still deferred to Phase-6 pre-work.
+
+### Session 22 (previous): GlobalTickThread
 
 **What was built:** vanilla tick moved from region 0's OPAQUE scheduler system (running at `Phase.MOVEMENT` on whatever thread the coordinator assigns region 0) to the caller's scope in `LatticeServer.tick(Runnable)`, always on the calling thread, before `coordinator.tick()`.
 

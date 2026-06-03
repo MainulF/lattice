@@ -22,6 +22,17 @@ dependencies {
 
 tasks.test {
     useJUnitPlatform()
+    // Vector API (incubating) — soft dep for VectorNoiseKernel; absent = probe falls back to scalar.
+    // FFM native-access flag suppresses the restricted-API warning from Arena.ofShared().
+    jvmArgs(
+        "--add-modules", "jdk.incubator.vector",
+        "--enable-native-access=ALL-UNNAMED"
+    )
+}
+
+// Make VectorNoiseKernel.java compile with the incubating Vector API module.
+tasks.withType<JavaCompile>().configureEach {
+    options.compilerArgs.addAll(listOf("--add-modules", "jdk.incubator.vector"))
 }
 
 val mcVersion = "26.1"

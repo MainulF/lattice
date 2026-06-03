@@ -4,6 +4,56 @@ Lightweight ADR log. Append a dated entry for every pinned choice.
 
 ---
 
+## 2026-06-03 — Phase 5 PoC: OffTickContext seam + PerlinNoise oracle + VectorNoiseKernel FMA shim
+
+**Context:** Phase 5 design (§4) requires (a) an engine seam that mods use to submit work in
+the §4 fenced determinism-tolerant zone, and (b) a first-party reference mod delivering the
+scalar noise oracle, accelerated variants, and a capability probe.
+
+**Decision:** Three-layer approach:
+
+1. **Engine seam (`OffTickContext`, `ecs/`):** `Arena.ofShared()` + `Executors.newFixedThreadPool` in one `AutoCloseable`. The Arena provides off-heap `MemorySegment` allocation (FFM, final in JDK 22); the executor is the fenced pool where acceleration-legal work runs. Mod consumes only public API — same boundary discipline as `DemoMovementSystem`.
+
+2. **Scalar oracle (`PerlinNoise`, `worldgen/`):** Standard Ken Perlin improved noise (2002). Fixed permutation table, pure float arithmetic (no transcendentals). Bit-deterministic by construction. `PerlinNoise.INSTANCE` is the singleton oracle that all accelerated paths are measured against.
+
+3. **FMA shim (`VectorNoiseKernel`, `worldgen/`):** Vector API (JEP 529, incubating, `--add-modules jdk.incubator.vector`). Vectorizes the fade polynomial (`t^3*(t*(6t-15)+10)`) using `VectorOperators.FMA` over `FloatVector.SPECIES_PREFERRED` lanes. Permutation table lookups remain scalar (Java Vector API has no efficient gather over arbitrary int arrays). FMA vs. non-FMA introduces up to ~1 ulp divergence per step; the tolerance gate (§4.3) checks max abs diff < 1e-4 across 256 samples.
+
+4. **Capability probe (`NoiseKernelProvider`, `worldgen/`):** Detects `jdk.incubator.vector.FloatVector` via `Class.forName` so that `VectorNoiseKernel` is never class-loaded when the module is absent. `best()` uses reflection to load `VectorNoiseKernel.INSTANCE` — avoids a hard static reference that would fail at startup without the module flag.
+
+### Invariants established
+
+- **Scalar oracle contract:** `PerlinNoise.fill()` == loop of `PerlinNoise.sample()` (bit-identical). Locked in by `scalarOracle_fill_matchesSampleLoop`.
+- **Scalar oracle determinism:** same coords → same output, always. Locked in by `scalarOracle_bitIdenticalAcrossRepeatedCalls`.
+- **FFM pipeline:** Arena-allocated `MemorySegment` round-trips correctly through an `OffTickContext.executor()` submitted task. Locked in by `offTickContext_arenaAllocatedSegment_storeAndRecoverNoiseSamples`.
+- **Tolerance gate:** `VectorNoiseKernel.fill()` max abs diff vs scalar oracle < 1e-4. Locked in by `vectorKernel_fill_withinToleranceOfScalarOracle`. FMA is the deliberate source of sub-ulp divergence from scalar.
+
+### Build constraints (do not break)
+
+- `--add-modules jdk.incubator.vector` added to `tasks.withType<JavaCompile>` (compilation) and `tasks.test` (runtime). This is a soft dep: removing the module from the JVM still works — the capability probe returns `PerlinNoise.INSTANCE` and all 5 tests pass (the vector test is skipped via `assumeTrue`).
+- `--enable-native-access=ALL-UNNAMED` added to `tasks.test` to suppress FFM restricted-API warning from `Arena.ofShared()`.
+- `VectorNoiseKernel` must NEVER be used on the deterministic tick path (§1.5 — FMA is not bit-identical to scalar). The `OffTickContext` fence is the enforcement boundary.
+
+### Deliberately deferred
+
+- GPU/CUDA native downcalls (needs C shim via `Linker.downcallHandle`).
+- Live chunk-gen wiring into `MinecraftServer` (needs Phase 6 block state).
+- Off-heap SoA buffers sharing ECS column layout (full §4.2 story; next Phase 5 session).
+- `runWorldgenBenchmark` task showing worldgen throughput vs core count.
+
+### Files changed
+
+| File | Change |
+|---|---|
+| `ecs/OffTickContext.java` | New: engine seam — `Arena.ofShared()` + fenced executor |
+| `worldgen/NoiseKernel.java` | New: kernel interface — `sample()` + default `fill()` |
+| `worldgen/PerlinNoise.java` | New: scalar oracle — fixed PERM table, package-private `fade`/`lerp`/`grad` |
+| `worldgen/VectorNoiseKernel.java` | New: FMA-accelerated shim — vectorizes fade polynomial; scalar gradient lookups |
+| `worldgen/NoiseKernelProvider.java` | New: capability probe — reflection-based `VectorNoiseKernel` load |
+| `test/.../WorldgenNoiseTest.java` | New: 5 tests (oracle determinism, fill==sample, FFM pipeline, probe, tolerance gate) |
+| `build.gradle.kts` | Added `--add-modules jdk.incubator.vector` (compile + test) + `--enable-native-access=ALL-UNNAMED` (test) |
+
+---
+
 ## 2026-06-03 — GlobalTickThread: vanilla tick on calling thread, before coordinator
 
 **Context:** with `coordCores > 1`, `RegionCoordinator.tick()` submits every region (including region 0) to a `FixedThreadPool`. Under the old model, the vanilla-tick OPAQUE system registered in region 0's scheduler at `Phase.MOVEMENT` ran on a pool thread — unsafe for global MC state (player join, world save, console).

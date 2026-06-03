@@ -16,10 +16,10 @@ On any conflict, the design doc wins. This file is the *forward plan*; it does n
 | 3 — Intra-region parallelism (axis B) | ✅ PoC complete (entity-range splitting, flat hash) |
 | 4 — Inter-region parallelism (axis A) | ⚠️ **PoC exit met** (4a+4c+4e); 4b/GlobalTickThread remain; 4d ✅ complete |
 | S — Live server integration | ✅ **S-complete** (session 16+22): close() wired; live gate green (4 regions / 4 schedCores / 100 ticks bit-identical). GlobalTickThread ✅ complete (session 22). |
-| 5 — Native worldgen | ⬜ not started |
+| 5 — Native worldgen | ⚠️ **PoC complete** (session 23): OffTickContext seam + PerlinNoise oracle + VectorNoiseKernel + NoiseKernelProvider; 5 new tests green |
 | 6 — Block cascade + redstone hook | ⬜ not started |
 
-**84 tests green, 0 skipped** (session 22). `DeterminismHarnessTest` 23, `EcsTest` 12, `RegionCoordinatorTest` 18, `LatticeServerTest` 15 (+2: `globalTick_runsOnCallerThread_underCoordParallelism`, `globalTick_runsBeforeAllEcsSystems`), `KotlinInteropTest` 2, `KtMovementSystemTest` 4, `KtExampleModTest` 3, `KtLightingSystemTest` 3, `DemoMovementSystemTest` 4.
+**89 tests green, 0 skipped** (session 23). `DeterminismHarnessTest` 23, `EcsTest` 12, `RegionCoordinatorTest` 18, `LatticeServerTest` 15, `KotlinInteropTest` 2, `KtMovementSystemTest` 4, `KtExampleModTest` 3, `KtLightingSystemTest` 3, `DemoMovementSystemTest` 4, `WorldgenNoiseTest` 5 (+5: scalar oracle determinism, fill==sample loop, FFM off-heap pipeline, provider probe, vector-vs-scalar tolerance gate).
 Peak measured speedup **3.85×** at (A=4, B=2), flat world-state hash across all configs — the thesis is demonstrated for the PoC.
 
 **The new directive (2026-06-02):** Kotlin becomes the **primary mod-development language**; Java stays fully supported. See Milestone K and `DECISIONS.md` 2026-06-02.
@@ -180,8 +180,8 @@ sharding with no spatial notion (4b.4). The next two milestones close that gap.
 | Window | Milestone | Sessions | Confidence |
 |---|---|---|---|
 | ~~now~~ **✅ done** | **GlobalTickThread** — `vanillaTick.run()` before `coordinator.tick()` on calling thread; OPAQUE seam removed; 84 tests green | 1 | ✅ |
-| **now** | **Phase 5 native worldgen** *(first-party reference mod; engine ships only the FFM off-tick hook)* | 3–4 | Medium |
-| +3/4 → +7/8 | 6 — Block cascade + redstone hook (4b.4(b) Folia adjacency is Phase-6 pre-work) | 4+ | Low (scoped honestly) |
+| ~~now~~ **✅ done** | **Phase 5 native worldgen PoC** — `OffTickContext` FFM seam; `PerlinNoise` scalar oracle; `VectorNoiseKernel` FMA shim; `NoiseKernelProvider` capability probe; 5 tests green; 89 total | 1 | ✅ |
+| **now** | **Phase 5 deep / Phase 6 pre-work** — live chunk-gen wiring (needs Phase 6 block state), OR 4b.4(b) Folia adjacency invariant (Phase-6 pre-work), OR Phase 6 block cascade | 4+ | Low |
 
 *Done and out of the timeline:* **K** (Kotlin mod API, session 14), **4d** (cleanses, session 15), **S-complete** (session 16), **4b.4(a)** (spatial repartition mechanism, session 17), **Thread A** (DemoMovementSystem reference mod, session 18), **Thread B partial** (spatial API + non-inbox-mover gate, session 19), **Thread B complete** (`messageToEntity` entity-addressed messages + mixed-consumer §1.6 oracle, session 20), **`regionFor()` port** (`entityRegionIndex` map + `syncEntity` extraction + fail-first oracle, session 21), **GlobalTickThread** (vanilla tick moved to calling thread; OPAQUE seam removed; 84 tests green, session 22).
 
@@ -196,12 +196,26 @@ previously absent from the roadmap.
 
 ## 9. Immediate next action
 
-**GlobalTickThread: ✅ COMPLETE (session 22).** 84 tests green. `vanillaTick.run()` moved to calling-thread scope in `LatticeServer.tick()`; OPAQUE "vanilla-tick" system removed; two fail-first tests confirm caller-thread + before-ECS guarantees.
+**Phase 5 native worldgen PoC: ✅ COMPLETE (session 23).** 89 tests green. `OffTickContext` FFM seam in engine (`ecs/`); `PerlinNoise` scalar oracle + `VectorNoiseKernel` FMA shim + `NoiseKernelProvider` capability probe in `worldgen/` reference mod. Five tests: scalar determinism, fill==sample, FFM Arena pipeline, provider probe, vector-vs-scalar tolerance gate (max diff < 1e-4).
+
+**What Phase 5 PoC proves:**
+- Engine seam (`OffTickContext`) provides Arena + fenced executor; mod consumes only public API — boundary discipline holds.
+- Scalar oracle is bit-deterministic; fill() == loop of sample() — the oracle contract is provably correct.
+- FMA-accelerated Vector API path produces output within 1e-4 of scalar — the tolerance gate works.
+- FFM off-heap pipeline (Arena → MemorySegment → off-tick submit → read back) works end-to-end.
+
+**What Phase 5 PoC deliberately omits (deferred):**
+- Live chunk-gen wiring into `MinecraftServer` — needs block state (Phase 6 prerequisite).
+- GPU/CUDA native downcalls — needs a C shim; separate lift.
+- Off-heap SoA sharing ECS column layout — the full §4.2 story; next Phase 5 session.
+- Throughput benchmark for worldgen (`runWorldgenBenchmark` task) — next session.
 
 **Open items on the horizon (choose next):**
 
-1. **Phase 5 native worldgen** — FFM off-tick hook in engine; noise kernel + GPU shim as a first-party reference mod. No blocker; engine milestones are stable. `coordCores > 1` is now safe for the live server.
+1. **Phase 5 deep** — live chunk-gen wiring OR off-heap SoA buffer OR `runWorldgenBenchmark` task. No hard blocker except chunk-gen needs block state.
 
-2. **4b.4(b) Folia adjacency invariant** — deferred to Phase-6 pre-work (needs chunk block state, Phase 6 prerequisite).
+2. **4b.4(b) Folia adjacency invariant** — deferred to Phase-6 pre-work (needs chunk block state).
 
-Per the boundary model (§1, `DECISIONS.md` 2026-06-02): Phase 5 worldgen (FFM hook = engine, noise kernel + GPU shim = mod) is the highest-value unblocked item. See §8 timeline.
+3. **Phase 6 block cascade + redstone hook** — the next major milestone; high variance; 4+ sessions.
+
+Per §8 timeline: Phase 6 is the natural next major lift. Phase 5 deep (throughput bench + SoA buffers) can be a session pre-work or interleaved.
