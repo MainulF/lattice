@@ -1,16 +1,48 @@
-# HANDOFF — `LatticeServer.regionFor()` port: spatial routing after repartition (complete)
+# HANDOFF — GlobalTickThread: vanilla tick on calling thread (complete)
 
-**Written:** 2026-06-03 (session 21)
-**Session:** `LatticeServer.regionFor()` port complete — `entityRegionIndex` map replaces stale `entityId % N` routing after `repartitionByPosition`; `syncEntity()` extracted; 82 tests green, 0 skipped.
+**Written:** 2026-06-03 (session 22)
+**Session:** GlobalTickThread complete — `vanillaTick.run()` moved to calling-thread scope before `coordinator.tick()`; OPAQUE "vanilla-tick" system removed; 84 tests green, 0 skipped.
 **Next instance:** read `CLAUDE.md` and this file for state.
 
 ---
 
 ## 1. Where we are
 
-**Phase 0–4 PoC complete. Milestone S: ✅ COMPLETE. Phase 4b: 4b.0–4b.4(a) done; 4b.4(b) Folia adjacency deferred. Milestone K: ✅ COMPLETE. Milestone 4d: ✅ COMPLETE. Ecosystem Cut Thread A: ✅ COMPLETE. Ecosystem Cut Thread B: ✅ COMPLETE. `regionFor()` port: ✅ COMPLETE. 82 tests green, 0 skipped.**
+**Phase 0–4 PoC complete. Milestone S: ✅ COMPLETE. GlobalTickThread: ✅ COMPLETE. Phase 4b: 4b.0–4b.4(a) done; 4b.4(b) Folia adjacency deferred. Milestone K: ✅ COMPLETE. Milestone 4d: ✅ COMPLETE. Ecosystem Cut Thread A: ✅ COMPLETE. Ecosystem Cut Thread B: ✅ COMPLETE. `regionFor()` port: ✅ COMPLETE. 84 tests green, 0 skipped.**
 
-### Session 21 (this session): `LatticeServer.regionFor()` port
+### Session 22 (this session): GlobalTickThread
+
+**What was built:** vanilla tick moved from region 0's OPAQUE scheduler system (running at `Phase.MOVEMENT` on whatever thread the coordinator assigns region 0) to the caller's scope in `LatticeServer.tick(Runnable)`, always on the calling thread, before `coordinator.tick()`.
+
+New/modified files:
+
+| Change | Detail |
+|---|---|
+| `LatticeServer.java` | Removed `currentVanillaTick` field. Removed `schedulers[0].register("vanilla-tick", ...)` OPAQUE system from constructor. `tick(Runnable)` now: `vanillaTick.run(); coordinator.tick();`. Updated class javadoc (GlobalTickThread seam). |
+| `LatticeServerTest.java` | Two new fail-first tests (see below). Added `ArrayList` + `AtomicReference` imports. |
+| `DECISIONS.md` | New ADR entry: GlobalTickThread design decision, invariants, and "do not reintroduce OPAQUE system" constraint. |
+| `ROADMAP.md` | GlobalTickThread ✅ in status table + timeline; 84 tests count; §9 updated to Phase 5 as next. |
+
+New tests (+2, `LatticeServerTest` now 15 tests):
+
+| Test | What it proves | Fail-first |
+|---|---|---|
+| `globalTick_runsOnCallerThread_underCoordParallelism` | With `coordCores=2`, `vanillaTick` captured thread == calling thread. | With old model: pool submits region 0, captured thread is pool thread ≠ calling thread → FAILED. |
+| `globalTick_runsBeforeAllEcsSystems` | `vanillaTick` executes before a `Phase.AI` ECS system (order = ["vanilla","ecs"]). | With old model: OPAQUE at `Phase.MOVEMENT` (after `Phase.AI`) → order = ["ecs","vanilla"] → FAILED. |
+
+**Key design invariants (do not break):**
+- `vanillaTick.run()` is called unconditionally on the calling thread, before `coordinator.tick()`. This is the GlobalTickThread contract.
+- Do NOT reintroduce an OPAQUE system for the vanilla tick. It was safe at `coordCores=1` (serial inline) but breaks as soon as a pool is introduced. See `DECISIONS.md` 2026-06-03 for the full rationale.
+- The `tick(Runnable)` API signature is unchanged — patch 0005 (`lattice.tick(vanillaTick)`) continues to work.
+- `coordCores > 1` is now safe for the live server. Previously deferred because `tickChildren` would run on a pool thread; that hazard is resolved.
+
+**What was NOT done (intentionally deferred):**
+- 4b.4(b) Folia adjacency invariant — still deferred to Phase-6 pre-work.
+- **Live replay-diff at coordCores>1 not yet run.** The unit tests prove the calling-thread and before-ECS invariants. A full live-server replay (`./gradlew runServer -PlatticeTickLimit=100 -PlatticeMoveCarve -Dlattice.coordCores=2`) confirming a flat world-state hash at `coordCores>1` would close the verification gap but requires the decompiled MC jar (`./gradlew decompile` first). Marked pending for Phase 5 session or a standalone verification run.
+
+---
+
+### Session 21 (previous): `LatticeServer.regionFor()` port
 
 **What was built:** after `repartitionByPosition` migrates entities spatially, subsequent `syncFromMC`/`applyToMC` now route to the correct region store rather than the stale `entityId % N` default.
 
@@ -34,8 +66,8 @@ New tests (+2, LatticeServerTest now 13 tests):
 - `entityRegionIndex` is intentionally separate from `RegionCoordinator.buildEntityToRegion()` (which is rebuilt every tick for entity-addressed message routing). This map serves between-tick sync; that method serves within-tick delivery.
 
 **What was NOT done (intentionally deferred):**
-- `GlobalTickThread` — still deferred; requires test-first per 4b.0 rule.
 - 4b.4(b) Folia adjacency invariant — still deferred to Phase-6 pre-work.
+- `GlobalTickThread` — completed in session 22 (this session).
 
 ### Session 20 (previous): Ecosystem Cut Thread B — entity-addressed messages
 
@@ -255,7 +287,7 @@ This is correct when all inbox-consuming entities moved. If the source region ha
 | 4b.3 — Region-scoped RNG keying audit under split | ✅ Done (tick-count sync + `split4b3_rngPerEntity_hashFlatAcrossSplitNeverSplitAndStatic`) |
 | 4b.4(a) — Spatial repartition mechanism | ✅ Done (session 17; `repartitionByPosition` + `spatial4b4_repartitionByPosition_hashFlatAcrossAllConfigs` oracle; `entityId % N` still in `LatticeServer.regionFor()` — spatial routing in live path is ecosystem-cut work) |
 | 4b.4(b) — Folia adjacency / buffer-chunk invariant | ❌ Deferred to Phase-6 pre-work (needs chunk block state) |
-| `GlobalTickThread` separation | ❌ Deferred (same as previous) |
+| `GlobalTickThread` separation | ✅ Done (session 22): `vanillaTick.run()` on calling thread before `coordinator.tick()`; OPAQUE seam removed |
 
 ---
 

@@ -21,12 +21,11 @@ import java.util.function.Function;
  * <p>The default no-arg constructor creates a single region, preserving the Phase-1/2/3
  * behaviour exactly.
  *
- * <h2>Vanilla tick seam</h2>
- * An OPAQUE vanilla-tick system is registered in region 0 at Phase.MOVEMENT, priority 0.
- * It calls the {@code vanillaTick} runnable passed to {@link #tick(Runnable)} each tick.
- * Other regions carry only declared ECS systems. GlobalTickThread integration (Folia §2.2)
- * is deferred until Milestone S full — the coordinator's calling thread is the
- * global-tick context for now.
+ * <h2>GlobalTickThread seam</h2>
+ * {@link #tick(Runnable)} runs the {@code vanillaTick} runnable first, on the <em>calling
+ * thread</em>, before delegating to the coordinator. Global MC state (player join, world save,
+ * console commands) is therefore never touched from a coordinator pool thread, satisfying the
+ * Folia §2.2 GlobalTickThread contract even when {@code coordCores > 1}.
  *
  * <h2>Carved movement (Phase 1+)</h2>
  * When {@link #MOVEMENT_CARVED} is set (via {@code -Dlattice.movementCarved}), a
@@ -45,8 +44,6 @@ public final class LatticeServer implements AutoCloseable {
     private final PhaseScheduler[] schedulers;
     private final Region[] regions;
     private final RegionCoordinator coordinator;
-
-    private Runnable currentVanillaTick = () -> {};
 
     // Routing cache: entity ID → region index. Rebuilt by repartitionByPosition after
     // the coordinator migrates entities. repartitionByPosition is the sole mutation path
@@ -78,16 +75,6 @@ public final class LatticeServer implements AutoCloseable {
             coordinator.addRegion(regions[i]);
         }
 
-        // Opaque vanilla-tick wrapper in region 0 — runs tickChildren on the coordinator thread
-        // for region 0. Other regions carry declared ECS systems only.
-        schedulers[0].register(
-            "vanilla-tick",
-            (view, commit) -> currentVanillaTick.run(),
-            Access.OPAQUE,
-            Phase.MOVEMENT,
-            0
-        );
-
         if (MOVEMENT_CARVED) {
             for (int i = 0; i < numRegions; i++) {
                 schedulers[i].register("movement", new MovementSystem(), MovementSystem.ACCESS,
@@ -100,13 +87,17 @@ public final class LatticeServer implements AutoCloseable {
 
     /**
      * Run one tick. {@code vanillaTick} wraps the current tick's vanilla server work
-     * (e.g. {@code tickChildren(haveTime)}); it runs as the OPAQUE system in region 0.
-     * After the opaque system, the coordinator ticks all regions (axis A) and
-     * each region's scheduler fans out declared systems (axis B).
+     * (e.g. {@code tickChildren(haveTime)}); it runs first on the <em>calling thread</em>
+     * before any regional ECS work starts. This is the GlobalTickThread guarantee:
+     * global MC state (player join, world save, console) is only touched from the
+     * caller's thread, never from a coordinator pool thread.
+     *
+     * <p>After the global step the coordinator ticks all regions (axis A), each using
+     * its own scheduler pool for intra-region fan-out (axis B).
      */
     public void tick(Runnable vanillaTick) {
-        this.currentVanillaTick = vanillaTick;
-        coordinator.tick();
+        vanillaTick.run();   // global step — always on the calling thread
+        coordinator.tick();  // regional ECS — possibly parallel (axis A)
     }
 
     // ── MC ↔ ECS sync ────────────────────────────────────────────────────────

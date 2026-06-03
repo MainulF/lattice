@@ -3,9 +3,11 @@ package io.github.mainulf.lattice;
 import io.github.mainulf.lattice.ecs.*;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -66,6 +68,52 @@ class LatticeServerTest {
         server.tick(() -> counter.addAndGet(100));
 
         assertEquals(111, counter.get(), "each tick must use the current runnable");
+    }
+
+    // ── GlobalTickThread: vanilla tick on calling thread, before ECS ─────────
+
+    /**
+     * With coordCores > 1 the coordinator submits every region (including region 0)
+     * to a FixedThreadPool. Under the OLD model the vanilla-tick OPAQUE system runs
+     * inside region 0's scheduler — on the pool thread, not the caller. This test
+     * asserts the caller-thread guarantee that GlobalTickThread must provide.
+     *
+     * <p>FAIL-FIRST: this test must fail with the OPAQUE-system model (pool thread ≠
+     * caller thread), then pass after {@code vanillaTick.run()} is moved to the
+     * caller's scope in {@link LatticeServer#tick(Runnable)}.
+     */
+    @Test
+    void globalTick_runsOnCallerThread_underCoordParallelism() {
+        AtomicReference<Thread> capturedThread = new AtomicReference<>();
+        try (LatticeServer server = new LatticeServer(1)) {
+            server.setCoordinatorParallelism(2);
+            server.tick(() -> capturedThread.set(Thread.currentThread()));
+            assertSame(Thread.currentThread(), capturedThread.get(),
+                "vanilla tick must run on the calling thread, not a coordinator pool thread");
+        }
+    }
+
+    /**
+     * With the OLD model the vanilla-tick OPAQUE system runs at Phase.MOVEMENT —
+     * AFTER any system registered at an earlier phase (e.g. Phase.AI). The
+     * GlobalTickThread contract requires vanilla to run BEFORE all ECS systems.
+     *
+     * <p>FAIL-FIRST: this test must fail with the OPAQUE-system model
+     * (order = ["ecs", "vanilla"]), then pass after the fix (order = ["vanilla", "ecs"]).
+     */
+    @Test
+    void globalTick_runsBeforeAllEcsSystems() {
+        List<String> order = new ArrayList<>();
+        try (LatticeServer server = new LatticeServer(1)) {
+            server.scheduler().register("first-phase-system",
+                (view, commit) -> order.add("ecs"),
+                Access.OPAQUE, Phase.AI, 0);
+
+            server.tick(() -> order.add("vanilla"));
+
+            assertEquals(List.of("vanilla", "ecs"), order,
+                "vanilla tick must execute before all ECS systems");
+        }
     }
 
     // ── WorldStateHasher precision ────────────────────────────────────────────

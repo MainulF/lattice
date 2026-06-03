@@ -4,6 +4,41 @@ Lightweight ADR log. Append a dated entry for every pinned choice.
 
 ---
 
+## 2026-06-03 — GlobalTickThread: vanilla tick on calling thread, before coordinator
+
+**Context:** with `coordCores > 1`, `RegionCoordinator.tick()` submits every region (including region 0) to a `FixedThreadPool`. Under the old model, the vanilla-tick OPAQUE system registered in region 0's scheduler at `Phase.MOVEMENT` ran on a pool thread — unsafe for global MC state (player join, world save, console).
+
+**Decision:** move `vanillaTick.run()` to the caller's scope in `LatticeServer.tick(Runnable)`, before `coordinator.tick()`. Remove the OPAQUE "vanilla-tick" system from region 0's scheduler entirely.
+
+```java
+public void tick(Runnable vanillaTick) {
+    vanillaTick.run();   // global step — always on the calling thread
+    coordinator.tick();  // regional ECS — possibly parallel (axis A)
+}
+```
+
+This is the Folia §2.2 GlobalTickThread pattern made concrete: global work (non-regionalizable) runs on the caller's thread; regional ECS work (parallelisable) runs on coordinator pool threads.
+
+### Invariants established
+
+- **Caller-thread guarantee:** `vanillaTick` always runs on the thread that called `tick()`, regardless of `coordCores`. Verified by `globalTick_runsOnCallerThread_underCoordParallelism` (thread-identity assertion; formerly failed when pool submitted region 0).
+- **Before-all-ECS guarantee:** vanilla tick completes before any ECS system runs in any region. Verified by `globalTick_runsBeforeAllEcsSystems` (ordering assertion against `Phase.AI` system; formerly failed when OPAQUE system ran at `Phase.MOVEMENT` after `Phase.AI`).
+
+### Design constraints (do not break these)
+
+- The `tick(Runnable)` API signature is unchanged — patch 0005 wires `lattice.tick(vanillaTick)` into `MinecraftServer` and continues to work.
+- The three prior seam tests (`tick_invokesVanillaTickRunnable`, `tick_persistentSchedulerComposesWithExtraSystem`, `tick_runnableSwappedEachTick`) encode vanilla-tick call semantics; they remain green.
+- Do NOT reintroduce an OPAQUE system for the vanilla tick. That model was safe at `coordCores=1` (serial path runs on the calling thread) but becomes unsafe the moment a pool is introduced. The calling-thread guarantee is the correct abstraction.
+
+### Files changed
+
+| File | Change |
+|---|---|
+| `LatticeServer.java` | Removed `currentVanillaTick` field + OPAQUE "vanilla-tick" system registration. `tick()` calls `vanillaTick.run()` directly then `coordinator.tick()`. Updated class-level javadoc. |
+| `LatticeServerTest.java` | Two new fail-first tests: `globalTick_runsOnCallerThread_underCoordParallelism` + `globalTick_runsBeforeAllEcsSystems`. Added `ArrayList` + `AtomicReference` imports. |
+
+---
+
 ## 2026-06-02 — Entity-addressed messages: §3 contract extension for migration-safe inbox delivery
 
 **Context:** the mixed inbox-consumer hazard (Ecosystem Cut Thread B). Two inbox consumers share a
