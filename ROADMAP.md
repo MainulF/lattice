@@ -16,10 +16,10 @@ On any conflict, the design doc wins. This file is the *forward plan*; it does n
 | 3 — Intra-region parallelism (axis B) | ✅ PoC complete (entity-range splitting, flat hash) |
 | 4 — Inter-region parallelism (axis A) | ⚠️ **PoC exit met** (4a+4c+4e); 4b/GlobalTickThread remain; 4d ✅ complete |
 | S — Live server integration | ✅ **S-complete** (session 16+22): close() wired; live gate green (4 regions / 4 schedCores / 100 ticks bit-identical). GlobalTickThread ✅ complete (session 22). |
-| 5 — Native worldgen | ⚠️ **PoC complete** (session 23): OffTickContext seam + PerlinNoise oracle + VectorNoiseKernel + NoiseKernelProvider; 5 new tests green |
+| 5 — Native worldgen | ⚠️ **PoC complete** (session 23): OffTickContext seam + PerlinNoise oracle + VectorNoiseKernel + NoiseKernelProvider; 7 new tests green (incl. fallback branch coverage) |
 | 6 — Block cascade + redstone hook | ⬜ not started |
 
-**89 tests green, 0 skipped** (session 23). `DeterminismHarnessTest` 23, `EcsTest` 12, `RegionCoordinatorTest` 18, `LatticeServerTest` 15, `KotlinInteropTest` 2, `KtMovementSystemTest` 4, `KtExampleModTest` 3, `KtLightingSystemTest` 3, `DemoMovementSystemTest` 4, `WorldgenNoiseTest` 5 (+5: scalar oracle determinism, fill==sample loop, FFM off-heap pipeline, provider probe, vector-vs-scalar tolerance gate).
+**91 tests green, 0 skipped** (session 23). `DeterminismHarnessTest` 23, `EcsTest` 12, `RegionCoordinatorTest` 18, `LatticeServerTest` 15, `KotlinInteropTest` 2, `KtMovementSystemTest` 4, `KtExampleModTest` 3, `KtLightingSystemTest` 3, `DemoMovementSystemTest` 4, `WorldgenNoiseTest` 7 (+7: scalar oracle determinism, fill==sample loop, FFM off-heap pipeline, provider probe, vector-vs-scalar tolerance gate, select(false) fallback, select(true) accelerated path).
 Peak measured speedup **3.85×** at (A=4, B=2), flat world-state hash across all configs — the thesis is demonstrated for the PoC.
 
 **The new directive (2026-06-02):** Kotlin becomes the **primary mod-development language**; Java stays fully supported. See Milestone K and `DECISIONS.md` 2026-06-02.

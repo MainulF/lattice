@@ -29,9 +29,18 @@ scalar noise oracle, accelerated variants, and a capability probe.
 
 ### Build constraints (do not break)
 
-- `--add-modules jdk.incubator.vector` added to `tasks.withType<JavaCompile>` (compilation) and `tasks.test` (runtime). This is a soft dep: removing the module from the JVM still works — the capability probe returns `PerlinNoise.INSTANCE` and all 5 tests pass (the vector test is skipped via `assumeTrue`).
+- `--add-modules jdk.incubator.vector` added to `tasks.withType<JavaCompile>` (compilation) and `tasks.test` (runtime). This is a soft dep: removing the module from the JVM still works — the capability probe returns `PerlinNoise.INSTANCE` and all 7 tests pass (the vector tests are skipped via `assumeTrue`).
 - `--enable-native-access=ALL-UNNAMED` added to `tasks.test` to suppress FFM restricted-API warning from `Arena.ofShared()`.
 - `VectorNoiseKernel` must NEVER be used on the deterministic tick path (§1.5 — FMA is not bit-identical to scalar). The `OffTickContext` fence is the enforcement boundary.
+
+### Fallback branch verification
+
+`NoiseKernelProvider.best()` delegates to `select(VECTOR_AVAILABLE)`. The `select(boolean)` overload is package-private so tests can exercise both branches without manipulating the JVM module graph:
+
+- `noiseKernelProvider_select_false_alwaysReturnsScalar` — unconditional; proves the absent-module fallback always returns `PerlinNoise.INSTANCE`.
+- `noiseKernelProvider_select_true_returnsVectorKernel` — conditional on `isVectorAvailable()`; proves the present-module path returns a different kernel instance.
+
+Both branches are now tested. The capability-absent fallback is verified.
 
 ### Deliberately deferred
 
@@ -48,8 +57,8 @@ scalar noise oracle, accelerated variants, and a capability probe.
 | `worldgen/NoiseKernel.java` | New: kernel interface — `sample()` + default `fill()` |
 | `worldgen/PerlinNoise.java` | New: scalar oracle — fixed PERM table, package-private `fade`/`lerp`/`grad` |
 | `worldgen/VectorNoiseKernel.java` | New: FMA-accelerated shim — vectorizes fade polynomial; scalar gradient lookups |
-| `worldgen/NoiseKernelProvider.java` | New: capability probe — reflection-based `VectorNoiseKernel` load |
-| `test/.../WorldgenNoiseTest.java` | New: 5 tests (oracle determinism, fill==sample, FFM pipeline, probe, tolerance gate) |
+| `worldgen/NoiseKernelProvider.java` | New + modified: capability probe — `select(boolean)` extracted for fallback testability |
+| `test/.../WorldgenNoiseTest.java` | New: 7 tests (oracle determinism, fill==sample, FFM pipeline, probe, tolerance gate, select(false), select(true)) |
 | `build.gradle.kts` | Added `--add-modules jdk.incubator.vector` (compile + test) + `--enable-native-access=ALL-UNNAMED` (test) |
 
 ---

@@ -1,14 +1,14 @@
 # HANDOFF — Phase 5 PoC: OffTickContext + PerlinNoise oracle + VectorNoiseKernel (complete)
 
 **Written:** 2026-06-03 (session 23)
-**Session:** Phase 5 native worldgen PoC — OffTickContext engine seam + PerlinNoise scalar oracle + VectorNoiseKernel FMA shim + NoiseKernelProvider capability probe; 5 new tests; 89 total green, 0 skipped.
+**Session:** Phase 5 native worldgen PoC — OffTickContext engine seam + PerlinNoise scalar oracle + VectorNoiseKernel FMA shim + NoiseKernelProvider capability probe + fallback branch test coverage; 7 new tests; 91 total green, 0 skipped.
 **Next instance:** read `CLAUDE.md` and this file for state.
 
 ---
 
 ## 1. Where we are
 
-**Phase 0–4 PoC complete. Milestone S: ✅ COMPLETE. GlobalTickThread: ✅ COMPLETE. Phase 4b: 4b.0–4b.4(a) done; 4b.4(b) deferred. Milestone K: ✅ COMPLETE. Milestone 4d: ✅ COMPLETE. Ecosystem Cut Thread A: ✅ COMPLETE. Ecosystem Cut Thread B: ✅ COMPLETE. `regionFor()` port: ✅ COMPLETE. Phase 5 PoC: ✅ COMPLETE. 89 tests green, 0 skipped.**
+**Phase 0–4 PoC complete. Milestone S: ✅ COMPLETE. GlobalTickThread: ✅ COMPLETE. Phase 4b: 4b.0–4b.4(a) done; 4b.4(b) deferred. Milestone K: ✅ COMPLETE. Milestone 4d: ✅ COMPLETE. Ecosystem Cut Thread A: ✅ COMPLETE. Ecosystem Cut Thread B: ✅ COMPLETE. `regionFor()` port: ✅ COMPLETE. Phase 5 PoC: ✅ COMPLETE. 91 tests green, 0 skipped.**
 
 ### Session 23 (this session): Phase 5 native worldgen PoC
 
@@ -23,9 +23,9 @@ New files:
 | `worldgen/PerlinNoise.java` | Scalar oracle: Ken Perlin improved noise, fixed PERM table, pure float arithmetic. `INSTANCE` singleton. Package-private `fade`/`lerp`/`grad` used by VectorNoiseKernel. |
 | `worldgen/VectorNoiseKernel.java` | FMA shim: vectorizes fade polynomial over `FloatVector.SPECIES_PREFERRED` lanes using `VectorOperators.FMA`. Scalar permutation lookups (gather not efficient in Java Vector API). |
 | `worldgen/NoiseKernelProvider.java` | Capability probe: `Class.forName` detects `jdk.incubator.vector.FloatVector`; loads `VectorNoiseKernel` via reflection. `best()` returns Vector shim if available, scalar otherwise. |
-| `test/.../WorldgenNoiseTest.java` | 5 tests (see below). |
+| `test/.../WorldgenNoiseTest.java` | 7 tests (see below). |
 
-New tests (+5, `WorldgenNoiseTest` now 5 tests):
+New tests (+7, `WorldgenNoiseTest` now 7 tests):
 
 | Test | What it proves |
 |---|---|
@@ -34,6 +34,8 @@ New tests (+5, `WorldgenNoiseTest` now 5 tests):
 | `offTickContext_arenaAllocatedSegment_storeAndRecoverNoiseSamples` | Full FFM pipeline: `OffTickContext.executor()` task writes to Arena `MemorySegment`; main thread reads back and matches direct `sample()`. |
 | `noiseKernelProvider_scalarAlwaysReturnsConsistentOracle` | `NoiseKernelProvider.scalar()` always returns a non-null consistent singleton. |
 | `vectorKernel_fill_withinToleranceOfScalarOracle` | FMA shim max abs diff vs scalar oracle < 1e-4 across 256 samples (skipped if Vector API module absent). Currently green on JDK 26 with `--add-modules jdk.incubator.vector`. |
+| `noiseKernelProvider_select_false_alwaysReturnsScalar` | `select(false)` always returns `PerlinNoise.INSTANCE` — unconditional fallback proof, no module graph manipulation needed. |
+| `noiseKernelProvider_select_true_returnsVectorKernel` | `select(true)` returns a different kernel instance when Vector API module is available (skipped if absent). |
 
 **Key design invariants (do not break):**
 - `VectorNoiseKernel` MUST NOT be used on the deterministic tick path (§1.5 — FMA is not bit-identical to scalar). Only legal in `OffTickContext`-fenced zones.

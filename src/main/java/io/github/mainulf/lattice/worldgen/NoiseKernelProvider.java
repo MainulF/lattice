@@ -30,7 +30,19 @@ public final class NoiseKernelProvider {
      * within the §4.3 fenced tolerance (max absolute difference < 1e-4 per sample).
      */
     public static NoiseKernel best() {
-        if (!VECTOR_AVAILABLE) return PerlinNoise.INSTANCE;
+        return select(VECTOR_AVAILABLE);
+    }
+
+    /** True if the incubating Vector API module is present at runtime. */
+    public static boolean isVectorAvailable() { return VECTOR_AVAILABLE; }
+
+    /**
+     * Package-private: select the kernel for a given availability flag. Extracted so
+     * tests can exercise both the fallback (false) and accelerated (true) branches
+     * without having to manipulate the JVM module graph.
+     */
+    static NoiseKernel select(boolean vectorAvailable) {
+        if (!vectorAvailable) return PerlinNoise.INSTANCE;
         try {
             return (NoiseKernel) Class
                 .forName("io.github.mainulf.lattice.worldgen.VectorNoiseKernel")
@@ -40,9 +52,6 @@ public final class NoiseKernelProvider {
             return PerlinNoise.INSTANCE;
         }
     }
-
-    /** True if the incubating Vector API module is present at runtime. */
-    public static boolean isVectorAvailable() { return VECTOR_AVAILABLE; }
 
     private NoiseKernelProvider() {}
 }

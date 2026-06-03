@@ -110,6 +110,24 @@ class WorldgenNoiseTest {
             "Vector kernel max abs diff " + maxDiff + " exceeded tolerance 1e-4");
     }
 
+    // ── 6. select(false) — fallback branch always returns scalar ─────────────
+
+    @Test
+    void noiseKernelProvider_select_false_alwaysReturnsScalar() {
+        assertSame(PerlinNoise.INSTANCE, NoiseKernelProvider.select(false),
+            "select(false) must return PerlinNoise.INSTANCE regardless of runtime Vector availability");
+    }
+
+    // ── 7. select(true) — accelerated branch returns a different kernel ───────
+
+    @Test
+    void noiseKernelProvider_select_true_returnsVectorKernel() {
+        assumeTrue(NoiseKernelProvider.isVectorAvailable(),
+            "Skipped: jdk.incubator.vector not present; select(true) fallback-excepts to scalar");
+        assertNotSame(PerlinNoise.INSTANCE, NoiseKernelProvider.select(true),
+            "select(true) must return VectorNoiseKernel when module is available");
+    }
+
     // ── Helpers ───────────────────────────────────────────────────────────────
 
     private static float[] coords(int count, float step) {
