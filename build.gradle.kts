@@ -169,6 +169,17 @@ tasks.register<JavaExec>("runBenchmark") {
     })
 }
 
+tasks.register<JavaExec>("runPocBenchmark") {
+    group = "lattice"
+    description = "Run the Phase 7 PoC benchmark (10k entities, AI+Movement+Collision, partition-invariance oracle)"
+    dependsOn("classes")
+    classpath = sourceSets.main.get().runtimeClasspath
+    mainClass.set("io.github.mainulf.lattice.ecs.PocBenchmark")
+    javaLauncher.set(javaToolchains.launcherFor {
+        languageVersion.set(JavaLanguageVersion.of(26))
+    })
+}
+
 tasks.register<JavaExec>("runWorldgenBenchmark") {
     group = "lattice"
     description = "Run the Phase 5 worldgen noise throughput benchmark (scalar vs. Vector API)"
