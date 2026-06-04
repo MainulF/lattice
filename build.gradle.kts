@@ -198,6 +198,118 @@ tasks.register<JavaExec>("runWorldgenBenchmark") {
     )
 }
 
+tasks.register<JavaExec>("runChunkBenchmark") {
+    group = "lattice"
+    description = "Run the Phase 5 chunk-scale worldgen noise benchmark (latency + OffTickContext throughput)"
+    dependsOn("classes")
+    classpath = sourceSets.main.get().runtimeClasspath
+    mainClass.set("io.github.mainulf.lattice.worldgen.ChunkBenchmark")
+    javaLauncher.set(javaToolchains.launcherFor {
+        languageVersion.set(JavaLanguageVersion.of(26))
+    })
+    jvmArgs(
+        "--add-modules", "jdk.incubator.vector",
+        "--enable-native-access=ALL-UNNAMED"
+    )
+}
+
+tasks.register("runAllBenchmarks") {
+    group = "lattice"
+    description = "Run all benchmarks sequentially: ECS Phase 3, PoC Phase 7, Worldgen Phase 5, Chunk Phase 5"
+    dependsOn("runBenchmark", "runPocBenchmark", "runWorldgenBenchmark", "runChunkBenchmark")
+}
+
+// ── §10.5 Replay-diff oracle ──────────────────────────────────────────────────
+//
+// Runs the Minecraft server twice — vanilla (MOVEMENT_CARVED=false) then carved
+// (MOVEMENT_CARVED=true) — for N ticks and asserts that the per-tick
+// VanillaStateHasher output is bit-identical across both runs.
+//
+// This is the §10.5 exit gate: "a live server run with one real vanilla subsystem
+// carved into the ECS reproduces the vanilla baseline hash sequence."
+//
+// Usage:
+//   ./gradlew replayDiff                     — 30 ticks (default, ~2–4 min)
+//   ./gradlew replayDiff -PlatticeTickLimit=100
+//
+// Logs saved to build/replayDiff/vanilla.log and carved.log.
+tasks.register("replayDiff") {
+    group = "lattice"
+    description = "§10.5 oracle: run vanilla vs carved server for N ticks; assert identical VanillaStateHasher output."
+    dependsOn(patchedMcSourceSet.compileJavaTaskName, "classes")
+
+    doLast {
+        val ticks = (project.findProperty("latticeTickLimit") as String?) ?: "30"
+        val outputDir = layout.buildDirectory.get().asFile.resolve("replayDiff")
+        outputDir.mkdirs()
+        val gradlew = File(project.rootDir, "gradlew").absolutePath
+
+        fun captureHashes(label: String, extraArgs: List<String>): List<String> {
+            val logFile = File(outputDir, "$label.log")
+            logger.lifecycle("[replayDiff] ▶ $label run ($ticks ticks)…")
+            val cmd = listOf(gradlew, "--no-daemon", "runServer",
+                "-PlatticeTickLimit=$ticks") + extraArgs
+            val proc = ProcessBuilder(cmd)
+                .directory(project.rootDir)
+                .redirectErrorStream(true)
+                .start()
+            val allOutput = StringBuilder()
+            val hashes = mutableListOf<String>()
+            proc.inputStream.bufferedReader().forEachLine { line ->
+                allOutput.appendLine(line)
+                // Lines produced by VanillaStateHasher: "[Lattice] tick=N hash=HEX"
+                if ("[Lattice] tick=" in line && "hash=" in line) {
+                    hashes.add(line.substringAfter("[Lattice] ").trim())
+                }
+            }
+            val exitCode = proc.waitFor()
+            logFile.writeText(allOutput.toString())
+            logger.lifecycle("[replayDiff]   $label done — exit=$exitCode, hashes=${hashes.size}")
+            return hashes
+        }
+
+        val vanilla = captureHashes("vanilla", emptyList())
+        val carved  = captureHashes("carved",  listOf("-PlatticeMoveCarve"))
+
+        check(vanilla.isNotEmpty()) {
+            "[replayDiff] FAIL: vanilla run produced no hash output. " +
+            "Check ${outputDir.absolutePath}/vanilla.log"
+        }
+        check(carved.isNotEmpty()) {
+            "[replayDiff] FAIL: carved run produced no hash output. " +
+            "Check ${outputDir.absolutePath}/carved.log"
+        }
+        check(vanilla.size == carved.size) {
+            "[replayDiff] FAIL: line-count mismatch — " +
+            "vanilla=${vanilla.size} carved=${carved.size}"
+        }
+
+        var pass = true
+        vanilla.forEachIndexed { i, v ->
+            val c = carved[i]
+            if (v != c) {
+                logger.error("[replayDiff] MISMATCH at line ${i + 1}:")
+                logger.error("  vanilla: $v")
+                logger.error("  carved:  $c")
+                pass = false
+            }
+        }
+
+        if (!pass) {
+            throw GradleException(
+                "[replayDiff] FAIL — hash sequences differ. " +
+                "See ${outputDir.absolutePath}/ for full logs."
+            )
+        }
+
+        logger.lifecycle(
+            "[replayDiff] PASS — ${vanilla.size}/$ticks ticks, all hashes identical.\n" +
+            "  §10.5 gate: the MovementSystem carve is bit-identical to vanilla " +
+            "ItemEntity.tick() on the real MC server tick loop."
+        )
+    }
+}
+
 tasks.register("applyPatches") {
     group = "lattice"
     description = "Extract decompiled MC sources to work/server and apply committed patches"

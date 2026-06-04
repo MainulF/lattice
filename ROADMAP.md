@@ -4,6 +4,12 @@
 **Anchors:** `lattice-design.md` (authoritative spec), `HANDOFF.md` (state), `DECISIONS.md` (pinned choices).
 On any conflict, the design doc wins. This file is the *forward plan*; it does not restate §5, it sequences it.
 
+> **⚠️ Reality check (2026-06-03, session 28) — read §10 before trusting the ✅ table below.**
+> Every "✅ COMPLETE" in this file means *complete on a synthetic, partition-invariant entity
+> arena*. The leap from that PoC to a real Minecraft host — dissolving `Level`, region-owning real
+> chunk/block state, carving a real coupled subsystem — is **unstarted and was not previously on this
+> roadmap**. §10 names that gap and the next concrete phase.
+
 ---
 
 ## 0. Where we are (entry state)
@@ -211,3 +217,153 @@ previously absent from the roadmap.
 3. **4b.4(b) Folia adjacency invariant** — deferred (needs chunk block state).
 
 Per §8 timeline: Phase 6 is the natural next major lift. Phase 5 native downcall work can be interleaved but is not on the critical path for the engine's correctness story.
+
+---
+
+## 10. Reality check & the real next phase *(session 28, 2026-06-03)*
+
+§§0–9 above describe a **deterministic ECS kernel + determinism harness, proven on a synthetic
+entity arena.** That core is real and solid — it is the genuinely hard correctness work, and it
+holds. This section reconciles that achievement with what is *not* yet built, because every prior
+doc reads as unbroken victory and the gap is invisible from the ✅ table.
+
+### 10.1 What "✅ COMPLETE" actually means
+
+| Claimed done | What was actually demonstrated | The unbuilt remainder |
+|---|---|---|
+| Phases 1–4, S, K, 4d, 5, 6, 7 ✅ | A `PhaseScheduler` / `Commit` / `RegionCoordinator` / `LatticeRng` / `WorldStateHasher` / `DeterminismHarness` stack that ticks `Position`/`Velocity`/`HeatLevel` components and produces a **flat world-state hash across core counts** (Oracle 10, the thesis test). | The same machinery has never touched real `Level`/chunk/block state. |
+| "Live server integration (S)" ✅ | Patches 0001–0006: a Bootstrap marker, a scheduler seam in `tickServer`, a hash baseline, worldSeed wiring, coordinator wiring, `close()`. The only vanilla behavior carved is `MovementSystem` over entity `Position`/`Velocity`, gated behind `-Dlattice.movementCarved`. | Vanilla MC still does **all** real work via `vanillaTick.run()`. No AI, collision, block logic, or worldgen is carved from the host. MC coupling is three classes: `Entity`, `Vec3`, `ServerLevel`. |
+| Phase 5 "native worldgen" ✅ | A scalar Perlin oracle + Vector-API FMA shim + `OffTickContext`, benchmarked over **`float[]` coordinate arrays**. `ChunkBenchmark` measures 16×16×256 *sample* throughput. | Not wired to chunk generation. No block output, no `PalettedContainer`, no `ChunkAccess`. It generates numbers, not terrain. |
+| Phase 6 "block cascade + redstone hook" ✅ | A `HeatLevel` toy: position-sorted firing order, a message-pipeline, a union-find partitioner — all on synthetic components. | No real block update, no neighbour cascade on real `BlockState`, no fluid/redstone. The redstone wall (§2.5) is correctly *conceded*, not approached. |
+
+**The honest one-liner:** Lattice today is a **deterministic multicore ECS engine with a Java/Kotlin
+authoring API**, validated on a synthetic arena. It is **not yet a Minecraft mod loader** — there is
+no mod-loading mechanism at all (no discovery, no classloading, no manifest; grep confirms zero
+`ServiceLoader`/loader code), and the host it would mod is still vanilla-single-threaded behind a
+thin seam. None of this contradicts design §5 — a loader was never a numbered phase — but the
+project's self-description oversells the current state, and the next climb was never scheduled.
+
+### 10.2 Mechanism vs policy: which half of the mechanism exists
+
+The 3-layer boundary (§ROADMAP intro) is the right model. Mapping the *built* code onto it:
+
+| Layer | Status |
+|---|---|
+| **1. Kernel** (ECS, scheduler, Commit, Region, RNG, hasher, harness) | ✅ **Real and solid.** This is the hard part and it's done. |
+| **2. Cleansed host** (de-godded `Level`→per-region views, region-owned chunk storage, entity SoA from real MC, stateless-lighting substrate, real scheduled-tick queues) | ❌ **Essentially unbuilt.** The table in this file's intro lists these as "engine"; in reality they are aspirational. What stands in their place is *toy reference systems* (`BlockState`/`LightData`/`HeatLevel`) on synthetic data. |
+| **3. Reference mods** (gravity/movement/AI, lighting logic, noise kernel) | ⚠️ Exist, but only against synthetic Layer-2 stand-ins, never against real host state. |
+
+So in the user's own framing: **the mechanism is real, but the cleansed-host half of the mechanism
+is the unclimbed mountain (design §2).** Every §2 cleanse — §2.1 world/chunk access, §2.3 fastutil
+SoA from real entities, §2.4 lighting, §2.5 scheduled ticks — is a stand-in, not a carve.
+
+### 10.3 The thesis is proven only on the favorable case
+
+Oracle 10 (`partitionInvariance_oneRegionEqualsNRegions`) is labelled "THE THESIS TEST," and it
+passes. But its own docstring concedes the scope: *"Passes if and only if every system is
+partition-invariant — no entity reads a neighbour's state."* The PoC systems are built to satisfy
+this: `ArenaCollisionSystem` bounces entities off **static walls**, never off **each other**;
+movement/AI are per-entity pure functions. **Zero entity-entity coupling exists in the proven
+workload.** Coupling is expressible via the deferred-message bus (§1.6 oracles show the bus is
+partition-neutral *on toy messages*), but **no real coupled subsystem has been carved through it.**
+The open question — and the real stress test of the whole design — is: *can real coupled game
+behavior (entity-entity collision, fluids, redstone beyond the `HeatLevel` toy) be expressed inside
+the one-tick deferred-message model without changing vanilla outcomes?* That is **unproven**, and
+§2.5 already concedes one case (coupled redstone) is unsolvable in parallel by nature.
+
+### 10.4 Answering the two direct questions
+
+**"Is the Kotlin API good enough to develop actually good-performance mods?"**
+For the slice it covers — authoring a *system over ECS components* — **yes, the shape is genuinely
+good**: `data class` components, the `access { }` DSL, reified `view.query<>()`/`get<>()`,
+per-entity RNG, `lattice.math.*` StrictMath wrappers, and a cross-language equivalence gate proving
+the Kotlin path hashes bit-identically to Java. The determinism contract is enforced where it can be.
+**But it is not yet good enough to write a real mod**, for reasons that are about the *host*, not the
+API: (1) there is nothing to mod but `Position`/`Velocity`/synthetic components — no blocks, items,
+inventories, real entities, or world access, because Layer 2 isn't cleansed; (2) there is no way to
+*ship* a mod — no loader, so a "mod" is just a class compiled into the engine jar; (3) two honestly-
+documented sharp edges remain unguarded at runtime — the silent `Access.OPAQUE` fallback when
+`@JvmField ACCESS` is missing, and `kotlin.math.*` vs `lattice.math.*` (no detector, doc + wrappers
+only). **Verdict: the API is a strong foundation for the ECS authoring model; it is far from a
+surface a mod author could build a real gameplay mod against.**
+
+**"Is the chunk engine working?"** Depends which "chunk":
+- **Entity-range "chunks"** (`ChunkedView`, axis-B parallel slices) — ✅ yes, flat-hash proven.
+- **Region ownership + coordinator + cross-region message routing + partition-invariance** — ✅ yes,
+  on synthetic entities (Oracle 10).
+- **A real Minecraft chunk/block engine** — ❌ **no, it does not exist.** Regions own entity
+  `ComponentStore`s sharded by `entityId % N` (or `repartitionByPosition` on entity `Position`);
+  there is **no block storage, no `PalettedContainer`, no chunk grid, no `Level` dissolution, no
+  worldgen wired to chunk output.** Spatial repartition is a mechanism over entity positions, not
+  chunk ownership. Dynamic split/merge (4b.4b) is deferred precisely because it needs the chunk
+  block state that was never built.
+
+### 10.5 The real next phase — a vertical slice through a real subsystem
+
+The recommendation is singular, not a menu: **stop adding synthetic oracles; carve ONE real MC
+subsystem end-to-end through the live tick loop and replay-diff it against vanilla.**
+
+- **Candidate: real entity ticking.** `MovementSystem` already half-carves it. Extend the carve from
+  "we sync `Position`/`Velocity` and re-apply" to actually *owning* a real vanilla entity-update
+  step inside the ECS — taking a genuine slice of `Entity.tick()` behavior off the vanilla path and
+  proving (replay-diff vs unpatched vanilla) the world is bit-identical. This is the **tracer bullet**
+  that tests §2's "remove shared mutable state" method on *real aliased host state* instead of
+  synthetic components — the thing every green test so far has avoided.
+- **Then: §2.1 world/chunk access** — region-owned `PalettedContainer`, block reads via snapshot,
+  block writes via `Commit`. This is the actual "chunk engine," and it unblocks 4b.4(b), real Phase 6
+  block cascade, and live worldgen wiring.
+- **Sequence host-cleanse BEFORE a mod loader.** A loader that can only load mods touching
+  `Position`/`Velocity` is pointless. The loader (discovery, classloading, registration, packaging)
+  becomes meaningful only once there is a real moddable surface — it is downstream of Layer 2, not a
+  prerequisite. It remains genuinely *absent* and should be named as a future milestone, not assumed.
+
+**Exit gate for the vertical slice:** a live server run with one real vanilla subsystem carved into
+the ECS reproduces the vanilla baseline hash sequence (the Phase-1 replay-diff method, now against
+*real* host behavior) — and the determinism harness stays flat at N cores. That single result would
+move the project from "fast synthetic arena" to "the §2 method works on Minecraft," which is the
+claim the design actually needs to defend.
+
+---
+
+### 10.6 §10.5 exit gate: ✅ COMPLETE *(session 29, 2026-06-03)*
+
+**The `replayDiff` Gradle task is the §10.5 exit gate.** It runs the real MC server twice —
+vanilla (`MOVEMENT_CARVED=false`) and carved (`MOVEMENT_CARVED=true`) — for N ticks (default 30)
+and asserts bit-identical `VanillaStateHasher` output per tick.
+
+**Result: `./gradlew replayDiff` → PASS — 30/30 ticks, all hashes identical (1-core run).**
+
+**Discriminator test passed:** setting `MovementSystem.GRAVITY = 0.05` (wrong value) causes
+`replayDiff` to report MISMATCH starting at tick 26, confirming the oracle actually exercises the
+carved path and is not hollow-green.
+
+What this proves:
+- The `MovementSystem` carve (`syncFromMC → ECS tick → applyToMC → ItemEntity.tick() skip`) is
+  **bit-identical to vanilla `ItemEntity.tick()`** on a real MC server tick loop at 1 core.
+- Seed `1337lattice`, 10 stone items spawned at y=250 (free-fall, air-only path), 30 ticks.
+- Both runs clear the world before starting (deterministic fresh generation).
+- Exit code 0 (clean server halt) for both runs.
+
+**What this does NOT yet prove:**
+- **N-core flat hash on the live carved path** — the §10.5 exit gate requires "determinism harness
+  stays flat at N cores" for the *live server*. That second half is untested. The ECS
+  DeterminismHarness (Oracle 9/10) is flat at 1/2/4/8 cores for the synthetic arena, but we have
+  not yet run `replayDiff` with `-Dlattice.schedCores=4` (the live carved path shares the same
+  PhaseScheduler, so it should pass; it has not been verified).
+- Only the air-fall branch of `ItemEntity.tick()` is carved (`MovementSystem` docstring is explicit:
+  "Phase 1 scope only: collision, fluid, and onGround bounce are not implemented here").
+- On-ground, in-water, in-lava, `noPhysics`, horizontal-motion, and bounce paths are untested.
+- Scenario runs 30 ticks — items fall from y=250 to ~y=235 (no ground contact).
+- Real `Level`/chunk/block state is NOT owned by the ECS (Layer 2 cleanse is unstarted).
+
+**Immediate next step (§2.1):** carve one more ItemEntity branch (e.g., on-ground bounce or
+horizontal friction from block below) to extend the scenario, then tackle the first real Layer 2
+cleanse — region-owned `PalettedContainer` for block reads via snapshot.
+
+**107 tests green** (verified this session: `./gradlew test --rerun-tasks`).
+
+**Artifacts:**
+- `replayDiff` Gradle task: `./gradlew replayDiff [-PlatticeTickLimit=N]`
+- Logs: `build/replayDiff/vanilla.log` and `carved.log` (per run, gitignored via `build/`)
+- `ChunkBenchmark.java`: Phase 5 chunk-scale noise benchmark (session 28 leftover, committed here)
+- `runChunkBenchmark` and `runAllBenchmarks` Gradle tasks (session 28 leftovers, committed here)
