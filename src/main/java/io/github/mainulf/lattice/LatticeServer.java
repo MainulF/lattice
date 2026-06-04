@@ -77,8 +77,8 @@ public final class LatticeServer implements AutoCloseable {
 
         if (MOVEMENT_CARVED) {
             for (int i = 0; i < numRegions; i++) {
-                schedulers[i].register("movement", new MovementSystem(), MovementSystem.ACCESS,
-                    Phase.MOVEMENT, 50);
+                schedulers[i].register("live-movement", new LiveMovementSystem(),
+                    LiveMovementSystem.ACCESS, Phase.MOVEMENT, 50);
             }
         }
     }
@@ -107,11 +107,29 @@ public final class LatticeServer implements AutoCloseable {
      * Each entity is routed to its owning region via {@code entityId % numRegions}.
      * Call BEFORE {@link #tick(Runnable)} so the MOVEMENT-phase snapshot sees fresh data.
      * Safe to call every tick — idempotent for existing entities.
+     *
+     * <p>When {@link #MOVEMENT_CARVED} is set, also syncs {@link FloorY} (WORLD_SURFACE
+     * heightmap below entity) and {@link BlockFriction} (friction of block below entity)
+     * so {@link LiveMovementSystem} can do floor collision and on-ground friction without
+     * reading live {@code Level} state (§1.2 minimal-path block-state sync).
      */
     public void syncFromMC(Iterable<? extends Entity> entities) {
         for (Entity e : entities) {
             Vec3 v = e.getDeltaMovement();
             syncEntity(e.getId(), e.getX(), e.getY(), e.getZ(), v.x, v.y, v.z);
+            if (MOVEMENT_CARVED) {
+                int surfaceY = e.level().getHeight(
+                    net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE,
+                    (int) Math.floor(e.getX()),
+                    (int) Math.floor(e.getZ())
+                );
+                net.minecraft.world.level.block.state.BlockState stateBelow =
+                    e.level().getBlockState(e.getBlockPosBelowThatAffectsMyMovement());
+                float friction = stateBelow.getBlock().getFriction();
+                int ri = regionFor(e.getId());
+                stores[ri].set(e.getId(), new FloorY((double) surfaceY));
+                stores[ri].set(e.getId(), new BlockFriction(friction));
+            }
         }
     }
 

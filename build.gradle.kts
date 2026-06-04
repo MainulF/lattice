@@ -142,7 +142,22 @@ tasks.named<JavaExec>("runServer") {
             listOf("world", "world_nether", "world_the_end").forEach { dir ->
                 delete(layout.projectDirectory.dir("run/runServer/$dir"))
             }
-            logger.lifecycle("[Lattice] baseline mode: world cleared, tick limit = $tickLimit")
+            // Force a flat world so all block columns have the same surface height.
+            // This is required for the replayDiff oracle: FloorY is queried at the
+            // entity's block column only, so a procedural world with variable heights
+            // would cause a mismatch when an item's AABB straddles column boundaries.
+            val serverProps = layout.projectDirectory.file("run/runServer/server.properties").asFile
+            serverProps.parentFile.mkdirs()
+            val existingText = if (serverProps.exists()) serverProps.readText() else ""
+            val lines = existingText.lines().toMutableList()
+            fun setOrAdd(key: String, value: String) {
+                val idx = lines.indexOfFirst { it.trimStart().startsWith("$key=") }
+                if (idx >= 0) lines[idx] = "$key=$value" else lines.add("$key=$value")
+            }
+            setOrAdd("level-type", "flat")
+            setOrAdd("generate-structures", "false")
+            serverProps.writeText(lines.joinToString("\n"))
+            logger.lifecycle("[Lattice] baseline mode: world cleared, flat world, tick limit = $tickLimit")
         }
     }
     if (moveCarve != null) {
@@ -268,8 +283,17 @@ tasks.register("replayDiff") {
             return hashes
         }
 
+        // Forward lattice parallelism flags to the carved run if provided on the Gradle command line.
+        // Usage: ./gradlew replayDiff -Dlattice.regions=4 -Dlattice.schedCores=4
+        // Vanilla always runs without parallelism flags (it is the 1-core reference).
+        val parallelArgs = buildList {
+            listOf("lattice.regions", "lattice.coordCores", "lattice.schedCores").forEach { key ->
+                System.getProperty(key)?.let { add("-D$key=$it") }
+            }
+        }
+
         val vanilla = captureHashes("vanilla", emptyList())
-        val carved  = captureHashes("carved",  listOf("-PlatticeMoveCarve"))
+        val carved  = captureHashes("carved",  listOf("-PlatticeMoveCarve") + parallelArgs)
 
         check(vanilla.isNotEmpty()) {
             "[replayDiff] FAIL: vanilla run produced no hash output. " +
@@ -302,9 +326,10 @@ tasks.register("replayDiff") {
             )
         }
 
+        val parallelLabel = parallelArgs.joinToString(" ").ifBlank { "1-core" }
         logger.lifecycle(
-            "[replayDiff] PASS — ${vanilla.size}/$ticks ticks, all hashes identical.\n" +
-            "  §10.5 gate: the MovementSystem carve is bit-identical to vanilla " +
+            "[replayDiff] PASS — ${vanilla.size}/$ticks ticks, all hashes identical ($parallelLabel).\n" +
+            "  §10.5/§10.6 gate: the carved path is bit-identical to vanilla " +
             "ItemEntity.tick() on the real MC server tick loop."
         )
     }

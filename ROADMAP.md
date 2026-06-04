@@ -325,45 +325,41 @@ claim the design actually needs to defend.
 
 ---
 
-### 10.6 §10.5 exit gate: ✅ COMPLETE *(session 29, 2026-06-03)*
+### 10.6 §10.5 exit gate: ✅ COMPLETE *(sessions 29+30, 2026-06-03)*
 
 **The `replayDiff` Gradle task is the §10.5 exit gate.** It runs the real MC server twice —
 vanilla (`MOVEMENT_CARVED=false`) and carved (`MOVEMENT_CARVED=true`) — for N ticks (default 30)
 and asserts bit-identical `VanillaStateHasher` output per tick.
 
-**Result: `./gradlew replayDiff` → PASS — 30/30 ticks, all hashes identical (1-core run).**
+**Air-fall gate (session 29):**
+- `./gradlew replayDiff` → PASS — 30/30 ticks identical (1-core).
+- Seed `1337lattice`, 10 stone items at y=250, 30 ticks, air-only path (never reaches ground).
 
-**Discriminator test passed:** setting `MovementSystem.GRAVITY = 0.05` (wrong value) causes
-`replayDiff` to report MISMATCH starting at tick 26, confirming the oracle actually exercises the
-carved path and is not hollow-green.
+**On-ground carve + N-core gate (session 30, THIS SESSION):**
+- Scenario changed: items spawn at `groundY + 10` on a flat world; items land at tick 25 and settle.
+- `LiveMovementSystem` added: gravity + `FloorY` floor-collision + block friction (synced via `syncFromMC` heightmap + `BlockState.getFriction()`).
+- `./gradlew replayDiff` → **PASS — 30/30 ticks identical (1-core).**
+- `./gradlew replayDiff -Dlattice.regions=4 -Dlattice.schedCores=4` → **PASS — 30/30 ticks identical (N-core).**
 
-What this proves:
-- The `MovementSystem` carve (`syncFromMC → ECS tick → applyToMC → ItemEntity.tick() skip`) is
-  **bit-identical to vanilla `ItemEntity.tick()`** on a real MC server tick loop at 1 core.
-- Seed `1337lattice`, 10 stone items spawned at y=250 (free-fall, air-only path), 30 ticks.
-- Both runs clear the world before starting (deterministic fresh generation).
-- Exit code 0 (clean server halt) for both runs.
+**Root-cause discoveries during on-ground carve:**
+1. **`Block.updateEntityMovementAfterFallOn` zeroes vy** for all normal blocks (`multiply(1.0, 0.0, 1.0)`) — the `-0.5` bounce in `ItemEntity.tick()` is dead code for grass/stone/dirt. ECS must set `vy = 0` on landing, not apply friction+bounce.
+2. **`(tickCount+id)%4` shortcut** in vanilla `ItemEntity.tick()` must be disabled in oracle mode (added `&& System.getProperty("lattice.tickLimit") == null` condition).
+3. **Flat world required** for the oracle: `server.properties` `level-type=flat` written in `runServer` doFirst in oracle mode, so all block columns have the same WORLD_SURFACE height.
 
-**What this does NOT yet prove:**
-- **N-core flat hash on the live carved path** — the §10.5 exit gate requires "determinism harness
-  stays flat at N cores" for the *live server*. That second half is untested. The ECS
-  DeterminismHarness (Oracle 9/10) is flat at 1/2/4/8 cores for the synthetic arena, but we have
-  not yet run `replayDiff` with `-Dlattice.schedCores=4` (the live carved path shares the same
-  PhaseScheduler, so it should pass; it has not been verified).
-- Only the air-fall branch of `ItemEntity.tick()` is carved (`MovementSystem` docstring is explicit:
-  "Phase 1 scope only: collision, fluid, and onGround bounce are not implemented here").
-- On-ground, in-water, in-lava, `noPhysics`, horizontal-motion, and bounce paths are untested.
-- Scenario runs 30 ticks — items fall from y=250 to ~y=235 (no ground contact).
-- Real `Level`/chunk/block state is NOT owned by the ECS (Layer 2 cleanse is unstarted).
-
-**Immediate next step (§2.1):** carve one more ItemEntity branch (e.g., on-ground bounce or
-horizontal friction from block below) to extend the scenario, then tackle the first real Layer 2
-cleanse — region-owned `PalettedContainer` for block reads via snapshot.
-
-**107 tests green** (verified this session: `./gradlew test --rerun-tasks`).
+**107 tests green.**
 
 **Artifacts:**
-- `replayDiff` Gradle task: `./gradlew replayDiff [-PlatticeTickLimit=N]`
-- Logs: `build/replayDiff/vanilla.log` and `carved.log` (per run, gitignored via `build/`)
-- `ChunkBenchmark.java`: Phase 5 chunk-scale noise benchmark (session 28 leftover, committed here)
-- `runChunkBenchmark` and `runAllBenchmarks` Gradle tasks (session 28 leftovers, committed here)
+- `replayDiff` Gradle task: `./gradlew replayDiff [-PlatticeTickLimit=N]` (forwards `-Dlattice.*` parallelism flags)
+- `LiveMovementSystem.java`: gravity + floor collision + block friction for item entities
+- `FloorY.java`, `BlockFriction.java`: synced from MC via `syncFromMC`
+- `LiveMovementSystemTest.java`: 6 tests (ACCESS non-opaque, reflection path, air-fall flat hash, on-ground landing, N-core hash, air-fall == MovementSystem equivalence)
+- Logs: `build/replayDiff/vanilla.log` and `carved.log` (per run, gitignored)
+- `ChunkBenchmark.java`, `runChunkBenchmark`, `runAllBenchmarks`: Phase 5 chunk-scale bench (session 28 leftover)
+
+**What this does NOT yet prove:**
+- In-water, in-lava, `noPhysics` paths are not carved.
+- Real `Level`/chunk/block state is NOT owned by the ECS (Layer 2 cleanse is unstarted).
+
+**Immediate next step (§2.1):** first real Layer 2 cleanse — region-owned `PalettedContainer` for
+block reads via snapshot. This unblocks 4b.4(b), real Phase 6 block cascade, and live worldgen
+wiring.

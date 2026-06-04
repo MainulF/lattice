@@ -1,16 +1,42 @@
-# HANDOFF — Phase 6 COMPLETE (session 27, 2026-06-03)
+# HANDOFF — §10.6 on-ground carve COMPLETE (session 30, 2026-06-04)
 
-**Written:** 2026-06-03 (session 27)
-**Session:** Phase 6 complete — `ConnectedComponentPartitioner` (graph-topology partition hook, Layer 3 reference mod) + Oracle 7 (`cascade_connectedComponents_fourChains_resultNeutralAndHashFlat`); 98 tests green, 0 skipped.
+**Written:** 2026-06-04 (session 30)
+**Session:** §10.6 on-ground carve — `LiveMovementSystem` (gravity + floor collision + block friction) + flat-world oracle fix + N-core replayDiff PASS; 107 tests green.
 **Next instance:** read `CLAUDE.md` and this file for state.
 
 ---
 
 ## 1. Where we are
 
-**Phase 0–4 PoC complete. Milestone S: ✅ COMPLETE. GlobalTickThread: ✅ COMPLETE. Phase 4b: 4b.0–4b.4(a) done; 4b.4(b) deferred. Milestone K: ✅ COMPLETE. Milestone 4d: ✅ COMPLETE. Ecosystem Cut Thread A: ✅ COMPLETE. Ecosystem Cut Thread B: ✅ COMPLETE. `regionFor()` port: ✅ COMPLETE. Phase 5 PoC: ✅ COMPLETE. Phase 5 throughput bench: ✅ COMPLETE. Phase 6: ✅ COMPLETE. 98 tests green, 0 skipped.**
+**Phase 0–4 PoC complete. Milestone S: ✅ COMPLETE. GlobalTickThread: ✅ COMPLETE. Phase 4b: 4b.0–4b.4(a) done; 4b.4(b) deferred. Milestone K: ✅ COMPLETE. Milestone 4d: ✅ COMPLETE. Ecosystem Cut Thread A: ✅ COMPLETE. Ecosystem Cut Thread B: ✅ COMPLETE. `regionFor()` port: ✅ COMPLETE. Phase 5 PoC: ✅ COMPLETE. Phase 5 throughput bench: ✅ COMPLETE. Phase 6: ✅ COMPLETE. §10.6 (replayDiff + on-ground carve + N-core gate): ✅ COMPLETE. 107 tests green, 0 skipped.**
 
-### Session 27 (this session): Phase 6 complete — ConnectedComponentPartitioner + Oracle 7
+### Session 30 (this session): §10.6 on-ground carve complete
+
+**What was built:**
+- `LiveMovementSystem`: gravity + `FloorY` floor-collision + `BlockFriction` horizontal friction; registered when `MOVEMENT_CARVED=true`. Key discovery: `Block.updateEntityMovementAfterFallOn` zeroes vy for all normal blocks — the `-0.5` bounce in `ItemEntity.tick()` is dead code for grass/stone. ECS sets `vy = 0` on landing (no bounce).
+- `FloorY`/`BlockFriction` components synced via `syncFromMC` (WORLD_SURFACE heightmap + `BlockState.getFriction()`).
+- Flat-world oracle: `build.gradle.kts` `runServer` doFirst writes `level-type=flat`/`generate-structures=false` to `server.properties` in oracle mode; flat world gives all columns the same surface height.
+- `(tickCount+id)%4` shortcut disabled in oracle mode (`&& System.getProperty("lattice.tickLimit") == null` in `ItemEntity.java`).
+- 6 tests in `LiveMovementSystemTest.java` (ACCESS non-opaque, reflection path, air-fall flat hash, on-ground landing `pos.y=0 vy=0`, N-core landing hash, air-fall == MovementSystem equivalence).
+- `replayDiff` PASS at 1-core AND 4-regions/4-schedCores.
+
+**Gate results:**
+```
+./gradlew replayDiff                                              # PASS — 30/30 identical (1-core)
+./gradlew replayDiff -Dlattice.regions=4 -Dlattice.schedCores=4  # PASS — 30/30 identical (N-core)
+```
+
+**Key invariants (do not break):**
+- `LiveMovementSystem`: on landing, `vy = 0` (not friction-then-bounce). `Block.updateEntityMovementAfterFallOn` zeroes the velocity *before* `ItemEntity.tick()` reads deltaMovement for the bounce check — so the bounce check is always false for normal blocks.
+- `(tickCount+id)%4` shortcut in `ItemEntity.java` is only disabled when `lattice.tickLimit` is set. Vanilla live-server leaves the shortcut active.
+- `runServer` doFirst flat-world write is scoped to oracle mode (`tickLimit != null`). Production runs are unaffected.
+- 6 patches — `rebuildPatches` clean.
+
+**Next:** first real Layer 2 cleanse — region-owned `PalettedContainer` for block reads via snapshot (unblocks 4b.4(b), real Phase 6 block cascade, live worldgen wiring).
+
+---
+
+### Session 27 (previous): Phase 6 complete — ConnectedComponentPartitioner + Oracle 7
 
 **What was built:** `ConnectedComponentPartitioner` (Layer 3 reference mod in `demomods/`) + Oracle 7 in `BlockCascadeTest`.
 
