@@ -1,12 +1,20 @@
 package io.github.mainulf.lattice;
 
 import io.github.mainulf.lattice.ecs.*;
+import net.minecraft.core.SectionPos;
+import net.minecraft.util.Mth;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.Vec3;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.function.Function;
 
 /**
@@ -52,6 +60,10 @@ public final class LatticeServer implements AutoCloseable {
     // is rebuilt every tick for entity-addressed message routing — this map serves
     // between-tick sync (syncFromMC / applyToMC) and is only valid after a repartition.
     private final HashMap<Long, Integer> entityRegionIndex = new HashMap<>();
+
+    // §2.1 block snapshot: frozen copy of chunk section data captured on the global tick
+    // thread before coordinator.tick(). Eliminates live Level reads inside the tick loop.
+    private final RegionBlockSnapshot blockSnapshot = new RegionBlockSnapshot();
 
     /** Single-region constructor (Phase 0–4 backward-compatible). */
     public LatticeServer() { this(1); }
@@ -108,27 +120,49 @@ public final class LatticeServer implements AutoCloseable {
      * Call BEFORE {@link #tick(Runnable)} so the MOVEMENT-phase snapshot sees fresh data.
      * Safe to call every tick — idempotent for existing entities.
      *
-     * <p>When {@link #MOVEMENT_CARVED} is set, also syncs {@link FloorY} (WORLD_SURFACE
-     * heightmap below entity) and {@link BlockFriction} (friction of block below entity)
-     * so {@link LiveMovementSystem} can do floor collision and on-ground friction without
-     * reading live {@code Level} state (§1.2 minimal-path block-state sync).
+     * <p>When {@link #MOVEMENT_CARVED} is set, a {@link RegionBlockSnapshot} is captured
+     * from the live {@code Level} on this (global tick) thread before any ECS systems run,
+     * then {@link FloorY} and {@link BlockFriction} are read from that frozen copy.
+     * This is the §2.1 block-snapshot cleanse: no live {@code Level} access inside the
+     * ECS tick loop; the PalettedContainer copies inside the snapshot are the first real
+     * Layer-2 block data owned by the engine.
      */
     public void syncFromMC(Iterable<? extends Entity> entities) {
-        for (Entity e : entities) {
-            Vec3 v = e.getDeltaMovement();
-            syncEntity(e.getId(), e.getX(), e.getY(), e.getZ(), v.x, v.y, v.z);
-            if (MOVEMENT_CARVED) {
-                int surfaceY = e.level().getHeight(
-                    net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE,
-                    (int) Math.floor(e.getX()),
-                    (int) Math.floor(e.getZ())
-                );
-                net.minecraft.world.level.block.state.BlockState stateBelow =
-                    e.level().getBlockState(e.getBlockPosBelowThatAffectsMyMovement());
-                float friction = stateBelow.getBlock().getFriction();
+        if (MOVEMENT_CARVED) {
+            // First pass: collect entities + build chunk key set for snapshot capture.
+            List<Entity> entityList = new ArrayList<>();
+            Set<Long> chunkKeys = new HashSet<>();
+            Level level = null;
+            for (Entity e : entities) {
+                entityList.add(e);
+                if (level == null) level = e.level();
+                chunkKeys.add(ChunkPos.pack(
+                        SectionPos.blockToSectionCoord(Mth.floor(e.getX())),
+                        SectionPos.blockToSectionCoord(Mth.floor(e.getZ()))));
+            }
+            // Capture frozen block snapshot on the global tick thread (§2.1).
+            blockSnapshot.clear();
+            if (level != null) blockSnapshot.capture(level, chunkKeys);
+
+            // Second pass: sync positions/velocities + block components from snapshot.
+            for (Entity e : entityList) {
+                Vec3 v = e.getDeltaMovement();
+                syncEntity(e.getId(), e.getX(), e.getY(), e.getZ(), v.x, v.y, v.z);
+                int blockX = Mth.floor(e.getX());
+                int blockZ = Mth.floor(e.getZ());
+                int surfaceY = blockSnapshot.getHeight(blockX, blockZ);
+                // Block below entity: matches getBlockPosBelowThatAffectsMyMovement()
+                // (offset = 0.500001F, null-mainSupportingBlockPos path) for carved items.
+                int belowY = Mth.floor(e.getY() - 0.500001F);
+                BlockState stateBelow = blockSnapshot.getBlockState(blockX, belowY, blockZ);
                 int ri = regionFor(e.getId());
                 stores[ri].set(e.getId(), new FloorY((double) surfaceY));
-                stores[ri].set(e.getId(), new BlockFriction(friction));
+                stores[ri].set(e.getId(), new BlockFriction(stateBelow.getBlock().getFriction()));
+            }
+        } else {
+            for (Entity e : entities) {
+                Vec3 v = e.getDeltaMovement();
+                syncEntity(e.getId(), e.getX(), e.getY(), e.getZ(), v.x, v.y, v.z);
             }
         }
     }

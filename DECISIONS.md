@@ -4,6 +4,67 @@ Lightweight ADR log. Append a dated entry for every pinned choice.
 
 ---
 
+## 2026-06-04 — §2.1 block-snapshot scaffold: frozen LevelChunkSection.copy() replaces live Level reads
+
+**Context:** `syncFromMC` previously called `level.getHeight()` and `level.getBlockState()` inline,
+reading live MC state during the global-tick-thread sync step. These are the first block reads that
+need to move into the ECS ownership model (§2.1 Layer 2 cleanse): eliminate the `Level` coupling
+so that block data is accessed from a frozen snapshot, not from live server state.
+
+**Decision:** introduce `RegionBlockSnapshot` — a server-level (one instance per `LatticeServer`)
+object that captures `LevelChunkSection.copy()` (deep `PalettedContainer.copy()`) per non-air
+section, plus WORLD_SURFACE heights per chunk column, on the global tick thread before
+`coordinator.tick()`. `syncFromMC` reads from this frozen snapshot instead of calling live `Level`
+APIs.
+
+### What this IS
+
+- Block-read source for `syncFromMC` relocated from live `Level` to a frozen snapshot.
+- `LevelChunkSection.copy()` is the real `PalettedContainer` data: the actual Layer 2 block storage,
+  now owned by the engine (no longer borrowed transiently from the server).
+- Captured once per tick on the global tick thread; safe to read from any thread after capture
+  (frozen data, no locks).
+
+### What this IS NOT (honest scope)
+
+- **Not region-owned.** One server-level instance in `LatticeServer`. Making it per-region (so each
+  region snapshot covers only its spatial chunk footprint) is the next structural step.
+- **Systems do not read it.** `LiveMovementSystem` still receives pre-flattened `FloorY`/
+  `BlockFriction` scalar components. The snapshot is not exposed via `View`.
+- **Not discriminated by the flat-world oracle.** The `replayDiff` flat-world scenario has uniform
+  block friction (grass=0.6, stone=0.6, air-section→0.6). Per-position block state correctness is
+  not tested by the current gate.
+
+### Invariants established
+
+- **`level.getHeight()` not `chunk.getHeight()`:** `Level.getHeight()` = `chunk.getHeight() + 1`.
+  The snapshot capture loop calls `level.getHeight()` for semantic parity with the prior live reads.
+  Locked in by existing replayDiff gate (height regression would break hash equality).
+- **`ChunkPos.pack(x,z)` for chunk keys, `SectionPos.asLong(cx,sy,cz)` for section keys.**
+  Do not mix these encodings.
+- **Air sections skipped:** `getBlockState` returns `Blocks.AIR.defaultBlockState()` for all-air
+  sections — identical to what live `Level.getBlockState` returns.
+- **`belowY = Mth.floor(e.getY() - 0.500001F)`:** matches the null-mainSupportingBlockPos path of
+  `ItemEntity.getBlockPosBelowThatAffectsMyMovement()`. Correct by reasoning; not discriminated by
+  the flat-world oracle.
+
+### Genuine next step (§2.1 continuation)
+
+Expose the snapshot through `View` (`view.blockState(x, y, z)`) so that systems can read block state
+during `coordinator.tick()`. Delete the `FloorY`/`BlockFriction` pre-flattening from `syncFromMC`.
+Update `LiveMovementSystem` to call `view.blockState()` directly. This is the real §2.1 cleanse:
+the snapshot becomes load-bearing for a system running in the parallel tick, not just for the serial
+sync step.
+
+### Files changed
+
+| File | Change |
+|---|---|
+| `RegionBlockSnapshot.java` | New: frozen block snapshot — `LevelChunkSection.copy()` per non-air section + WORLD_SURFACE heights per chunk column |
+| `LatticeServer.java` | Added `blockSnapshot` field; two-pass `syncFromMC` (collect+capture then sync); replaced live `Level` reads |
+
+---
+
 ## 2026-06-03 — Phase 5 PoC: OffTickContext seam + PerlinNoise oracle + VectorNoiseKernel FMA shim
 
 **Context:** Phase 5 design (§4) requires (a) an engine seam that mods use to submit work in

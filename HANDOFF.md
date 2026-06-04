@@ -1,16 +1,55 @@
-# HANDOFF — §10.6 on-ground carve COMPLETE (session 30, 2026-06-04)
+# HANDOFF — §2.1 block-snapshot scaffold COMPLETE (session 31, 2026-06-04)
 
-**Written:** 2026-06-04 (session 30)
-**Session:** §10.6 on-ground carve — `LiveMovementSystem` (gravity + floor collision + block friction) + flat-world oracle fix + N-core replayDiff PASS; 107 tests green.
+**Written:** 2026-06-04 (session 31)
+**Session:** §2.1 block-snapshot scaffold — `RegionBlockSnapshot` (frozen `LevelChunkSection.copy()` + heights captured on global tick thread) replaces live `Level` reads in `syncFromMC`; replayDiff PASS 1-core and N-core; 107 tests green.
 **Next instance:** read `CLAUDE.md` and this file for state.
 
 ---
 
 ## 1. Where we are
 
-**Phase 0–4 PoC complete. Milestone S: ✅ COMPLETE. GlobalTickThread: ✅ COMPLETE. Phase 4b: 4b.0–4b.4(a) done; 4b.4(b) deferred. Milestone K: ✅ COMPLETE. Milestone 4d: ✅ COMPLETE. Ecosystem Cut Thread A: ✅ COMPLETE. Ecosystem Cut Thread B: ✅ COMPLETE. `regionFor()` port: ✅ COMPLETE. Phase 5 PoC: ✅ COMPLETE. Phase 5 throughput bench: ✅ COMPLETE. Phase 6: ✅ COMPLETE. §10.6 (replayDiff + on-ground carve + N-core gate): ✅ COMPLETE. 107 tests green, 0 skipped.**
+**Phase 0–4 PoC complete. Milestone S: ✅ COMPLETE. GlobalTickThread: ✅ COMPLETE. Phase 4b: 4b.0–4b.4(a) done; 4b.4(b) deferred. Milestone K: ✅ COMPLETE. Milestone 4d: ✅ COMPLETE. Ecosystem Cut Thread A: ✅ COMPLETE. Ecosystem Cut Thread B: ✅ COMPLETE. `regionFor()` port: ✅ COMPLETE. Phase 5 PoC: ✅ COMPLETE. Phase 5 throughput bench: ✅ COMPLETE. Phase 6: ✅ COMPLETE. §10.6 (replayDiff + on-ground carve + N-core gate): ✅ COMPLETE. §2.1 block-snapshot scaffold: ✅ COMPLETE. 107 tests green, 0 skipped.**
 
-### Session 30 (this session): §10.6 on-ground carve complete
+### Session 31 (this session): §2.1 block-snapshot scaffold complete
+
+**What was built:**
+- `RegionBlockSnapshot`: captures `LevelChunkSection.copy()` (deep PalettedContainer copy) per non-air chunk section + WORLD_SURFACE heights per chunk column, on the global tick thread before `coordinator.tick()`. Key APIs: `clear()`, `capture(Level, Set<Long>)`, `getHeight(blockX, blockZ)`, `getBlockState(blockX, blockY, blockZ)`.
+- `LatticeServer.syncFromMC` replaced live `Level.getHeight()`/`Level.getBlockState()` calls with reads from the frozen snapshot. Two-pass when `MOVEMENT_CARVED`: collect entities + chunk keys → `blockSnapshot.capture()` → sync from snapshot.
+- `replayDiff` PASS 1-core and 4-regions/4-schedCores (30/30 each). 107 tests green.
+
+**Honest scope — what this is NOT yet:**
+- The snapshot is **server-level** (one instance in `LatticeServer`), not region-owned. It is consumed only inside `syncFromMC` on the global tick thread.
+- **Systems do not read it.** `LiveMovementSystem` still receives pre-flattened `FloorY`/`BlockFriction` scalar components synced before the tick. The snapshot is not exposed via `View`.
+- **`belowY` substitution** (`Mth.floor(e.getY() - 0.500001F)`) matches the null-mainSupportingBlockPos path of `getBlockPosBelowThatAffectsMyMovement()` by reasoning, but is not discriminated by the flat-world replayDiff oracle (all blocks have the same friction=0.6). Documented in code comments.
+
+**Gate results:**
+```
+./gradlew replayDiff                                              # PASS — 30/30 identical (1-core)
+./gradlew replayDiff -Dlattice.regions=4 -Dlattice.schedCores=4  # PASS — 30/30 identical (N-core)
+```
+
+**Key invariants (do not break):**
+- Heights captured via `level.getHeight()` (NOT `chunk.getHeight()`). `Level.getHeight()` = `chunk.getHeight() + 1`. Using `chunk.getHeight()` would return off-by-one heights.
+- Chunk keys encoded with `ChunkPos.pack(x, z)` (NOT `ChunkPos.asLong`). Section keys encoded with `SectionPos.asLong(cx, sy, cz)`.
+- Air sections skipped; `getBlockState` returns `Blocks.AIR.defaultBlockState()` — same as live Level would return.
+
+**Next (genuine §2.1 continuation):** expose the snapshot through `View` (`view.blockState(x, y, z)`) so systems can read block state during `coordinator.tick()`. Delete the `FloorY`/`BlockFriction` pre-flattening from `syncFromMC`. Update `LiveMovementSystem` to call `view.blockState()` directly. This makes the snapshot load-bearing for a system (not just `syncFromMC`) and is the real §2.1 cleanse.
+
+**New files:**
+
+| File | Role |
+|---|---|
+| `src/main/java/io/github/mainulf/lattice/RegionBlockSnapshot.java` | Frozen chunk block data snapshot — `LevelChunkSection.copy()` per non-air section + WORLD_SURFACE heights |
+
+**Modified files:**
+
+| File | Change |
+|---|---|
+| `LatticeServer.java` | Added `blockSnapshot` field; replaced live `Level` reads in `syncFromMC` with two-pass snapshot capture; added imports for `SectionPos`, `Mth`, `ChunkPos`, `Level`, `BlockState`, `ArrayList`, `HashSet`, `Set` |
+
+---
+
+### Session 30 (previous): §10.6 on-ground carve complete
 
 **What was built:**
 - `LiveMovementSystem`: gravity + `FloorY` floor-collision + `BlockFriction` horizontal friction; registered when `MOVEMENT_CARVED=true`. Key discovery: `Block.updateEntityMovementAfterFallOn` zeroes vy for all normal blocks — the `-0.5` bounce in `ItemEntity.tick()` is dead code for grass/stone. ECS sets `vy = 0` on landing (no bounce).
