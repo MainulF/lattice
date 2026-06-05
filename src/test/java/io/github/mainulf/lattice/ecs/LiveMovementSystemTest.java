@@ -10,15 +10,25 @@ import static org.junit.jupiter.api.Assertions.*;
  * Tests for {@link LiveMovementSystem} — the live-server item-entity physics system
  * that handles gravity, floor collision, friction, and on-ground bounce.
  *
- * <p>Requires all four components to be present on each entity:
- * {@link Position}, {@link Velocity}, {@link FloorY}, {@link BlockFriction}.
+ * <p>Block data is supplied via {@link BlockSource} wired through
+ * {@link PhaseScheduler#setBlockSource} — no {@code FloorY}/{@code BlockFriction}
+ * ECS components; systems read block data from {@link View#blocks()} directly (§2.1).
  */
 class LiveMovementSystemTest {
 
-    private static final float GRASS_FRICTION = 0.6f;  // MC default for grass/stone/dirt
+    private static final float GRASS_FRICTION = 0.6f;   // MC default for grass/stone/dirt
+    private static final float ICE_FRICTION   = 0.98f;  // MC Block.ICE friction
+
+    /** Flat-world block source: uniform surfaceY and uniform friction everywhere. */
+    private static BlockSource flatWorld(int surfaceY, float friction) {
+        return new BlockSource() {
+            @Override public int   surfaceHeight(int x, int z)        { return surfaceY; }
+            @Override public float frictionBelow(int x, int y, int z) { return friction; }
+        };
+    }
 
     private static DeterminismHarness.Scenario liveMovementScenario(
-            int entities, int ticks, double startY, double floorY, float blockFriction) {
+            int entities, int ticks, double startY, int floorY, float blockFriction) {
         return new DeterminismHarness.Scenario() {
             @Override
             public ComponentStore buildStore() {
@@ -26,14 +36,13 @@ class LiveMovementSystemTest {
                 for (long id = 1; id <= entities; id++) {
                     store.spawn(id,
                         new Position(id * 1.0, startY, id * 0.5),
-                        new Velocity(0.0, 0.0, 0.0),
-                        new FloorY(floorY),
-                        new BlockFriction(blockFriction));
+                        new Velocity(0.0, 0.0, 0.0));
                 }
                 return store;
             }
             @Override
             public void registerSystems(PhaseScheduler scheduler) {
+                scheduler.setBlockSource(flatWorld(floorY, blockFriction));
                 scheduler.register("live-movement", new LiveMovementSystem(),
                     LiveMovementSystem.ACCESS, Phase.MOVEMENT, 50);
             }
@@ -67,14 +76,14 @@ class LiveMovementSystemTest {
     @Test
     void liveMovementSystem_airFall_flatHashAcrossCoreCounts() {
         // spawnY = 100, floor = 0: items never reach the floor in 50 ticks
-        DeterminismHarness.replay(liveMovementScenario(10, 50, 100.0, 0.0, GRASS_FRICTION))
+        DeterminismHarness.replay(liveMovementScenario(10, 50, 100.0, 0, GRASS_FRICTION))
             .at(1).at(2).at(4)
             .assertWorldStateHashIdenticalAcrossAllCoreCounts();
     }
 
     /**
      * On-ground landing: item starting at pos.y=0.03 with zero velocity hits the floor
-     * (floorY=0.0) on tick 1.
+     * (surfaceY=0) on tick 1.
      *
      * <p>Expected sequence on tick 1:
      * <ol>
@@ -89,11 +98,10 @@ class LiveMovementSystemTest {
         ComponentStore store = new ComponentStore();
         store.spawn(1L,
             new Position(0.0, 0.03, 0.0),
-            new Velocity(0.0, 0.0, 0.0),
-            new FloorY(0.0),
-            new BlockFriction(GRASS_FRICTION));
+            new Velocity(0.0, 0.0, 0.0));
 
         PhaseScheduler scheduler = new PhaseScheduler(store);
+        scheduler.setBlockSource(flatWorld(0, GRASS_FRICTION));
         scheduler.register("live-movement", new LiveMovementSystem(),
             LiveMovementSystem.ACCESS, Phase.MOVEMENT, 50);
         scheduler.tick();
@@ -113,7 +121,7 @@ class LiveMovementSystemTest {
      */
     @Test
     void liveMovementSystem_onGroundLanding_flatHashAcrossCoreCounts() {
-        DeterminismHarness.replay(liveMovementScenario(10, 30, 0.5, 0.0, GRASS_FRICTION))
+        DeterminismHarness.replay(liveMovementScenario(10, 30, 0.5, 0, GRASS_FRICTION))
             .at(1).at(2).at(4)
             .assertWorldStateHashIdenticalAcrossAllCoreCounts();
     }
@@ -126,28 +134,31 @@ class LiveMovementSystemTest {
      */
     @Test
     void liveMovementSystem_airFall_hashIdenticalToMovementSystem() {
-        // Build two separate stores with same initial state
         int entities = 10;
         int ticks = 50;
         double startY = 100.0;
 
         ComponentStore storeA = new ComponentStore();  // LiveMovementSystem store
-        ComponentStore storeB = new ComponentStore();  // MovementSystem store (no FloorY/BlockFriction)
+        ComponentStore storeB = new ComponentStore();  // MovementSystem store
         for (long id = 1; id <= entities; id++) {
             storeA.spawn(id,
                 new Position(id * 1.0, startY, id * 0.5),
-                new Velocity(0.0, 0.0, 0.0),
-                new FloorY(-1e9),          // floor far below — never contacted
-                new BlockFriction(GRASS_FRICTION));
+                new Velocity(0.0, 0.0, 0.0));
             storeB.spawn(id,
                 new Position(id * 1.0, startY, id * 0.5),
                 new Velocity(0.0, 0.0, 0.0));
         }
 
         PhaseScheduler schedA = new PhaseScheduler(storeA);
-        PhaseScheduler schedB = new PhaseScheduler(storeB);
+        // floor far below — never contacted
+        schedA.setBlockSource(new BlockSource() {
+            @Override public int   surfaceHeight(int x, int z)        { return Integer.MIN_VALUE; }
+            @Override public float frictionBelow(int x, int y, int z) { return GRASS_FRICTION; }
+        });
         schedA.register("live-movement", new LiveMovementSystem(),
             LiveMovementSystem.ACCESS, Phase.MOVEMENT, 50);
+
+        PhaseScheduler schedB = new PhaseScheduler(storeB);
         schedB.register("movement", new MovementSystem(),
             MovementSystem.ACCESS, Phase.MOVEMENT, 50);
 
@@ -159,5 +170,51 @@ class LiveMovementSystemTest {
             assertEquals(hashA, hashB,
                 "LiveMovementSystem and MovementSystem must produce identical hashes for air-fall (tick " + (t + 1) + ")");
         }
+    }
+
+    /**
+     * Discriminating friction test (§2.1 BlockSource gate).
+     *
+     * <p>Two entities on ground with horizontal velocity 1.0, but on different block types:
+     * entity 1 on ice (friction=0.98), entity 2 on grass (friction=0.6). After 1 tick on
+     * ground their horizontal velocities must differ. This test fails if {@link BlockSource}
+     * is not wired — a fallback that returns uniform friction would make both identical.
+     *
+     * <p>Expected after tick 1 (both on ground, starting vx=1.0):
+     * <ul>
+     *   <li>entity 1 (ice):   vx = 1.0 * 0.98 * 0.98 = 0.9604</li>
+     *   <li>entity 2 (grass): vx = 1.0 * 0.6  * 0.98 = 0.588</li>
+     * </ul>
+     */
+    @Test
+    void liveMovementSystem_iceVsGrass_differentFrictionProducesDistinctVelocity() {
+        // Entity 1 at x=0 (ice), entity 2 at x=100 (grass); both on ground at y=0.03
+        ComponentStore store = new ComponentStore();
+        store.spawn(1L, new Position(0.0,   0.03, 0.0), new Velocity(1.0, 0.0, 0.0));
+        store.spawn(2L, new Position(100.0, 0.03, 0.0), new Velocity(1.0, 0.0, 0.0));
+
+        PhaseScheduler scheduler = new PhaseScheduler(store);
+        scheduler.setBlockSource(new BlockSource() {
+            @Override public int surfaceHeight(int x, int z) { return 0; }
+            @Override public float frictionBelow(int blockX, int blockY, int blockZ) {
+                // x < 50 → ice zone, x >= 50 → grass zone
+                return blockX < 50 ? ICE_FRICTION : GRASS_FRICTION;
+            }
+        });
+        scheduler.register("live-movement", new LiveMovementSystem(),
+            LiveMovementSystem.ACCESS, Phase.MOVEMENT, 50);
+        scheduler.tick();
+
+        Velocity velIce   = store.get(1L, Velocity.class);
+        Velocity velGrass = store.get(2L, Velocity.class);
+
+        // Match system arithmetic exactly: float * float = float (then widened to double).
+        double expectedIce   = 1.0 * (ICE_FRICTION   * 0.98f);
+        double expectedGrass = 1.0 * (GRASS_FRICTION  * 0.98f);
+
+        assertEquals(expectedIce,   velIce.dx(),   1e-9, "ice entity vx must match ice friction");
+        assertEquals(expectedGrass, velGrass.dx(), 1e-9, "grass entity vx must match grass friction");
+        assertNotEquals(velIce.dx(), velGrass.dx(),
+            "ice and grass friction must produce distinct velocities — BlockSource not wired?");
     }
 }

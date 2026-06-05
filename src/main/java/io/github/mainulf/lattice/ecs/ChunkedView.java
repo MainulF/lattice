@@ -33,13 +33,16 @@ final class ChunkedView implements View {
     /** Precomputed, sorted subset of this phase's entity set for this chunk. */
     private final long[]         chunkIds;
     private final List<Object>   inbox;
+    private final BlockSource    blockSource;
 
-    ChunkedView(ComponentStore store, Access access, LatticeRng rng, long[] chunkIds, List<Object> inbox) {
-        this.store    = store;
-        this.access   = access;
-        this.rng      = rng;
-        this.chunkIds = chunkIds;
-        this.inbox    = inbox;
+    ChunkedView(ComponentStore store, Access access, LatticeRng rng, long[] chunkIds,
+                List<Object> inbox, BlockSource blockSource) {
+        this.store       = store;
+        this.access      = access;
+        this.rng         = rng;
+        this.chunkIds    = chunkIds;
+        this.inbox       = inbox;
+        this.blockSource = blockSource;
     }
 
     @Override
@@ -73,6 +76,11 @@ final class ChunkedView implements View {
     @Override
     public List<Object> inbox() {
         return inbox;
+    }
+
+    @Override
+    public BlockSource blocks() {
+        return blockSource;
     }
 
     private void checkRead(Class<? extends Component> type) {

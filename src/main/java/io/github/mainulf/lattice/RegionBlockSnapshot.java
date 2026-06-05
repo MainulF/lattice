@@ -1,5 +1,6 @@
 package io.github.mainulf.lattice;
 
+import io.github.mainulf.lattice.ecs.BlockSource;
 import net.minecraft.core.SectionPos;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
@@ -14,21 +15,18 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * Frozen snapshot of chunk block data for one tick.
+ * Frozen snapshot of chunk block data for one tick (§2.1 genuine Layer-2 cleanse).
  *
  * <p>Block sections are deep-copied via {@link LevelChunkSection#copy()},
- * which internally calls {@code PalettedContainer.copy()} — the concrete
- * §2.1 block-read source that replaces live {@code Level} access in the
- * sync path.
+ * which internally calls {@code PalettedContainer.copy()} — the first real
+ * Layer-2 block data owned by the engine.
  *
- * <p><strong>Current scope (server-level, not region-owned):</strong> a single
- * instance lives in {@link io.github.mainulf.lattice.LatticeServer} and is
- * captured + consumed entirely within {@code syncFromMC} on the global tick
- * thread. Systems do not yet read it — they still receive pre-flattened
- * {@code FloorY}/{@code BlockFriction} scalar components. Making the snapshot
- * region-owned and exposing it via {@code View.blockState(x,y,z)} so systems
- * can read block state during {@code coordinator.tick()} is the genuine §2.1
- * cleanse and is the immediate next step.
+ * <p>A single instance lives in {@link io.github.mainulf.lattice.LatticeServer} and is
+ * wired as a {@link io.github.mainulf.lattice.ecs.BlockSource} on every
+ * {@link io.github.mainulf.lattice.ecs.PhaseScheduler} at construction time. Systems read
+ * block data via {@link io.github.mainulf.lattice.ecs.View#blocks()} during
+ * {@code coordinator.tick()} — no pre-flattening into ECS components, no live
+ * {@code Level} access inside the tick loop.
  *
  * <p>{@link #capture} must be called on the global tick thread before
  * {@code coordinator.tick()}. After capture, all reads are safe from any
@@ -39,7 +37,7 @@ import java.util.Set;
  * is behaviourally identical to what a live {@code Level.getBlockState} would
  * return for those positions.
  */
-public final class RegionBlockSnapshot {
+public final class RegionBlockSnapshot implements BlockSource {
 
     /** sectionKey → frozen {@link LevelChunkSection} copy. Key = {@link SectionPos#asLong}. */
     private final Map<Long, LevelChunkSection> sections = new HashMap<>();
@@ -97,6 +95,29 @@ public final class RegionBlockSnapshot {
             }
         }
     }
+
+    // ── BlockSource implementation ────────────────────────────────────────────
+
+    /**
+     * WORLD_SURFACE height at the given block column (§2.1 BlockSource contract).
+     * Delegates to {@link #getHeight}; returns 0 for uncaptured columns.
+     */
+    @Override
+    public int surfaceHeight(int blockX, int blockZ) {
+        return getHeight(blockX, blockZ);
+    }
+
+    /**
+     * Horizontal friction of the block at {@code (blockX, blockY, blockZ)}.
+     * Mirrors the carved path: caller passes {@code blockY = floor(pos.y - 0.500001)}.
+     * Returns the MC {@code Block.getFriction()} value from the frozen snapshot.
+     */
+    @Override
+    public float frictionBelow(int blockX, int blockY, int blockZ) {
+        return getBlockState(blockX, blockY, blockZ).getBlock().getFriction();
+    }
+
+    // ── Block / height queries ────────────────────────────────────────────────
 
     /**
      * Read the WORLD_SURFACE height at the given block column.

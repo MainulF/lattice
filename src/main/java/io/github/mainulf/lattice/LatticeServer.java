@@ -6,7 +6,6 @@ import net.minecraft.util.Mth;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
-import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.Vec3;
 
 import java.util.ArrayList;
@@ -91,6 +90,10 @@ public final class LatticeServer implements AutoCloseable {
             for (int i = 0; i < numRegions; i++) {
                 schedulers[i].register("live-movement", new LiveMovementSystem(),
                     LiveMovementSystem.ACCESS, Phase.MOVEMENT, 50);
+                // Wire the frozen block snapshot as the BlockSource for every scheduler.
+                // The same RegionBlockSnapshot instance is reused each tick (clear+capture
+                // cycles data in-place), so setting it once here is correct (§2.1).
+                schedulers[i].setBlockSource(blockSnapshot);
             }
         }
     }
@@ -121,11 +124,11 @@ public final class LatticeServer implements AutoCloseable {
      * Safe to call every tick — idempotent for existing entities.
      *
      * <p>When {@link #MOVEMENT_CARVED} is set, a {@link RegionBlockSnapshot} is captured
-     * from the live {@code Level} on this (global tick) thread before any ECS systems run,
-     * then {@link FloorY} and {@link BlockFriction} are read from that frozen copy.
-     * This is the §2.1 block-snapshot cleanse: no live {@code Level} access inside the
-     * ECS tick loop; the PalettedContainer copies inside the snapshot are the first real
-     * Layer-2 block data owned by the engine.
+     * from the live {@code Level} on this (global tick) thread before any ECS systems run.
+     * Systems read block data via {@link io.github.mainulf.lattice.ecs.View#blocks()} —
+     * the frozen snapshot is wired as a {@link io.github.mainulf.lattice.ecs.BlockSource}
+     * on every scheduler at construction time. No pre-flattening into ECS components.
+     * This is the genuine §2.1 Layer-2 cleanse.
      */
     public void syncFromMC(Iterable<? extends Entity> entities) {
         if (MOVEMENT_CARVED) {
@@ -141,23 +144,14 @@ public final class LatticeServer implements AutoCloseable {
                         SectionPos.blockToSectionCoord(Mth.floor(e.getZ()))));
             }
             // Capture frozen block snapshot on the global tick thread (§2.1).
+            // Systems read it via view.blocks() — no ECS component pre-flattening.
             blockSnapshot.clear();
             if (level != null) blockSnapshot.capture(level, chunkKeys);
 
-            // Second pass: sync positions/velocities + block components from snapshot.
+            // Second pass: sync positions/velocities only.
             for (Entity e : entityList) {
                 Vec3 v = e.getDeltaMovement();
                 syncEntity(e.getId(), e.getX(), e.getY(), e.getZ(), v.x, v.y, v.z);
-                int blockX = Mth.floor(e.getX());
-                int blockZ = Mth.floor(e.getZ());
-                int surfaceY = blockSnapshot.getHeight(blockX, blockZ);
-                // Block below entity: matches getBlockPosBelowThatAffectsMyMovement()
-                // (offset = 0.500001F, null-mainSupportingBlockPos path) for carved items.
-                int belowY = Mth.floor(e.getY() - 0.500001F);
-                BlockState stateBelow = blockSnapshot.getBlockState(blockX, belowY, blockZ);
-                int ri = regionFor(e.getId());
-                stores[ri].set(e.getId(), new FloorY((double) surfaceY));
-                stores[ri].set(e.getId(), new BlockFriction(stateBelow.getBlock().getFriction()));
             }
         } else {
             for (Entity e : entities) {

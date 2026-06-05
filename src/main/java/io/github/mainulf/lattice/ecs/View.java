@@ -36,4 +36,11 @@ public interface View {
      * not managed by a coordinator).
      */
     default List<Object> inbox() { return List.of(); }
+
+    /**
+     * Frozen block data for the current tick (§2.1).
+     * Returns {@link BlockSource#NONE} when no block source is wired (e.g. pure-ECS tests
+     * that do not require world block data).
+     */
+    default BlockSource blocks() { return BlockSource.NONE; }
 }

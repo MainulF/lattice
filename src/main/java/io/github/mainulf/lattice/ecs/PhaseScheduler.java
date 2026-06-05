@@ -89,6 +89,9 @@ public final class PhaseScheduler implements AutoCloseable {
      */
     private List<Object> currentInbox = Collections.emptyList();
 
+    /** Frozen block data for the current tick (§2.1). Set once per tick via {@link #setBlockSource}. */
+    private BlockSource currentBlockSource = BlockSource.NONE;
+
     public PhaseScheduler(ComponentStore store) {
         this.store = store;
     }
@@ -175,6 +178,18 @@ public final class PhaseScheduler implements AutoCloseable {
      */
     public void setInbox(List<Object> inbox) {
         this.currentInbox = inbox != null ? Collections.unmodifiableList(inbox) : Collections.emptyList();
+    }
+
+    /**
+     * Set the frozen block source for the upcoming tick (§2.1).
+     * Called by {@link io.github.mainulf.lattice.LatticeServer#syncFromMC} after each
+     * {@link RegionBlockSnapshot#capture} so systems can call {@link View#blocks()} during
+     * their {@code run()} without any live {@code Level} access.
+     * The same {@code source} instance is reused every tick (capture/clear cycles its data
+     * in place); it is safe to set once at construction and leave it.
+     */
+    public void setBlockSource(BlockSource source) {
+        this.currentBlockSource = (source != null) ? source : BlockSource.NONE;
     }
 
     /**
@@ -375,7 +390,8 @@ public final class PhaseScheduler implements AutoCloseable {
         boolean isDeclared = !reg.access().isOpaque();
         if (isDeclared) LatticeRng.IN_SYSTEM_THREAD.set(Boolean.TRUE);
         try {
-            reg.system().run(new SnapshotView(store, reg.access(), rng, inbox), buf);
+            reg.system().run(
+                new SnapshotView(store, reg.access(), rng, inbox, currentBlockSource), buf);
         } finally {
             if (isDeclared) LatticeRng.IN_SYSTEM_THREAD.remove();
         }
@@ -391,7 +407,8 @@ public final class PhaseScheduler implements AutoCloseable {
         CommitBuffer buf = new CommitBuffer(reg.id(), reg.priority(), reg.access());
         LatticeRng.IN_SYSTEM_THREAD.set(Boolean.TRUE);
         try {
-            reg.system().run(new ChunkedView(store, reg.access(), rng, chunkEntities, inbox), buf);
+            reg.system().run(
+                new ChunkedView(store, reg.access(), rng, chunkEntities, inbox, currentBlockSource), buf);
         } finally {
             LatticeRng.IN_SYSTEM_THREAD.remove();
         }

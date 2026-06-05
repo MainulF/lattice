@@ -1,51 +1,81 @@
-# HANDOFF — §2.1 block-snapshot scaffold COMPLETE (session 31, 2026-06-04)
+# HANDOFF — §2.1 genuine Layer-2 cleanse COMPLETE (session 32, 2026-06-04)
 
-**Written:** 2026-06-04 (session 31)
-**Session:** §2.1 block-snapshot scaffold — `RegionBlockSnapshot` (frozen `LevelChunkSection.copy()` + heights captured on global tick thread) replaces live `Level` reads in `syncFromMC`; replayDiff PASS 1-core and N-core; 107 tests green.
+**Written:** 2026-06-04 (session 32)
+**Session:** §2.1 genuine cleanse — scalar `BlockSource` seam; `LiveMovementSystem` reads `view.blocks()` directly; `FloorY`/`BlockFriction` components deleted; discriminating ice-vs-grass test added; 114 tests green; replayDiff PASS 1-core and N-core.
 **Next instance:** read `CLAUDE.md` and this file for state.
 
 ---
 
 ## 1. Where we are
 
-**Phase 0–4 PoC complete. Milestone S: ✅ COMPLETE. GlobalTickThread: ✅ COMPLETE. Phase 4b: 4b.0–4b.4(a) done; 4b.4(b) deferred. Milestone K: ✅ COMPLETE. Milestone 4d: ✅ COMPLETE. Ecosystem Cut Thread A: ✅ COMPLETE. Ecosystem Cut Thread B: ✅ COMPLETE. `regionFor()` port: ✅ COMPLETE. Phase 5 PoC: ✅ COMPLETE. Phase 5 throughput bench: ✅ COMPLETE. Phase 6: ✅ COMPLETE. §10.6 (replayDiff + on-ground carve + N-core gate): ✅ COMPLETE. §2.1 block-snapshot scaffold: ✅ COMPLETE. 107 tests green, 0 skipped.**
+**Phase 0–4 PoC complete. Milestone S: ✅ COMPLETE. GlobalTickThread: ✅ COMPLETE. Phase 4b: 4b.0–4b.4(a) done; 4b.4(b) deferred. Milestone K: ✅ COMPLETE. Milestone 4d: ✅ COMPLETE. Ecosystem Cut Thread A: ✅ COMPLETE. Ecosystem Cut Thread B: ✅ COMPLETE. `regionFor()` port: ✅ COMPLETE. Phase 5 PoC: ✅ COMPLETE. Phase 5 throughput bench: ✅ COMPLETE. Phase 6: ✅ COMPLETE. §10.6 (replayDiff + on-ground carve + N-core gate): ✅ COMPLETE. §2.1 block-snapshot scaffold: ✅ COMPLETE. §2.1 genuine Layer-2 cleanse: ✅ COMPLETE. 114 tests green, 0 skipped.**
 
-### Session 31 (this session): §2.1 block-snapshot scaffold complete
+### Session 32 (this session): §2.1 genuine Layer-2 cleanse complete
 
 **What was built:**
-- `RegionBlockSnapshot`: captures `LevelChunkSection.copy()` (deep PalettedContainer copy) per non-air chunk section + WORLD_SURFACE heights per chunk column, on the global tick thread before `coordinator.tick()`. Key APIs: `clear()`, `capture(Level, Set<Long>)`, `getHeight(blockX, blockZ)`, `getBlockState(blockX, blockY, blockZ)`.
-- `LatticeServer.syncFromMC` replaced live `Level.getHeight()`/`Level.getBlockState()` calls with reads from the frozen snapshot. Two-pass when `MOVEMENT_CARVED`: collect entities + chunk keys → `blockSnapshot.capture()` → sync from snapshot.
-- `replayDiff` PASS 1-core and 4-regions/4-schedCores (30/30 each). 107 tests green.
-
-**Honest scope — what this is NOT yet:**
-- The snapshot is **server-level** (one instance in `LatticeServer`), not region-owned. It is consumed only inside `syncFromMC` on the global tick thread.
-- **Systems do not read it.** `LiveMovementSystem` still receives pre-flattened `FloorY`/`BlockFriction` scalar components synced before the tick. The snapshot is not exposed via `View`.
-- **`belowY` substitution** (`Mth.floor(e.getY() - 0.500001F)`) matches the null-mainSupportingBlockPos path of `getBlockPosBelowThatAffectsMyMovement()` by reasoning, but is not discriminated by the flat-world replayDiff oracle (all blocks have the same friction=0.6). Documented in code comments.
+- `ecs/BlockSource.java` — kernel interface with `surfaceHeight(x,z)`, `frictionBelow(x,y,z)`, and `NONE` constant. MC-free; lives in `ecs` package alongside `View`.
+- `View.default BlockSource blocks()` — default returns `BlockSource.NONE` (pure-ECS tests with no block data continue to work without change).
+- `SnapshotView` and `ChunkedView` — each carries a `BlockSource` field, overrides `blocks()`. Constructors updated.
+- `PhaseScheduler.setBlockSource(BlockSource)` — wires the frozen snapshot into every view constructed during tick execution. One call at construction; the same `RegionBlockSnapshot` instance is reused each tick (clear+capture cycles data in-place).
+- `RegionBlockSnapshot implements BlockSource` — `surfaceHeight()` delegates to `getHeight()`; `frictionBelow()` delegates to `getBlockState().getBlock().getFriction()`.
+- `LatticeServer` constructor wires `blockSnapshot` as `BlockSource` on all schedulers when `MOVEMENT_CARVED`.
+- `LiveMovementSystem` — `ACCESS` now reads only `Position, Velocity` (no `FloorY`/`BlockFriction`). `run()` calls `view.blocks().surfaceHeight()` and `view.blocks().frictionBelow()` directly. The block-below offset `pos.y - 0.500001` is computed in `run()` (was previously in `syncFromMC`).
+- `syncFromMC` simplified — second pass syncs only `Position`/`Velocity`; snapshot capture is unchanged. No `FloorY`/`BlockFriction` writes.
+- `FloorY.java` and `BlockFriction.java` deleted.
+- `LiveMovementSystemTest` rewritten to use `scheduler.setBlockSource(flatWorld(floorY, friction))` instead of spawning `FloorY`/`BlockFriction` components.
+- **Discriminating test** `liveMovementSystem_iceVsGrass_differentFrictionProducesDistinctVelocity` — two entities on ground with `vx=1.0`: entity 1 on ice (x<50, friction=0.98), entity 2 on grass (x≥50, friction=0.6). After 1 tick: entity 1 `vx = 0.9604f` (float arithmetic), entity 2 `vx = 0.588f`. Fails if `BlockSource` is not wired (fallback friction=0.6 makes both identical). Test is green.
+- `replayDiff` PASS 1-core and 4-regions/4-schedCores (30/30 each). 114 tests green.
 
 **Gate results:**
 ```
+./gradlew test                                                    # PASS — 114/114 green
 ./gradlew replayDiff                                              # PASS — 30/30 identical (1-core)
 ./gradlew replayDiff -Dlattice.regions=4 -Dlattice.schedCores=4  # PASS — 30/30 identical (N-core)
 ```
 
 **Key invariants (do not break):**
-- Heights captured via `level.getHeight()` (NOT `chunk.getHeight()`). `Level.getHeight()` = `chunk.getHeight() + 1`. Using `chunk.getHeight()` would return off-by-one heights.
-- Chunk keys encoded with `ChunkPos.pack(x, z)` (NOT `ChunkPos.asLong`). Section keys encoded with `SectionPos.asLong(cx, sy, cz)`.
-- Air sections skipped; `getBlockState` returns `Blocks.AIR.defaultBlockState()` — same as live Level would return.
-
-**Next (genuine §2.1 continuation):** expose the snapshot through `View` (`view.blockState(x, y, z)`) so systems can read block state during `coordinator.tick()`. Delete the `FloorY`/`BlockFriction` pre-flattening from `syncFromMC`. Update `LiveMovementSystem` to call `view.blockState()` directly. This makes the snapshot load-bearing for a system (not just `syncFromMC`) and is the real §2.1 cleanse.
+- `BlockSource` is in the `ecs` package — MC-free. Never put `BlockState` (MC type) in `View` or any `ecs/` interface; it would break unit tests that run without MC bootstrap.
+- `PhaseScheduler.setBlockSource` is called once at construction (when `MOVEMENT_CARVED`). The same `RegionBlockSnapshot` instance is the `BlockSource` forever; `clear()+capture()` each tick cycle data in-place.
+- `belowY = floor(pos.y - 0.500001)` — computed in `LiveMovementSystem.run()`, not in `syncFromMC`. This is the null-mainSupportingBlockPos path, matching the vanilla carved path.
+- `frictionBelow` in `RegionBlockSnapshot` calls `getBlockState(x, y, z).getBlock().getFriction()` — same block coordinate convention as the old `syncFromMC` path.
+- The discriminating test uses `float * float` arithmetic: expected = `1.0 * (friction * 0.98f)`. Using `double * float * double` gives a different result; the test explicitly matches the system's float arithmetic to avoid false failures.
 
 **New files:**
 
 | File | Role |
 |---|---|
-| `src/main/java/io/github/mainulf/lattice/RegionBlockSnapshot.java` | Frozen chunk block data snapshot — `LevelChunkSection.copy()` per non-air section + WORLD_SURFACE heights |
+| `src/main/java/io/github/mainulf/lattice/ecs/BlockSource.java` | Kernel-level block data interface: `surfaceHeight`, `frictionBelow`, `NONE` constant |
+
+**Deleted files:**
+
+| File | Reason |
+|---|---|
+| `src/main/java/io/github/mainulf/lattice/ecs/FloorY.java` | Replaced by `view.blocks().surfaceHeight()` |
+| `src/main/java/io/github/mainulf/lattice/ecs/BlockFriction.java` | Replaced by `view.blocks().frictionBelow()` |
 
 **Modified files:**
 
 | File | Change |
 |---|---|
-| `LatticeServer.java` | Added `blockSnapshot` field; replaced live `Level` reads in `syncFromMC` with two-pass snapshot capture; added imports for `SectionPos`, `Mth`, `ChunkPos`, `Level`, `BlockState`, `ArrayList`, `HashSet`, `Set` |
+| `ecs/View.java` | Added `default BlockSource blocks()` returning `BlockSource.NONE` |
+| `ecs/SnapshotView.java` | Added `BlockSource blockSource` field; constructor updated; overrides `blocks()` |
+| `ecs/ChunkedView.java` | Added `BlockSource blockSource` field; constructor updated; overrides `blocks()` |
+| `ecs/PhaseScheduler.java` | Added `currentBlockSource` field + `setBlockSource(BlockSource)` method; passes to `SnapshotView`/`ChunkedView` constructors in `executeSystem`/`executeSystemChunk` |
+| `RegionBlockSnapshot.java` | Implements `BlockSource`; added `surfaceHeight()` + `frictionBelow()` methods; updated class javadoc |
+| `ecs/LiveMovementSystem.java` | ACCESS reads `Position, Velocity` only (no `FloorY`/`BlockFriction`); `run()` uses `view.blocks()`; block coords computed via `Math.floor()` |
+| `LatticeServer.java` | Constructor wires `blockSnapshot` as `BlockSource` on all schedulers when `MOVEMENT_CARVED`; `syncFromMC` simplified (no `FloorY`/`BlockFriction` writes); removed `BlockState` import |
+| `test/LiveMovementSystemTest.java` | Uses `setBlockSource(flatWorld(...))` instead of component spawns; new `iceVsGrass` discriminating test; 7 tests total |
+
+**What §2.1 cleanse means (why this matters):**
+- Before: `syncFromMC` pre-flattened block data into `FloorY`/`BlockFriction` ECS components per entity. The snapshot was captured but its value flowed through per-entity scalar components, not through a block-world interface.
+- After: systems call `view.blocks()` directly during `coordinator.tick()`. The `RegionBlockSnapshot` is the engine's first owned Layer-2 block data structure. No per-entity pre-flattening. Any future system needing block data calls `view.blocks()` — no new components needed.
+- The `replayDiff` oracle (flat world, uniform grass friction) cannot discriminate the wiring because all blocks return 0.6. The `iceVsGrass` unit test is the discriminating gate.
+
+**Next possible directions:**
+1. **Region-owned block snapshot**: move `RegionBlockSnapshot` ownership from `LatticeServer` to individual `Region` objects (each region captures only its chunk set). Prerequisite for true multi-region block isolation.
+2. **`view.blocks().blockState(x,y,z)`**: expose raw `BlockState` from `BlockSource` for systems that need more than height/friction (e.g., a redstone cascade system). Requires either keeping `BlockSource` in root package (MC-coupled) or introducing a type-safe handle pattern.
+3. **N-core discriminating replayDiff**: add a second friction zone to the live oracle world (e.g., ice strip) so replayDiff itself is discriminating. Currently the flat-world oracle is not discriminating for friction.
+4. **4b.4(b)**: Folia adjacency / buffer-chunk invariant — still deferred (needs block state).
 
 ---
 
