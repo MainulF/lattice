@@ -1,92 +1,39 @@
-# HANDOFF — §2.1 per-region snapshot ownership complete (session 34, 2026-06-05)
+# HANDOFF — session 34 (2026-06-05)
 
-**Written:** 2026-06-05 (session 34)
-**Session:** Committed work/server ice-strip changes; rebuilt patch 0007; implemented per-region block snapshot ownership in LatticeServer; replayDiff PASS 30/30 1-core and 4-regions/4-schedCores. 114 tests green.
-**Next instance:** read `CLAUDE.md` and this file for state.
+**State:** 114/114 tests green. `replayDiff` PASS 30/30 1-core and 4-regions/4-schedCores (ice-vs-grass discriminating world).
 
----
+**Completed this session:**
+- Committed work/server ice-strip scenario + `ItemEntity` carve guard → patch `0007`
+- `LatticeServer`: `blockSnapshot` → `blockSnapshots[N]`; `syncFromMC` partitions chunk keys by `regionFor(entityId)` — per-region snapshot ownership
+- All gates re-verified post-refactor
 
-## 1. Where we are
-
-**Phase 0–4 PoC complete. Milestone S: ✅ COMPLETE. GlobalTickThread: ✅ COMPLETE. Phase 4b: 4b.0–4b.4(a) done; 4b.4(b) deferred. Milestone K: ✅ COMPLETE. Milestone 4d: ✅ COMPLETE. Ecosystem Cut Thread A: ✅ COMPLETE. Ecosystem Cut Thread B: ✅ COMPLETE. `regionFor()` port: ✅ COMPLETE. Phase 5 PoC: ✅ COMPLETE. Phase 5 throughput bench: ✅ COMPLETE. Phase 6: ✅ COMPLETE. §10.6 (replayDiff + on-ground carve + N-core gate): ✅ COMPLETE. §2.1 block-snapshot scaffold: ✅ COMPLETE. §2.1 genuine Layer-2 cleanse: ✅ COMPLETE. §2.1 replayDiff discriminator (ice-vs-grass oracle): ✅ COMPLETE. §2.1 per-region snapshot ownership: ✅ COMPLETE. 114 tests green, 0 skipped.**
-
-### Session 34 (this session): §2.1 per-region block snapshot ownership
-
-**What was done:**
-
-1. **Committed work/server changes** (ice-strip scenario + `ItemEntity` carve guard):
-   - `MinecraftServer.java`: `sx +8.0 → +2.0`; items spawn on surface with `vx=1.0`; ice blocks at `groundY-1` under items 0–4; `PLAYER_LOADING` ticket (not `FORCED`) to avoid double-tick.
-   - `ItemEntity.java`: guard gravity+movement behind `!MOVEMENT_CARVED`; disable static-stability skip in oracle mode (`&& lattice.tickLimit == null`).
-   - New commit: `885a0941` "§2.1 discriminating oracle: ice-strip scenario + ItemEntity carve guard".
-   - `./gradlew rebuildPatches` → patch `0007` generated.
-
-2. **replayDiff gate (pre-refactor):**
-   - `./gradlew replayDiff` → PASS 30/30 (1-core)
-   - `./gradlew replayDiff -Dlattice.regions=4 -Dlattice.schedCores=4` → PASS 30/30 (N-core)
-
-3. **Per-region snapshot ownership (`LatticeServer.java`):**
-   - `blockSnapshot: RegionBlockSnapshot` → `blockSnapshots: RegionBlockSnapshot[numRegions]`
-   - Constructor allocates one `RegionBlockSnapshot` per region; `schedulers[i].setBlockSource(blockSnapshots[i])`.
-   - `syncFromMC`: first pass routes each entity's chunk key to its region via `regionFor(entityId)`; each `blockSnapshots[i]` is cleared + captured with its region's chunk keys only.
-
-4. **replayDiff gate (post-refactor):**
-   - `./gradlew replayDiff` → PASS 30/30 (1-core)
-   - `./gradlew replayDiff -Dlattice.regions=4 -Dlattice.schedCores=4` → PASS 30/30 (N-core)
-
-5. **114/114 tests green.**
-
-**Gate results:**
-```
-./gradlew test                                                    # PASS — 114/114 green
-./gradlew replayDiff                                              # PASS — 30/30 identical (1-core)
-./gradlew replayDiff -Dlattice.regions=4 -Dlattice.schedCores=4  # PASS — 30/30 identical (N-core, ice-vs-grass)
-```
-
-**Key invariants (do not break):**
-- `blockSnapshots[i]` is wired to `schedulers[i]` once at construction; the same instance is reused (clear+capture cycles data in-place).
-- `syncFromMC` uses `regionFor(entityId)` — the same routing as `syncEntity` — to ensure each entity's chunk ends up in its region's snapshot.
-- Two regions may capture the same chunk key independently if their entities share a chunk (valid under `entityId%N` sharding; each snapshot reads the same immutable section data; no races).
+**Key files changed:**
+- `src/main/java/io/github/mainulf/lattice/LatticeServer.java`
+- `work/server/net/minecraft/server/MinecraftServer.java`
+- `work/server/net/minecraft/world/entity/item/ItemEntity.java`
+- `patches/server/0007-*.patch`
 
 ---
 
-### Session 33 (previous): §2.1 replayDiff discriminating oracle — 3 bugs fixed
-
-See previous HANDOFF or `DECISIONS.md` 2026-06-05 for details. Summary:
-- Bug 1: vy signed zero (IEEE-754 `-0.0` on landing)
-- Bug 2: chunk-boundary spawn (`sx +8.0 → +2.0`)
-- Bug 3: `Entity.move()` position-update threshold mirrored in `LiveMovementSystem`
-- Discriminator confirmed (forced uniform friction → replayDiff FAIL tick 26+)
-
----
-
-## 2. Modified files (session 34)
-
-| File | Change |
-|---|---|
-| `work/server/net/minecraft/server/MinecraftServer.java` | Ice-strip scenario; `sx +2.0`; `vx=1.0`; `PLAYER_LOADING` ticket |
-| `work/server/net/minecraft/world/entity/item/ItemEntity.java` | `!MOVEMENT_CARVED` guard; oracle-mode static-stability skip |
-| `patches/server/0007-*.patch` | New patch generated by `rebuildPatches` |
-| `src/main/java/io/github/mainulf/lattice/LatticeServer.java` | `blockSnapshot` → `blockSnapshots[N]`; `syncFromMC` partitioned by region |
-| `ROADMAP.md` | §10.7 updated with session 34 completion |
-| `HANDOFF.md` | This file |
-
----
-
-## 3. Next step
+## Next step
 
 **`view.blocks().blockState(x,y,z)` API.**
 
-`BlockSource` currently exposes `surfaceHeight` and `frictionBelow`. To support systems that need raw block state (e.g. a real redstone cascade, lighting), add:
+`BlockSource` currently exposes only `surfaceHeight` and `frictionBelow`. To support systems that need raw block type (redstone cascade, lighting, etc.), add a block-state ID method.
 
-```java
-// In BlockSource (ecs/, MC-free):
-default int blockStateId(int x, int y, int z) { return 0; } // 0 = air
-```
+**Constraint:** `BlockSource` must stay MC-free (`ecs/` package). Expose an opaque `int` state ID (or `String` resource key), not `BlockState`.
 
-`RegionBlockSnapshot.blockStateId()` would call `section.getBlockState(...).getId()` — returning the MC raw state integer (an opaque int from the system's POV, but usable for equality checks). Alternatively, the block type could be exposed as a `String` resource key — MC-free but string-heavy.
+**4b.0 method:** write the discriminating test first — a system that produces different output for two different block types, fails with `BlockSource.NONE`, passes with the real snapshot.
 
-**Key constraint:** `BlockSource` must stay MC-free (`ecs/` package, unit tests run without MC bootstrap). Any block-type API must not leak `BlockState`/`Block` MC types through the interface.
+**After that:** Phase 7 PoC — 10k entities, MSPT-vs-core-count + flat-hash-vs-core-count. The flat hash is the thesis.
 
-**Write a discriminating test first (4b.0 method):** a system that reads `blockStateId` and produces different output for different block types; confirm the test fails with `BlockSource.NONE`, passes with the real snapshot.
+---
 
-After that: **Phase 7 PoC workload** (~10k entities, MSPT-vs-core-count + flat-hash curves).
+## Critical invariants (do not break)
+
+- `vy = onGround ? -0.0 : vy * FRICTION_Y` — signed zero, IEEE-754.
+- `actualDy = ny - pos.y()` (not `vy`) in `LiveMovementSystem` movSq.
+- All oracle items stay within chunk 0 (x=0..15). Chunk 1 not loaded in carved mode.
+- `blockSnapshots[i]` wired to `schedulers[i]` once at construction; `syncFromMC` routes each entity's chunk to `blockSnapshots[regionFor(entityId)]`.
+- `BlockSource` stays MC-free (`ecs/` package). Never put `BlockState` through `View`.
+- `vanillaTick.run()` before `coordinator.tick()`, always on the calling thread.
