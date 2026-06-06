@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mainul Fahad <mfahad70@stuy.edu>
+Date: Sat, 6 Jun 2026 11:40:12 -0400
+Subject: [PATCH] =?UTF-8?q?feat:=20=C2=A72.5=20FireSystem=20carve=20?=
+ =?UTF-8?q?=E2=80=94=20guard=20ItemEntity=20fire-tick=20decrement=20under?=
+ =?UTF-8?q?=20FIRE=5FCARVED?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index fe9de040ecf46825c51c767534c5320fe9beea7a..57667c20760a239b51ce52f4c7007801ec67cb71 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -534,7 +534,10 @@ public abstract class Entity
+                         this.hurtServer(serverLevel, this.damageSources().onFire(), 1.0F);
+                     }
+ 
+-                    this.setRemainingFireTicks(this.remainingFireTicks - 1);
++                    // Lattice §2.5: ECS owns fire-tick countdown for ItemEntities when FIRE_CARVED.
++                    if (!(this instanceof net.minecraft.world.entity.item.ItemEntity && io.github.mainulf.lattice.LatticeServer.FIRE_CARVED)) {
++                        this.setRemainingFireTicks(this.remainingFireTicks - 1);
++                    }
+                 }
+             }
+         } else {

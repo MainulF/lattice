@@ -56,6 +56,10 @@ public final class LatticeServer implements AutoCloseable {
     public static final boolean PICKUP_CARVED =
         System.getProperty("lattice.pickupCarved") != null;
 
+    /** Set via {@code -Dlattice.fireCarved} to enable the FireSystem carve. */
+    public static final boolean FIRE_CARVED =
+        System.getProperty("lattice.fireCarved") != null;
+
     private final int numRegions;
     private final ComponentStore[] stores;
     private final PhaseScheduler[] schedulers;
@@ -124,6 +128,12 @@ public final class LatticeServer implements AutoCloseable {
                     PickupDelaySystem.ACCESS, Phase.AI, 0);
             }
         }
+        if (FIRE_CARVED) {
+            for (int i = 0; i < numRegions; i++) {
+                schedulers[i].register("fire", new FireSystem(),
+                    FireSystem.ACCESS, Phase.AI, 1);
+            }
+        }
     }
 
     // ── Tick ─────────────────────────────────────────────────────────────────
@@ -188,6 +198,7 @@ public final class LatticeServer implements AutoCloseable {
                 syncFluidStatus(e);
                 seedAgeOnce(e);
                 seedPickupDelayOnce(e);
+                seedFireTicksOnce(e);
             }
         } else {
             for (Entity e : entities) {
@@ -195,6 +206,7 @@ public final class LatticeServer implements AutoCloseable {
                 syncEntity(e.getId(), e.getX(), e.getY(), e.getZ(), v.x, v.y, v.z);
                 seedAgeOnce(e);
                 seedPickupDelayOnce(e);
+                seedFireTicksOnce(e);
             }
         }
     }
@@ -218,6 +230,11 @@ public final class LatticeServer implements AutoCloseable {
                 if (PICKUP_CARVED) {
                     PickupDelay pd = stores[ri].get(id, PickupDelay.class);
                     if (pd != null) item.setPickUpDelay(pd.value());
+                }
+                // Write ECS fire-ticks back so vanilla on-fire flag and damage checks are current.
+                if (FIRE_CARVED) {
+                    FireTicks ft = stores[ri].get(id, FireTicks.class);
+                    if (ft != null) e.setRemainingFireTicks(ft.value());
                 }
                 // If LifetimeSystem staged Despawn, mirror the removal to MC and clean up ECS.
                 if (AGE_CARVED && stores[ri].has(id, Despawn.class)) {
@@ -379,6 +396,20 @@ public final class LatticeServer implements AutoCloseable {
             PICKUP_DELAY_FIELD.setAccessible(true);
         } catch (NoSuchFieldException ex) {
             throw new ExceptionInInitializerError(ex);
+        }
+    }
+
+    /**
+     * Seed {@link FireTicks} from the MC entity's current {@code remainingFireTicks} field,
+     * but only on the first sync (when {@code FireTicks} is not yet in the store).
+     * After the first tick {@link FireSystem} owns the countdown.
+     */
+    private void seedFireTicksOnce(Entity e) {
+        if (!FIRE_CARVED) return;
+        if (!(e instanceof ItemEntity)) return;
+        int ri = regionFor(e.getId());
+        if (!stores[ri].has(e.getId(), FireTicks.class)) {
+            stores[ri].set(e.getId(), new FireTicks(e.getRemainingFireTicks()));
         }
     }
 
