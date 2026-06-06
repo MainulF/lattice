@@ -1,31 +1,50 @@
-# HANDOFF — session 34 (2026-06-05)
+# HANDOFF — session 36 (2026-06-06)
 
-**State:** 114/114 tests green. `replayDiff` PASS 30/30 1-core and 4-regions/4-schedCores (ice-vs-grass discriminating world).
+**State:** 120/120 tests green. `replayDiff` PASS 30/30 1-core and 4-core.
 
 **Completed this session:**
-- Committed work/server ice-strip scenario + `ItemEntity` carve guard → patch `0007`
-- `LatticeServer`: `blockSnapshot` → `blockSnapshots[N]`; `syncFromMC` partitions chunk keys by `regionFor(entityId)` — per-region snapshot ownership
-- All gates re-verified post-refactor
+
+### §2.2 ItemEntity lifetime/despawn carve
+- `Age` component — integer tick counter, ECS-owned
+- `Despawn` component — marker staged by `LifetimeSystem` when `age >= 6000`
+- `LifetimeSystem` — increments Age, respects INFINITE_LIFETIME (-32768), stages Despawn at limit; Phase.MOVEMENT priority 100
+- `AGE_CARVED` flag (`-Dlattice.ageCarved`) in `LatticeServer`; constructor wires `LifetimeSystem` per region
+- `LatticeServer.seedAgeOnce()` — seeds `Age` from MC entity once (first sync); subsequent ticks ECS owns it
+- `applyToMC` — detects `Despawn` tag, calls `e.discard()`, calls `stores[ri].kill(id)` on main thread
+- `ItemEntity.java` patch — added `setAge(int)` (getAge already existed), guards `age++` and `discard()` under `AGE_CARVED`
+- `MinecraftServer.java` patch — scenario items 0–2 start at `age=5975`; they die at tick 25, making entity despawn detectable within the 30-tick `replayDiff` window. Sync guards updated to `MOVEMENT_CARVED || AGE_CARVED`
+- `build.gradle.kts` — `latticeAgeCarve` property, `replayDiff` carved run gets `-PlatticeAgeCarve`
+
+### Bug fix: `PhaseScheduler.precomputeMatchingEntities`
+- Was filtering by `reads ∪ writes` — broke any system that *creates* a write-only component type (entities wouldn't have that type yet, so the parallel pre-filter returned 0 entities while serial path worked correctly)
+- Fixed: filter by reads only. Write declarations are for conflict detection, not entity pre-filtering
+- `ChunkedView` docstring updated to match
 
 **Key files changed:**
-- `src/main/java/io/github/mainulf/lattice/LatticeServer.java`
-- `work/server/net/minecraft/server/MinecraftServer.java`
-- `work/server/net/minecraft/world/entity/item/ItemEntity.java`
-- `patches/server/0007-*.patch`
+- `src/main/java/io/github/mainulf/lattice/ecs/Age.java` (new)
+- `src/main/java/io/github/mainulf/lattice/ecs/Despawn.java` (new)
+- `src/main/java/io/github/mainulf/lattice/ecs/LifetimeSystem.java` (new)
+- `src/main/java/io/github/mainulf/lattice/ecs/PhaseScheduler.java` (precomputeMatchingEntities fix)
+- `src/main/java/io/github/mainulf/lattice/ecs/ChunkedView.java` (docstring)
+- `src/main/java/io/github/mainulf/lattice/LatticeServer.java` (AGE_CARVED, seedAgeOnce, applyToMC despawn)
+- `src/test/java/io/github/mainulf/lattice/ecs/LifetimeSystemTest.java` (new — 3 oracle tests)
+- `patches/server/0008-2.2-LifetimeSystem-carve-ItemEntity-age-despawn-repl.patch`
 
 ---
 
 ## Next step
 
-**`view.blocks().blockState(x,y,z)` API.**
+**§2.3 entity archetype columns — or — extend the carved tick surface with pickup delay or fluid movement.**
 
-`BlockSource` currently exposes only `surfaceHeight` and `frictionBelow`. To support systems that need raw block type (redstone cascade, lighting, etc.), add a block-state ID method.
+The most impactful next vertical slice would be one of:
 
-**Constraint:** `BlockSource` must stay MC-free (`ecs/` package). Expose an opaque `int` state ID (or `String` resource key), not `BlockState`.
+1. **`PickupDelay` carve** — simple countdown, new `PickupDelay` component, `PickupDelaySystem`. Needs to be seeded from `ItemEntity.pickupDelay` in `syncFromMC`. Doesn't affect position/velocity; test via a 1-tick oracle asserting decrement, plus DeterminismHarness.
 
-**4b.0 method:** write the discriminating test first — a system that produces different output for two different block types, fails with `BlockSource.NONE`, passes with the real snapshot.
+2. **Fluid movement** — currently items in water/lava are *frozen* in the carved path (the `!MOVEMENT_CARVED` block gates fluid physics alongside dry-land physics). Carving `setUnderwaterMovement` / `setUnderLavaMovement` into an ECS system needs a `FluidSource` interface (MC-free) and extends the `BlockSource` contract. The replayDiff scenario could add a water block to test this.
 
-**After that:** Phase 7 PoC — 10k entities, MSPT-vs-core-count + flat-hash-vs-core-count. The flat hash is the thesis.
+3. **Continue §2.1 — per-region block snapshot test coverage** — `RegionBlockSnapshot.blockStateId()` still has zero live test coverage (unit tests use a stub). Write the first MC-bootstrap integration test against the real `Block.getId(getBlockState(...))` path.
+
+**4b.0 applies to all of the above:** write the discriminating oracle test first.
 
 ---
 
@@ -36,4 +55,7 @@
 - All oracle items stay within chunk 0 (x=0..15). Chunk 1 not loaded in carved mode.
 - `blockSnapshots[i]` wired to `schedulers[i]` once at construction; `syncFromMC` routes each entity's chunk to `blockSnapshots[regionFor(entityId)]`.
 - `BlockSource` stays MC-free (`ecs/` package). Never put `BlockState` through `View`.
+- `blockStateId` is opaque: callers compare IDs, never interpret numerics. Stable on a fixed binary.
 - `vanillaTick.run()` before `coordinator.tick()`, always on the calling thread.
+- `seedAgeOnce()`: Age is seeded from MC ONCE per entity lifetime. Never overwrite after first sync.
+- `PhaseScheduler.precomputeMatchingEntities`: filter by reads only (not writes). Write-only components may not exist on entities yet.

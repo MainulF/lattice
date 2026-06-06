@@ -369,15 +369,20 @@ public final class PhaseScheduler implements AutoCloseable {
     }
 
     /**
-     * Precompute the entity IDs that match this system's full declared access (reads ∪ writes).
+     * Precompute the entity IDs that match this system's READ types.
      * Run on the caller thread before chunk submission so workers pay O(1) for query().
+     *
+     * <p>Only READ components are used for pre-filtering: write-only components (e.g. a tag
+     * that a system adds for the first time) do not exist on entities before the system runs,
+     * so including them in the intersection would yield zero results for any system that
+     * creates new component types. Systems query entities via READ types in their
+     * {@link LatticeSystem#run} body; the pre-computed set must match that query semantics.
      */
     @SuppressWarnings("unchecked")
     private long[] precomputeMatchingEntities(Registration reg) {
-        Set<Class<? extends Component>> all = new LinkedHashSet<>(reg.access().reads());
-        all.addAll(reg.access().writes());
-        if (all.isEmpty()) return store.entityIds();
-        return store.query(all.toArray(new Class[0]));
+        Set<Class<? extends Component>> readSet = reg.access().reads();
+        if (readSet.isEmpty()) return store.entityIds();
+        return store.query(readSet.toArray(new Class[0]));
     }
 
     /**

@@ -136,6 +136,7 @@ tasks.named<JavaExec>("runServer") {
     // Deletes world dirs (so every run starts from a fresh fixed-seed world), sets the tick limit.
     val tickLimit = project.findProperty("latticeTickLimit") as String?
     val moveCarve = project.findProperty("latticeMoveCarve")
+    val ageCarve  = project.findProperty("latticeAgeCarve")
     if (tickLimit != null) {
         jvmArgs("-Dlattice.tickLimit=$tickLimit")
         doFirst {
@@ -163,6 +164,10 @@ tasks.named<JavaExec>("runServer") {
     if (moveCarve != null) {
         jvmArgs("-Dlattice.movementCarved=1")
         logger.lifecycle("[Lattice] MovementSystem carve enabled")
+    }
+    if (ageCarve != null) {
+        jvmArgs("-Dlattice.ageCarved=1")
+        logger.lifecycle("[Lattice] LifetimeSystem carve enabled")
     }
     // Multi-region / parallelism flags: accept via -Dlattice.* on the Gradle command line.
     // Gradle sets -D args as JVM properties on the build JVM; we read them here and forward
@@ -293,7 +298,7 @@ tasks.register("replayDiff") {
         }
 
         val vanilla = captureHashes("vanilla", emptyList())
-        val carved  = captureHashes("carved",  listOf("-PlatticeMoveCarve") + parallelArgs)
+        val carved  = captureHashes("carved",  listOf("-PlatticeMoveCarve", "-PlatticeAgeCarve") + parallelArgs)
 
         check(vanilla.isNotEmpty()) {
             "[replayDiff] FAIL: vanilla run produced no hash output. " +

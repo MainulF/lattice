@@ -4,6 +4,7 @@ import io.github.mainulf.lattice.ecs.*;
 import net.minecraft.core.SectionPos;
 import net.minecraft.util.Mth;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.phys.Vec3;
@@ -45,6 +46,10 @@ public final class LatticeServer implements AutoCloseable {
     /** Set via {@code -Dlattice.movementCarved} to enable the MovementSystem carve. */
     public static final boolean MOVEMENT_CARVED =
         System.getProperty("lattice.movementCarved") != null;
+
+    /** Set via {@code -Dlattice.ageCarved} to enable the LifetimeSystem carve. */
+    public static final boolean AGE_CARVED =
+        System.getProperty("lattice.ageCarved") != null;
 
     private final int numRegions;
     private final ComponentStore[] stores;
@@ -100,6 +105,12 @@ public final class LatticeServer implements AutoCloseable {
                 // is correct. Per-region ownership: only that region's entities' chunks are
                 // captured, keeping each snapshot's footprint minimal (§2.1).
                 schedulers[i].setBlockSource(blockSnapshots[i]);
+            }
+        }
+        if (AGE_CARVED) {
+            for (int i = 0; i < numRegions; i++) {
+                schedulers[i].register("lifetime", new LifetimeSystem(),
+                    LifetimeSystem.ACCESS, Phase.MOVEMENT, 100);
             }
         }
     }
@@ -159,15 +170,17 @@ public final class LatticeServer implements AutoCloseable {
                     blockSnapshots[i].capture(level, chunkKeysByRegion[i]);
             }
 
-            // Second pass: sync positions/velocities.
+            // Second pass: sync positions/velocities (and age on first encounter).
             for (Entity e : entityList) {
                 Vec3 v = e.getDeltaMovement();
                 syncEntity(e.getId(), e.getX(), e.getY(), e.getZ(), v.x, v.y, v.z);
+                seedAgeOnce(e);
             }
         } else {
             for (Entity e : entities) {
                 Vec3 v = e.getDeltaMovement();
                 syncEntity(e.getId(), e.getX(), e.getY(), e.getZ(), v.x, v.y, v.z);
+                seedAgeOnce(e);
             }
         }
     }
@@ -185,6 +198,12 @@ public final class LatticeServer implements AutoCloseable {
             Velocity vel = stores[ri].get(id, Velocity.class);
             if (pos != null) e.setPos(pos.x(), pos.y(), pos.z());
             if (vel != null) e.setDeltaMovement(vel.dx(), vel.dy(), vel.dz());
+            // If LifetimeSystem staged Despawn, mirror the removal to MC and clean up ECS.
+            // kill() is safe here: called on the global tick thread, outside any system body.
+            if (AGE_CARVED && e instanceof ItemEntity && stores[ri].has(id, Despawn.class)) {
+                e.discard();
+                stores[ri].kill(id);
+            }
         }
     }
 
@@ -284,6 +303,22 @@ public final class LatticeServer implements AutoCloseable {
     int regionIndexFor(long entityId) { return regionFor(entityId); }
 
     // ── Internal ──────────────────────────────────────────────────────────────
+
+    /**
+     * Seed the {@link Age} component from the MC entity's current age field, but only on
+     * the first sync (when {@code Age} is not yet in the store). After the first tick
+     * {@link LifetimeSystem} owns age; re-reading MC would reset the ECS counter because
+     * the vanilla age field is frozen (ItemEntity.tick() skips the increment when
+     * {@link #AGE_CARVED} is set).
+     */
+    private void seedAgeOnce(Entity e) {
+        if (!AGE_CARVED) return;
+        if (!(e instanceof ItemEntity item)) return;
+        int ri = regionFor(e.getId());
+        if (!stores[ri].has(e.getId(), Age.class)) {
+            stores[ri].set(e.getId(), new Age(item.getAge()));
+        }
+    }
 
     private int regionFor(long entityId) {
         return entityRegionIndex.getOrDefault(entityId, defaultRegionFor(entityId));

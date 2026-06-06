@@ -11,9 +11,9 @@ import java.util.List;
  * on the caller thread makes {@link #query} O(1) (just return the precomputed slice).
  *
  * <p>Correctness invariant: chunk entities were precomputed via
- * {@code store.query(access.reads ∪ access.writes)}, so they satisfy every legal
- * query type combination (access enforcement guarantees all query types are a subset
- * of the declared access). No secondary per-entity filtering is needed.
+ * {@code store.query(access.reads)}, so every entity in the chunk has all READ components
+ * the system may query. Write-only components (tags added for the first time) are excluded
+ * from pre-filtering because they do not exist before the system runs.
  *
  * <p>Thread safety: the live store is frozen during compute — all writes go to
  * {@link CommitBuffer}s and {@code applyCommits} runs only after the join, on the
