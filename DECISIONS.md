@@ -4,6 +4,139 @@ Lightweight ADR log. Append a dated entry for every pinned choice.
 
 ---
 
+## 2026-06-05 — §2.1 per-region block snapshot ownership
+
+**Context:** `LatticeServer` held one shared `RegionBlockSnapshot` wired to all region schedulers.
+Under multi-region use the shared instance captured ALL entities' chunks, not per-region subsets.
+
+**Decision:** replace `blockSnapshot: RegionBlockSnapshot` with `blockSnapshots: RegionBlockSnapshot[N]`.
+Each region gets its own instance wired at construction. `syncFromMC` partitions chunk-key collection
+by `regionFor(entityId)` so each snapshot's chunk set covers only that region's entities' chunks.
+Under `entityId%N` sharding two regions may still capture the same chunk independently — that is
+correct (immutable section data, no races) and is a property of the sharding scheme, not a bug.
+True disjoint chunk sets require spatial regions (4b.4(b), deferred).
+
+**Gate:** replayDiff PASS 30/30 1-core and 4-regions/4-schedCores (ice-vs-grass discriminating world).
+
+**Key invariant:** `blockSnapshots[i]` is wired to `schedulers[i]` once at construction; the same
+instance is reused tick-to-tick (clear+capture cycles data in-place). `syncFromMC` uses the same
+`regionFor(entityId)` routing as `syncEntity`, so an entity's chunk always ends up in its region's
+snapshot.
+
+---
+
+## 2026-06-05 — §2.1 discriminating oracle: 3 vanilla-parity bugs fixed in LiveMovementSystem
+
+**Context:** after the genuine Layer-2 cleanse (session 32), the `replayDiff` flat-world oracle still
+PASSED — but the flat world (all grass, uniform friction=0.6) cannot distinguish correct from
+incorrect `BlockSource` wiring. The ice-vs-grass scenario was built to make the oracle discriminating.
+Three vanilla-parity bugs surfaced during that work.
+
+**Bug 1 — vy signed zero (IEEE-754):**
+`Block.updateEntityMovementAfterFallOn` zeros vy via `multiply(1,0,1)`. In vanilla, after gravity vy
+is negative; `negative × 0 = -0.0` in IEEE 754. ECS used `0.0`, producing a different bit pattern
+(equal under `==` but not under `Double.doubleToRawLongBits`). `VanillaStateHasher` hashes raw bits.
+**Fix:** on landing use `-0.0` not `0.0` for vy: `vy = onGround ? -0.0 : vy * FRICTION_Y`.
+
+**Bug 2 — chunk-boundary spawn placement:**
+Spawn used `spawnChunk.getWorldPosition().getX() + 8.0`, placing items i=8,9 at x=16,17 (chunk 1).
+Chunk 1 is not loaded in carved mode → entity count divergence at ticks 3–5.
+**Fix:** offset changed to `+ 2.0`, placing all 10 items at x=2..11 (within chunk 0, x=0..15).
+
+**Bug 3 — Entity.move() position-update threshold:**
+`Entity.move()` (line ~735) skips `setPos` when `movSq ≤ 1e-7` AND `deltaSq - movSq ≥ 1e-7`. For
+an on-ground entity with tiny vx (< 3.16e-4): floor clips vy to 0, leaving only vx² as movSq; vy
+(after gravity) makes deltaSq >> movSq — both conditions met → vanilla skips setPos. ECS always
+applied `x += vx`. First triggered at tick 18 when grass items' vx decayed to ~2e-4.
+**Fix:** mirror the threshold in `LiveMovementSystem.run()`, using `actualDy = ny - pos.y()` (not vy)
+in movSq so landing always updates position (ny - pos.y ≠ 0 when clipping to floor).
+
+### Discriminator confirmed
+
+Temporarily forcing `frictionBelow()` to return `0.6f` (grass for everything) makes replayDiff FAIL
+at tick 26+ (ice items decelerate at grass rate). Reverted → PASS 30/30. The ice read is
+load-bearing; the oracle is not vacuous.
+
+### Invariants established
+
+- `vy = onGround ? -0.0 : vy * FRICTION_Y` — signed zero must match IEEE-754 vanilla behavior.
+- All spawn items must remain within chunk 0 (x=0..15) for the single-loaded-chunk oracle.
+- `actualDy = ny - pos.y()` (not `vy`) in `movSq` — using `vy` would incorrectly skip position
+  update on the air-to-ground transition edge.
+
+### Files changed
+
+| File | Change |
+|---|---|
+| `ecs/LiveMovementSystem.java` | vy = -0.0 on landing; `Entity.move()` threshold mirrored |
+| `work/server/net/minecraft/server/MinecraftServer.java` | spawn offset +8.0 → +2.0 |
+| `patches/server/*.patch` | Rebuilt to reflect spawn-position fix |
+
+---
+
+## 2026-06-05 — §2.1 genuine Layer-2 cleanse: BlockSource seam + view.blocks() direct reads
+
+**Context:** the block-snapshot scaffold (session 31) captured `LevelChunkSection.copy()` into
+`RegionBlockSnapshot`, but systems still received pre-flattened `FloorY`/`BlockFriction` scalar
+components written by `syncFromMC`. The snapshot was not exposed through `View` — it was used only
+in the serial sync step. The genuine cleanse makes the snapshot load-bearing for systems running
+inside `coordinator.tick()`.
+
+**Decision:** introduce `BlockSource` as a kernel-level interface in the `ecs` package (MC-free),
+expose it via `View.blocks()`, and wire the frozen `RegionBlockSnapshot` through
+`PhaseScheduler.setBlockSource()` so every view constructed during tick execution serves real block
+data. Delete `FloorY` and `BlockFriction` components entirely.
+
+### What this IS
+
+- `BlockSource` is in `ecs/` — MC-free. `surfaceHeight(x,z)` + `frictionBelow(x,y,z)` + `NONE`
+  constant. Pure-ECS tests continue to run without a MC bootstrap.
+- `View.default BlockSource blocks()` returns `BlockSource.NONE` — existing code needs no changes.
+- `PhaseScheduler.setBlockSource(BlockSource)` wires the frozen snapshot into every view at
+  construction time. One call at construction; the same `RegionBlockSnapshot` instance is reused
+  each tick (clear+capture cycles data in-place).
+- `LiveMovementSystem` reads `view.blocks().surfaceHeight()` and `view.blocks().frictionBelow()`
+  directly during `coordinator.tick()` — the snapshot is now load-bearing for a parallel system, not
+  just for the serial sync step.
+
+### What this IS NOT (honest scope)
+
+- **Not region-owned.** `RegionBlockSnapshot` is still one server-level instance in `LatticeServer`.
+  Region-owned snapshots (each covering only its spatial chunk footprint) are the next structural
+  step.
+- **Not discriminated by the flat-world oracle.** The `replayDiff` flat-world scenario (all grass,
+  friction=0.6) passes but cannot distinguish correct from incorrect `BlockSource` wiring.
+  Discrimination requires the ice-vs-grass unit test (session 33) or an ice-strip in the live world.
+
+### Invariants established
+
+- **`BlockSource` must remain MC-free** (in `ecs` package). Never put `BlockState` (MC type) in
+  `View` or any `ecs/` interface; it breaks unit tests that run without MC bootstrap.
+- **`PhaseScheduler.setBlockSource` is called once at construction** when `MOVEMENT_CARVED`. The
+  same `RegionBlockSnapshot` is the `BlockSource` forever; `clear()+capture()` cycles data in-place.
+- **`belowY = floor(pos.y - 0.500001)`** computed in `LiveMovementSystem.run()`, not in `syncFromMC`.
+  This is the null-mainSupportingBlockPos path.
+- **Discriminating unit test:** `liveMovementSystem_iceVsGrass_differentFrictionProducesDistinctVelocity`
+  — two entities on grass vs ice after 1 tick; fails if `BlockSource` is not wired.
+
+### Files changed
+
+| File | Change |
+|---|---|
+| `ecs/BlockSource.java` | New: `surfaceHeight`, `frictionBelow`, `NONE` constant |
+| `ecs/View.java` | Added `default BlockSource blocks()` returning `BlockSource.NONE` |
+| `ecs/SnapshotView.java` | Added `BlockSource` field; constructor updated; overrides `blocks()` |
+| `ecs/ChunkedView.java` | Added `BlockSource` field; constructor updated; overrides `blocks()` |
+| `ecs/PhaseScheduler.java` | Added `currentBlockSource` + `setBlockSource(BlockSource)` |
+| `RegionBlockSnapshot.java` | Implements `BlockSource`; added `surfaceHeight()` + `frictionBelow()` |
+| `ecs/LiveMovementSystem.java` | Reads `view.blocks()` directly; ACCESS = Position+Velocity only |
+| `LatticeServer.java` | Wires `blockSnapshot` as `BlockSource`; `syncFromMC` simplified |
+| `test/LiveMovementSystemTest.java` | Uses `setBlockSource(flatWorld(...))`; `iceVsGrass` test |
+| `ecs/FloorY.java` | **Deleted** — replaced by `view.blocks().surfaceHeight()` |
+| `ecs/BlockFriction.java` | **Deleted** — replaced by `view.blocks().frictionBelow()` |
+
+---
+
 ## 2026-06-04 — §2.1 block-snapshot scaffold: frozen LevelChunkSection.copy() replaces live Level reads
 
 **Context:** `syncFromMC` previously called `level.getHeight()` and `level.getBlockState()` inline,

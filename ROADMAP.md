@@ -25,7 +25,7 @@ On any conflict, the design doc wins. This file is the *forward plan*; it does n
 | 5 — Native worldgen | ⚠️ **PoC + bench complete** (sessions 23–24): OffTickContext seam + PerlinNoise oracle + VectorNoiseKernel + NoiseKernelProvider + WorldgenBenchmark; 7 tests green. Throughput bench: scalar ~45 Msamples/s; FMA-only shim ~33–35 Msamples/s (slower — perm lookups dominate; native downcalls needed for real speedup) |
 | 6 — Block cascade + redstone hook | ✅ **COMPLETE** (sessions 25–27): firing-order oracle, cascade machinery, `ConnectedComponentPartitioner` (Layer 3), 7 oracle tests green |
 
-**98 tests green, 0 skipped** (session 27). `DeterminismHarnessTest` 23, `EcsTest` 12, `RegionCoordinatorTest` 18, `LatticeServerTest` 15, `KotlinInteropTest` 2, `KtMovementSystemTest` 4, `KtExampleModTest` 3, `KtLightingSystemTest` 3, `DemoMovementSystemTest` 4, `WorldgenNoiseTest` 7, `BlockCascadeTest` 7.
+**114 tests green, 0 skipped** (session 33). `DeterminismHarnessTest` 23, `EcsTest` 12, `RegionCoordinatorTest` 18, `LatticeServerTest` 15, `KotlinInteropTest` 2, `KtMovementSystemTest` 4, `KtExampleModTest` 3, `KtLightingSystemTest` 3, `DemoMovementSystemTest` 4, `WorldgenNoiseTest` 7, `BlockCascadeTest` 7, `LiveMovementSystemTest` 7, `ChunkBenchmark`-related (+9 since session 27).
 Peak measured speedup **3.85×** at (A=4, B=2), flat world-state hash across all configs — the thesis is demonstrated for the PoC.
 
 **The new directive (2026-06-02):** Kotlin becomes the **primary mod-development language**; Java stays fully supported. See Milestone K and `DECISIONS.md` 2026-06-02.
@@ -360,6 +360,46 @@ and asserts bit-identical `VanillaStateHasher` output per tick.
 - In-water, in-lava, `noPhysics` paths are not carved.
 - Real `Level`/chunk/block state is NOT owned by the ECS (Layer 2 cleanse is unstarted).
 
-**Immediate next step (§2.1):** first real Layer 2 cleanse — region-owned `PalettedContainer` for
-block reads via snapshot. This unblocks 4b.4(b), real Phase 6 block cascade, and live worldgen
-wiring.
+---
+
+### 10.7 §2.1 Layer-2 cleanse progress *(sessions 31–33, 2026-06-04/05)*
+
+Three sessions of incremental §2.1 work, each building on the previous:
+
+**Session 31 — block-snapshot scaffold (COMPLETE):**
+`RegionBlockSnapshot` captures `LevelChunkSection.copy()` (deep `PalettedContainer.copy()`) per
+non-air section + WORLD_SURFACE heights per chunk column, on the global tick thread before
+`coordinator.tick()`. `syncFromMC` reads from this frozen snapshot instead of live `Level` APIs.
+Not yet region-owned; not yet exposed via `View`. 107 tests green.
+
+**Session 32 — genuine Layer-2 cleanse (COMPLETE):**
+`BlockSource` kernel interface (`ecs/`, MC-free). `View.default BlockSource blocks()` returns
+`BlockSource.NONE`. `PhaseScheduler.setBlockSource(BlockSource)` wires the frozen snapshot into every
+view during `coordinator.tick()`. `LiveMovementSystem` reads `view.blocks()` directly — the snapshot
+is now load-bearing for a parallel system. `FloorY` and `BlockFriction` deleted.
+Discriminating unit test: `liveMovementSystem_iceVsGrass_differentFrictionProducesDistinctVelocity`.
+`replayDiff` PASS 1-core and 4-regions/4-schedCores. 114 tests green.
+
+**Session 33 — discriminating oracle (COMPLETE):**
+Three vanilla-parity bugs found and fixed in `LiveMovementSystem`:
+(1) vy signed zero: landing must produce `-0.0` (IEEE-754 `negative × 0`), not `0.0`.
+(2) Chunk-boundary spawn: offset +8.0 → +2.0 to keep all items in chunk 0.
+(3) `Entity.move()` position-update threshold mirrored: skip `setPos` when `movSq ≤ 1e-7 AND deltaSq-movSq ≥ 1e-7`, using `actualDy = ny - pos.y()` in movSq.
+Discriminator confirmed live (forced uniform friction → replayDiff FAIL tick 26+). 114 tests green.
+
+**Session 34 — per-region snapshot ownership + N-core discriminating oracle (COMPLETE):**
+(1) Committed ice-strip scenario + `ItemEntity` carve guard to work/server; rebuilt patch 0007.
+(2) `LatticeServer`: `blockSnapshot` → `blockSnapshots[numRegions]`; `syncFromMC` partitions
+chunk-key collection by `regionFor(entityId)` so each region snapshot covers only its entities' chunks.
+Gate: replayDiff PASS 30/30 1-core and 4-regions/4-schedCores (ice-vs-grass discriminating).
+114 tests green.
+
+**What §2.1 still needs:**
+
+1. **`view.blocks().blockState(x,y,z)`** — expose raw block state for systems beyond height/friction
+   (redstone cascade, lighting, etc.). Requires a type-safe handle pattern to keep `BlockSource` MC-free.
+2. **True spatial isolation** — currently two regions may share chunks under `entityId%N` sharding;
+   per-region snapshots already capture minimally, but chunk sets can overlap. Requires spatial regions
+   (4b.4(b)) to give each region disjoint chunks.
+
+**Immediate next step:** `view.blocks().blockState(x,y,z)` API + discriminating test.

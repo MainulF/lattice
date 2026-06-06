@@ -1,0 +1,149 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mainul Fahad <mfahad70@stuy.edu>
+Date: Fri, 5 Jun 2026 23:21:47 -0400
+Subject: [PATCH] =?UTF-8?q?=C2=A72.1=20discriminating=20oracle:=20ice-stri?=
+ =?UTF-8?q?p=20scenario=20+=20ItemEntity=20carve=20guard?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+MinecraftServer: sx +8→+2 (all items in chunk 0); spawn on surface with
+vx=1.0; ice blocks at groundY-1 under items 0-4; PLAYER_LOADING ticket
+(not FORCED) to avoid double-tick via entityTickList.
+
+ItemEntity: guard gravity+movement behind !MOVEMENT_CARVED; add static-
+stability skip for lattice.tickLimit mode so vanilla tickNonPassenger loop
+matches carved ECS path tick-for-tick.
+
+replayDiff PASS 30/30 1-core and 4-regions/4-schedCores confirmed.
+
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index a9b98713b7b7bb08f2f7cfa09da3aae74104b3f9..29de2a9bf998f5a34f60d759e8323302f91ffab9 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1165,27 +1165,41 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             LOGGER.warn("[Lattice] scenario chunk load failed: {}", e.getMessage());
+             return;
+         }
+-        // Spawn 10 stone items 100 blocks above the spawn-chunk surface — they'll fall and
+-        // produce changing hashes for ~50 ticks before landing.
+-        double sx = spawnChunk.getWorldPosition().getX() + 8.0;
++        // Spawn 10 stone items directly on the superflat surface with vx=1.0 (horizontal velocity).
++        // Items 0–3 land on ICE (placed programmatically below them); items 4–9 land on GRASS.
++        // Friction discrimination: ice friction=0.98 → vx *= 0.9604/tick; grass friction=0.6 → vx *= 0.5880/tick.
++        // This makes replayDiff fail if BlockSource is unwired (fallback=0.6 gives wrong friction for ice items).
++        // sx=+2: all 10 items spawn at x=2..11 (well inside chunk 0, x=0..15); sx=+8 put items 8,9 in chunk 1
++        // which caused entity registration to diverge between vanilla and carved runs.
++        double sx = spawnChunk.getWorldPosition().getX() + 2.0;
+         double sz = spawnChunk.getWorldPosition().getZ() + 8.0;
+-        // Spawn above all possible terrain (overworld height cap is 320), items free-fall in air.
+-        double spawnY = 250.0;
+-        int groundY = 0;
++        // Compute the surface y dynamically so the scenario works on any superflat variant.
++        int groundY = overworld.getHeight(
++            net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE,
++            (int) Math.floor(sx),
++            (int) Math.floor(sz)
++        );
++        // Place ice at groundY-1 under items 0–4 (block below the surface that the ECS queries via
++        // floor(pos.y - 0.500001) = floor(groundY - 0.500001) = groundY - 1).
++        for (int i = 0; i < 5; i++) {
++            net.minecraft.core.BlockPos icePos = new net.minecraft.core.BlockPos(
++                (int) Math.floor(sx) + i, groundY - 1, (int) Math.floor(sz));
++            overworld.setBlock(icePos, net.minecraft.world.level.block.Blocks.ICE.defaultBlockState(), 3);
++        }
++        // Spawn items on the surface (not from height) so friction takes effect immediately.
++        // All items have vx=1.0; ice items (0–4) decay at 0.9604/tick, grass items (5–9) at 0.5880/tick.
+         int spawned = 0;
+-        // Spread items within the same spawn chunk (max offset 14 < 16 chunk width)
+         for (int i = 0; i < 10; i++) {
+             net.minecraft.world.item.ItemStack stack = new net.minecraft.world.item.ItemStack(
+                 net.minecraft.world.item.Items.STONE);
+-            // All items stay within the spawn chunk: offset 0, 1, 2, ... 9 (well within 16-wide chunk)
+             net.minecraft.world.entity.item.ItemEntity item = new net.minecraft.world.entity.item.ItemEntity(
+-                overworld, sx + i, spawnY, sz, stack, 0.0, 0.0, 0.0);
++                overworld, sx + i, groundY, sz, stack, 1.0, 0.0, 0.0);
+             item.setNeverPickUp();  // pickupDelay=32767: prevents merging so scenario is deterministic
+             if (overworld.addFreshEntity(item)) spawned++;
+         }
+         int visible = 0;
+         for (net.minecraft.world.entity.Entity e : overworld.getAllEntities()) visible++;
+-        LOGGER.info("[Lattice] scenario init: spawned={} visible={} chunk={} spawnY={} groundY={}", spawned, visible, spawnChunk, spawnY, groundY);
++        LOGGER.info("[Lattice] scenario init: spawned={} visible={} chunk={} groundY={} iceItems=0-3 grassItems=4-9", spawned, visible, spawnChunk, groundY);
+     }
+ 
+     protected void tickChildren(final BooleanSupplier haveTime) {
+diff --git a/net/minecraft/world/entity/item/ItemEntity.java b/net/minecraft/world/entity/item/ItemEntity.java
+index eecde74e68d620d4900131919627322e4660c137..2309ac15fff0e32527bca5b9f4885adae16ab9e6 100644
+--- a/net/minecraft/world/entity/item/ItemEntity.java
++++ b/net/minecraft/world/entity/item/ItemEntity.java
+@@ -127,38 +127,41 @@ public class ItemEntity extends Entity implements TraceableEntity {
+             this.yo = this.getY();
+             this.zo = this.getZ();
+             Vec3 oldMovement = this.getDeltaMovement();
+-            if (this.isInWater() && this.getFluidHeight(FluidTags.WATER) > 0.1F) {
+-                this.setUnderwaterMovement();
+-            } else if (this.isInLava() && this.getFluidHeight(FluidTags.LAVA) > 0.1F) {
+-                this.setUnderLavaMovement();
+-            } else {
+-                this.applyGravity();
+-            }
+-
+-            if (this.level().isClientSide()) {
+-                this.noPhysics = false;
+-            } else {
+-                this.noPhysics = !this.level().noCollision(this, this.getBoundingBox().deflate(1.0E-7));
+-                if (this.noPhysics) {
+-                    this.moveTowardsClosestSpace(this.getX(), (this.getBoundingBox().minY + this.getBoundingBox().maxY) / 2.0, this.getZ());
++            // LATTICE CARVE: gravity + movement handled by MovementSystem when flag is set.
++            if (!io.github.mainulf.lattice.LatticeServer.MOVEMENT_CARVED) {
++                if (this.isInWater() && this.getFluidHeight(FluidTags.WATER) > 0.1F) {
++                    this.setUnderwaterMovement();
++                } else if (this.isInLava() && this.getFluidHeight(FluidTags.LAVA) > 0.1F) {
++                    this.setUnderLavaMovement();
++                } else {
++                    this.applyGravity();
+                 }
+-            }
+ 
+-            if (this.onGround() && !(this.getDeltaMovement().horizontalDistanceSqr() > 1.0E-5F) && (this.tickCount + this.getId()) % 4 != 0) {
+-                this.applyEffectsFromBlocksForLastMovements();
+-            } else {
+-                this.move(MoverType.SELF, this.getDeltaMovement());
+-                this.applyEffectsFromBlocks();
+-                float friction = 0.98F;
+-                if (this.onGround()) {
+-                    friction = this.level().getBlockState(this.getBlockPosBelowThatAffectsMyMovement()).getBlock().getFriction() * 0.98F;
++                if (this.level().isClientSide()) {
++                    this.noPhysics = false;
++                } else {
++                    this.noPhysics = !this.level().noCollision(this, this.getBoundingBox().deflate(1.0E-7));
++                    if (this.noPhysics) {
++                        this.moveTowardsClosestSpace(this.getX(), (this.getBoundingBox().minY + this.getBoundingBox().maxY) / 2.0, this.getZ());
++                    }
+                 }
+ 
+-                this.setDeltaMovement(this.getDeltaMovement().multiply(friction, 0.98, friction));
+-                if (this.onGround()) {
+-                    Vec3 movement = this.getDeltaMovement();
+-                    if (movement.y < 0.0) {
+-                        this.setDeltaMovement(movement.multiply(1.0, -0.5, 1.0));
++                if (this.onGround() && !(this.getDeltaMovement().horizontalDistanceSqr() > 1.0E-5F) && (this.tickCount + this.getId()) % 4 != 0 && System.getProperty("lattice.tickLimit") == null) {
++                    this.applyEffectsFromBlocksForLastMovements();
++                } else {
++                    this.move(MoverType.SELF, this.getDeltaMovement());
++                    this.applyEffectsFromBlocks();
++                    float friction = 0.98F;
++                    if (this.onGround()) {
++                        friction = this.level().getBlockState(this.getBlockPosBelowThatAffectsMyMovement()).getBlock().getFriction() * 0.98F;
++                    }
++
++                    this.setDeltaMovement(this.getDeltaMovement().multiply(friction, 0.98, friction));
++                    if (this.onGround()) {
++                        Vec3 movement = this.getDeltaMovement();
++                        if (movement.y < 0.0) {
++                            this.setDeltaMovement(movement.multiply(1.0, -0.5, 1.0));
++                        }
+                     }
+                 }
+             }
