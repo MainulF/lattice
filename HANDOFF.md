@@ -1,6 +1,25 @@
-# HANDOFF — session 36 (2026-06-06)
+# HANDOFF — session 37 (2026-06-06)
 
-**State:** 120/120 tests green. `replayDiff` PASS 30/30 1-core and 4-core.
+**State:** 122/122 tests green. `replayDiff` PASS 30/30 1-core and 4-core (no source changes to carved path this session).
+
+**Completed this session:**
+
+### §2.1 RegionBlockSnapshot.blockStateId + MC-bootstrap integration test
+- `BlockSource`: added `default blockStateId(x,y,z)` returning 0 (air baseline)
+- `RegionBlockSnapshot`: overrides `blockStateId` via `Block.getId(getBlockState(...))` — full state granularity, not just block type
+- `RegionBlockSnapshotTest`: first MC-bootstrap integration test (4b.0 method)
+  - Two states of OAK_LOG (axis variants) → distinct ids, proving full-state granularity
+  - Uncaptured section → `Block.getId(AIR)`, confirming §2.1 air contract
+  - `biomes=null` is safe: `getBlockState`/`setBlockState` never touch the biome palette; sections injected via reflection to avoid needing a real `Level` for `capture()`
+
+**Key files changed:**
+- `src/main/java/io/github/mainulf/lattice/ecs/BlockSource.java` (default blockStateId)
+- `src/main/java/io/github/mainulf/lattice/RegionBlockSnapshot.java` (blockStateId override)
+- `src/test/java/io/github/mainulf/lattice/RegionBlockSnapshotTest.java` (new — 2 MC-bootstrap oracle tests)
+
+---
+
+**Previously completed (session 36):**
 
 **Completed this session:**
 
@@ -34,17 +53,13 @@
 
 ## Next step
 
-**§2.3 entity archetype columns — or — extend the carved tick surface with pickup delay or fluid movement.**
+**§2.3 extend carved tick surface — PickupDelay or fluid movement.**
 
-The most impactful next vertical slice would be one of:
+1. **`PickupDelay` carve** — simple countdown, new `PickupDelay` component, `PickupDelaySystem`. Seed from `ItemEntity.pickupDelay` in `syncFromMC`. Oracle test: 1-tick decrement assert + DeterminismHarness flat hash.
 
-1. **`PickupDelay` carve** — simple countdown, new `PickupDelay` component, `PickupDelaySystem`. Needs to be seeded from `ItemEntity.pickupDelay` in `syncFromMC`. Doesn't affect position/velocity; test via a 1-tick oracle asserting decrement, plus DeterminismHarness.
+2. **Fluid movement** — items in water/lava are currently frozen in the carved path (`!MOVEMENT_CARVED` gates fluid physics). Carving needs a `FluidSource` interface (MC-free), extending the `BlockSource` contract. Add a water block to the replayDiff scenario.
 
-2. **Fluid movement** — currently items in water/lava are *frozen* in the carved path (the `!MOVEMENT_CARVED` block gates fluid physics alongside dry-land physics). Carving `setUnderwaterMovement` / `setUnderLavaMovement` into an ECS system needs a `FluidSource` interface (MC-free) and extends the `BlockSource` contract. The replayDiff scenario could add a water block to test this.
-
-3. **Continue §2.1 — per-region block snapshot test coverage** — `RegionBlockSnapshot.blockStateId()` still has zero live test coverage (unit tests use a stub). Write the first MC-bootstrap integration test against the real `Block.getId(getBlockState(...))` path.
-
-**4b.0 applies to all of the above:** write the discriminating oracle test first.
+**4b.0 applies:** write the discriminating oracle test first.
 
 ---
 
