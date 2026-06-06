@@ -23,7 +23,17 @@ public interface BlockSource {
      */
     float frictionBelow(int blockX, int blockY, int blockZ);
 
-    /** Null-safe default: height=0, friction=0.6 (grass/stone default). */
+    /**
+     * Opaque block-state palette ID at the given world block position.
+     * Matches {@code Block.getId(BlockState)} — full state granularity (not just block type),
+     * so power level, lit/unlit, etc. are distinguishable. Air = 0.
+     *
+     * <p>The int is opaque at the {@code ecs} boundary: callers may compare IDs but must
+     * not interpret the numeric value. Stable on a fixed binary; not cross-version portable.
+     */
+    default int blockStateId(int blockX, int blockY, int blockZ) { return 0; }
+
+    /** Null-safe default: height=0, friction=0.6 (grass/stone default), blockStateId=0 (air). */
     BlockSource NONE = new BlockSource() {
         @Override public int   surfaceHeight(int x, int z)            { return 0; }
         @Override public float frictionBelow(int x, int y, int z)     { return 0.6f; }

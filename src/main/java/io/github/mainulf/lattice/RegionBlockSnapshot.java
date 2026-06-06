@@ -4,6 +4,7 @@ import io.github.mainulf.lattice.ecs.BlockSource;
 import net.minecraft.core.SectionPos;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
@@ -115,6 +116,16 @@ public final class RegionBlockSnapshot implements BlockSource {
     @Override
     public float frictionBelow(int blockX, int blockY, int blockZ) {
         return getBlockState(blockX, blockY, blockZ).getBlock().getFriction();
+    }
+
+    /**
+     * Opaque block-state palette ID at the given world block position (§2.1).
+     * Delegates to {@link Block#getId(BlockState)} — full state granularity.
+     * Air (uncaptured section) returns 0, matching {@code Block.getId(Blocks.AIR.defaultBlockState())}.
+     */
+    @Override
+    public int blockStateId(int blockX, int blockY, int blockZ) {
+        return Block.getId(getBlockState(blockX, blockY, blockZ));
     }
 
     // ── Block / height queries ────────────────────────────────────────────────
