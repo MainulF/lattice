@@ -60,6 +60,10 @@ public final class LatticeServer implements AutoCloseable {
     public static final boolean FIRE_CARVED =
         System.getProperty("lattice.fireCarved") != null;
 
+    /** Set via {@code -Dlattice.healthCarved} to enable the HealthSystem carve. */
+    public static final boolean HEALTH_CARVED =
+        System.getProperty("lattice.healthCarved") != null;
+
     private final int numRegions;
     private final ComponentStore[] stores;
     private final PhaseScheduler[] schedulers;
@@ -134,6 +138,12 @@ public final class LatticeServer implements AutoCloseable {
                     FireSystem.ACCESS, Phase.AI, 1);
             }
         }
+        if (HEALTH_CARVED) {
+            for (int i = 0; i < numRegions; i++) {
+                schedulers[i].register("health", new HealthSystem(),
+                    HealthSystem.ACCESS, Phase.INPUT, 0);
+            }
+        }
     }
 
     // ── Tick ─────────────────────────────────────────────────────────────────
@@ -168,7 +178,7 @@ public final class LatticeServer implements AutoCloseable {
      * This is the genuine §2.1 Layer-2 cleanse with per-region snapshot ownership.
      */
     public void syncFromMC(Iterable<? extends Entity> entities) {
-        if (MOVEMENT_CARVED || PICKUP_CARVED) {
+        if (MOVEMENT_CARVED || PICKUP_CARVED || HEALTH_CARVED) {
             // First pass: collect entities, partition chunk keys by region.
             List<Entity> entityList = new ArrayList<>();
             @SuppressWarnings("unchecked")
@@ -199,6 +209,7 @@ public final class LatticeServer implements AutoCloseable {
                 seedAgeOnce(e);
                 seedPickupDelayOnce(e);
                 seedFireTicksOnce(e);
+                seedHealthOnce(e);
             }
         } else {
             for (Entity e : entities) {
@@ -207,6 +218,7 @@ public final class LatticeServer implements AutoCloseable {
                 seedAgeOnce(e);
                 seedPickupDelayOnce(e);
                 seedFireTicksOnce(e);
+                seedHealthOnce(e);
             }
         }
     }
@@ -235,6 +247,19 @@ public final class LatticeServer implements AutoCloseable {
                 if (FIRE_CARVED) {
                     FireTicks ft = stores[ri].get(id, FireTicks.class);
                     if (ft != null) e.setRemainingFireTicks(ft.value());
+                }
+                // Write ECS health back; discard if health <= 0 (fire destroyed the item).
+                if (HEALTH_CARVED) {
+                    ItemHealth h = stores[ri].get(id, ItemHealth.class);
+                    if (h != null) {
+                        try { ITEM_HEALTH_FIELD.setInt(e, h.value()); }
+                        catch (IllegalAccessException ex) { throw new RuntimeException("Cannot write ItemEntity.health", ex); }
+                        if (h.value() <= 0) {
+                            item.getItem().onDestroyed(item);
+                            item.discard();
+                            stores[ri].kill(id);
+                        }
+                    }
                 }
                 // If LifetimeSystem staged Despawn, mirror the removal to MC and clean up ECS.
                 if (AGE_CARVED && stores[ri].has(id, Despawn.class)) {
@@ -394,6 +419,42 @@ public final class LatticeServer implements AutoCloseable {
         try {
             PICKUP_DELAY_FIELD = ItemEntity.class.getDeclaredField("pickupDelay");
             PICKUP_DELAY_FIELD.setAccessible(true);
+        } catch (NoSuchFieldException ex) {
+            throw new ExceptionInInitializerError(ex);
+        }
+    }
+
+    /**
+     * Seed {@link ItemHealth} from the MC ItemEntity's private {@code health} field,
+     * but only on the first sync. After the first tick {@link HealthSystem} owns it.
+     * Also seeds {@link FluidStatus} for HealthSystem's declared-read pre-filter requirement.
+     */
+    private void seedHealthOnce(Entity e) {
+        if (!HEALTH_CARVED) return;
+        if (!(e instanceof ItemEntity)) return;
+        int ri = regionFor(e.getId());
+        if (!stores[ri].has(e.getId(), ItemHealth.class)) {
+            try {
+                int hp = ITEM_HEALTH_FIELD.getInt(e);
+                stores[ri].set(e.getId(), new ItemHealth(hp));
+            } catch (IllegalAccessException ex) {
+                throw new RuntimeException("Cannot read ItemEntity.health", ex);
+            }
+        }
+        // HealthSystem declares FluidStatus as a read; ensure the component is present
+        // so multi-core pre-filtering (ChunkedView) includes the entity.
+        if (!stores[ri].has(e.getId(), FluidStatus.class)) {
+            // FluidStatus is synced per-tick by syncFluidStatus when MOVEMENT_CARVED;
+            // when only HEALTH_CARVED is set, seed a NONE default here (overwritten if fluid).
+            stores[ri].set(e.getId(), new FluidStatus(FluidStatus.NONE));
+        }
+    }
+
+    private static final java.lang.reflect.Field ITEM_HEALTH_FIELD;
+    static {
+        try {
+            ITEM_HEALTH_FIELD = ItemEntity.class.getDeclaredField("health");
+            ITEM_HEALTH_FIELD.setAccessible(true);
         } catch (NoSuchFieldException ex) {
             throw new ExceptionInInitializerError(ex);
         }

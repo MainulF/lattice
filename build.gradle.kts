@@ -179,6 +179,11 @@ tasks.named<JavaExec>("runServer") {
         jvmArgs("-Dlattice.fireCarved=1")
         logger.lifecycle("[Lattice] FireSystem carve enabled")
     }
+    val healthCarve  = project.findProperty("latticeHealthCarve")
+    if (healthCarve != null) {
+        jvmArgs("-Dlattice.healthCarved=1")
+        logger.lifecycle("[Lattice] HealthSystem carve enabled")
+    }
     // Multi-region / parallelism flags: accept via -Dlattice.* on the Gradle command line.
     // Gradle sets -D args as JVM properties on the build JVM; we read them here and forward
     // to the server JVM so the syntax ./gradlew runServer -Dlattice.regions=4 works as written.
@@ -308,7 +313,7 @@ tasks.register("replayDiff") {
         }
 
         val vanilla = captureHashes("vanilla", emptyList())
-        val carved  = captureHashes("carved",  listOf("-PlatticeMoveCarve", "-PlatticeAgeCarve", "-PlatticePickupCarve", "-PlatticeFireCarve") + parallelArgs)
+        val carved  = captureHashes("carved",  listOf("-PlatticeMoveCarve", "-PlatticeAgeCarve", "-PlatticePickupCarve", "-PlatticeFireCarve", "-PlatticeHealthCarve") + parallelArgs)
 
         check(vanilla.isNotEmpty()) {
             "[replayDiff] FAIL: vanilla run produced no hash output. " +

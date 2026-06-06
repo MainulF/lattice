@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mainul Fahad <mfahad70@stuy.edu>
+Date: Sat, 6 Jun 2026 12:50:08 -0400
+Subject: [PATCH] =?UTF-8?q?feat:=20=C2=A72.6=20HealthSystem=20carve=20?=
+ =?UTF-8?q?=E2=80=94=20guard=20ItemEntity=20fire-damage=20call=20under=20H?=
+ =?UTF-8?q?EALTH=5FCARVED?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index 57667c20760a239b51ce52f4c7007801ec67cb71..1d1b98643c889ad5ebe8b00b65ff3890b7489b0b 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -531,7 +531,10 @@ public abstract class Entity
+                     this.clearFire();
+                 } else {
+                     if (this.remainingFireTicks % 20 == 0 && !this.isInLava()) {
+-                        this.hurtServer(serverLevel, this.damageSources().onFire(), 1.0F);
++                        // Lattice §2.6: ECS owns fire-damage for ItemEntities when HEALTH_CARVED.
++                        if (!(this instanceof net.minecraft.world.entity.item.ItemEntity && io.github.mainulf.lattice.LatticeServer.HEALTH_CARVED)) {
++                            this.hurtServer(serverLevel, this.damageSources().onFire(), 1.0F);
++                        }
+                     }
+ 
+                     // Lattice §2.5: ECS owns fire-tick countdown for ItemEntities when FIRE_CARVED.
