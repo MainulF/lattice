@@ -60,9 +60,12 @@ public final class LatticeServer implements AutoCloseable {
     // between-tick sync (syncFromMC / applyToMC) and is only valid after a repartition.
     private final HashMap<Long, Integer> entityRegionIndex = new HashMap<>();
 
-    // §2.1 block snapshot: frozen copy of chunk section data captured on the global tick
-    // thread before coordinator.tick(). Eliminates live Level reads inside the tick loop.
-    private final RegionBlockSnapshot blockSnapshot = new RegionBlockSnapshot();
+    // §2.1 block snapshots: one per region, each capturing only that region's entities' chunks.
+    // Per-region ownership means each snapshot's chunk set is exactly the set of chunks
+    // occupied by that region's entities — no spurious inter-region chunk reads.
+    // Under entityId%N sharding two regions may still share chunks (same chunk, different
+    // entities); that is correct: each snapshot independently reads the same shared block data.
+    private final RegionBlockSnapshot[] blockSnapshots;
 
     /** Single-region constructor (Phase 0–4 backward-compatible). */
     public LatticeServer() { this(1); }
@@ -73,16 +76,18 @@ public final class LatticeServer implements AutoCloseable {
      */
     public LatticeServer(int numRegions) {
         if (numRegions < 1) throw new IllegalArgumentException("numRegions must be >= 1, got " + numRegions);
-        this.numRegions = numRegions;
-        this.stores     = new ComponentStore[numRegions];
-        this.schedulers = new PhaseScheduler[numRegions];
-        this.regions    = new Region[numRegions];
-        this.coordinator = new RegionCoordinator();
+        this.numRegions    = numRegions;
+        this.stores        = new ComponentStore[numRegions];
+        this.schedulers    = new PhaseScheduler[numRegions];
+        this.regions       = new Region[numRegions];
+        this.blockSnapshots = new RegionBlockSnapshot[numRegions];
+        this.coordinator   = new RegionCoordinator();
 
         for (int i = 0; i < numRegions; i++) {
-            stores[i]     = new ComponentStore();
-            schedulers[i] = new PhaseScheduler(stores[i]);
-            regions[i]    = new Region(i, stores[i], schedulers[i]);
+            stores[i]        = new ComponentStore();
+            schedulers[i]    = new PhaseScheduler(stores[i]);
+            regions[i]       = new Region(i, stores[i], schedulers[i]);
+            blockSnapshots[i] = new RegionBlockSnapshot();
             coordinator.addRegion(regions[i]);
         }
 
@@ -90,10 +95,11 @@ public final class LatticeServer implements AutoCloseable {
             for (int i = 0; i < numRegions; i++) {
                 schedulers[i].register("live-movement", new LiveMovementSystem(),
                     LiveMovementSystem.ACCESS, Phase.MOVEMENT, 50);
-                // Wire the frozen block snapshot as the BlockSource for every scheduler.
-                // The same RegionBlockSnapshot instance is reused each tick (clear+capture
-                // cycles data in-place), so setting it once here is correct (§2.1).
-                schedulers[i].setBlockSource(blockSnapshot);
+                // Each region's scheduler gets its own snapshot. The snapshot is reused each
+                // tick (clear+capture cycles data in-place), so wiring once at construction
+                // is correct. Per-region ownership: only that region's entities' chunks are
+                // captured, keeping each snapshot's footprint minimal (§2.1).
+                schedulers[i].setBlockSource(blockSnapshots[i]);
             }
         }
     }
@@ -123,32 +129,37 @@ public final class LatticeServer implements AutoCloseable {
      * Call BEFORE {@link #tick(Runnable)} so the MOVEMENT-phase snapshot sees fresh data.
      * Safe to call every tick — idempotent for existing entities.
      *
-     * <p>When {@link #MOVEMENT_CARVED} is set, a {@link RegionBlockSnapshot} is captured
-     * from the live {@code Level} on this (global tick) thread before any ECS systems run.
-     * Systems read block data via {@link io.github.mainulf.lattice.ecs.View#blocks()} —
-     * the frozen snapshot is wired as a {@link io.github.mainulf.lattice.ecs.BlockSource}
-     * on every scheduler at construction time. No pre-flattening into ECS components.
-     * This is the genuine §2.1 Layer-2 cleanse.
+     * <p>When {@link #MOVEMENT_CARVED} is set, each region's {@link RegionBlockSnapshot} is
+     * captured from the live {@code Level} on this (global tick) thread before ECS systems run,
+     * covering only the chunks occupied by that region's entities. Systems read block data via
+     * {@link io.github.mainulf.lattice.ecs.View#blocks()} — no ECS component pre-flattening.
+     * This is the genuine §2.1 Layer-2 cleanse with per-region snapshot ownership.
      */
     public void syncFromMC(Iterable<? extends Entity> entities) {
         if (MOVEMENT_CARVED) {
-            // First pass: collect entities + build chunk key set for snapshot capture.
+            // First pass: collect entities, partition chunk keys by region.
             List<Entity> entityList = new ArrayList<>();
-            Set<Long> chunkKeys = new HashSet<>();
+            @SuppressWarnings("unchecked")
+            Set<Long>[] chunkKeysByRegion = new Set[numRegions];
+            for (int i = 0; i < numRegions; i++) chunkKeysByRegion[i] = new HashSet<>();
             Level level = null;
             for (Entity e : entities) {
                 entityList.add(e);
                 if (level == null) level = e.level();
-                chunkKeys.add(ChunkPos.pack(
+                int ri = regionFor(e.getId());
+                chunkKeysByRegion[ri].add(ChunkPos.pack(
                         SectionPos.blockToSectionCoord(Mth.floor(e.getX())),
                         SectionPos.blockToSectionCoord(Mth.floor(e.getZ()))));
             }
-            // Capture frozen block snapshot on the global tick thread (§2.1).
-            // Systems read it via view.blocks() — no ECS component pre-flattening.
-            blockSnapshot.clear();
-            if (level != null) blockSnapshot.capture(level, chunkKeys);
+            // Capture each region's snapshot on the global tick thread (§2.1).
+            // Each snapshot covers only the chunks occupied by that region's entities.
+            for (int i = 0; i < numRegions; i++) {
+                blockSnapshots[i].clear();
+                if (level != null && !chunkKeysByRegion[i].isEmpty())
+                    blockSnapshots[i].capture(level, chunkKeysByRegion[i]);
+            }
 
-            // Second pass: sync positions/velocities only.
+            // Second pass: sync positions/velocities.
             for (Entity e : entityList) {
                 Vec3 v = e.getDeltaMovement();
                 syncEntity(e.getId(), e.getX(), e.getY(), e.getZ(), v.x, v.y, v.z);
