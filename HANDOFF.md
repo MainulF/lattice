@@ -1,61 +1,56 @@
-# HANDOFF — session 38 (2026-06-06)
+# HANDOFF — session 39 (2026-06-06)
 
-**State:** 131/131 tests green. `replayDiff` PASS 30/30.
+**State:** 134/134 tests green. `replayDiff` PASS 30/30 (single-region baseline confirmed; multi-region gate pending — see next step).
 
 **Completed this session:**
+
+### §2.5 FireTicks carve
+- `FireTicks(int value)` component; `<= 0` = not on fire / extinguished sentinel
+- `FireSystem` — Phase.AI priority 1 (after PickupDelaySystem at 0); decrements if > 0; floor at 0 (no underflow); negative values left unchanged
+- `FIRE_CARVED` flag in `LatticeServer`; `seedFireTicksOnce()` reads `e.getRemainingFireTicks()` on first sync; `applyToMC` writes `setRemainingFireTicks(ft.value())`
+- `Entity.java` patch (0010): guards `setRemainingFireTicks(remainingFireTicks - 1)` for `ItemEntity` under `!FIRE_CARVED`; fire damage (`hurtServer` every 20 ticks) is NOT guarded — vanilla still applies fire damage correctly since it reads ECS-written tick count from `applyToMC`
+- `build.gradle.kts`: `latticeFireCarve` property for `runServer`; `-PlatticeFireCarve` added to `replayDiff` carved run
+- `FireSystemTest`: 3 oracle tests (decrement, floor/zero-stop, DeterminismHarness hash-flat)
+
+**Key files changed:**
+- `src/main/java/io/github/mainulf/lattice/ecs/FireTicks.java` (new)
+- `src/main/java/io/github/mainulf/lattice/ecs/FireSystem.java` (new)
+- `src/main/java/io/github/mainulf/lattice/LatticeServer.java` (FIRE_CARVED, seedFireTicksOnce, applyToMC fire sync)
+- `src/test/java/io/github/mainulf/lattice/ecs/FireSystemTest.java` (new)
+- `patches/server/0010-feat-2.5-FireSystem-carve-guard-ItemEntity-fire-tick.patch` (new)
+- `build.gradle.kts` (latticeFireCarve flag)
+
+---
+
+**Previously completed (session 38):**
 
 ### §2.3 PickupDelay carve
 - `PickupDelay(int value)` component; `INFINITE = 32767`
 - `PickupDelaySystem` — Phase.AI priority 0; skips value=0 and INFINITE; decrements by 1 each tick
-- `PICKUP_CARVED` flag in `LatticeServer`; `seedPickupDelayOnce()` reads private `pickupDelay` field via cached reflection `Field`
-- `applyToMC`: writes back `pd.value()` via `item.setPickUpDelay()` when PICKUP_CARVED
-- `ItemEntity.java` patch: guards `pickupDelay--` under `!PICKUP_CARVED`; adds `getPickupDelay()` public accessor
-- `build.gradle.kts`: `latticePickupCarve` property; carved replayDiff run gets `-PlatticePickupCarve`
-- `PickupDelaySystemTest`: 3 oracle tests (decrement, zero stop, DeterminismHarness flat hash)
+- `PICKUP_CARVED` flag; `seedPickupDelayOnce()`; `applyToMC` writes back via `setPickUpDelay()`
+- `ItemEntity.java` patch: guards `pickupDelay--` under `!PICKUP_CARVED`; adds `getPickupDelay()` accessor
 
 ### §2.4 Fluid movement carve
 - `FluidStatus(int kind)` component: NONE/WATER/LAVA
-- `LatticeServer.syncFluidStatus()` — synced per-tick (entities move in/out of water); uses `isInWater() && getFluidHeight(WATER) > 0.1` threshold matching vanilla guard
-- `LiveMovementSystem` fluid branch: water (xz *= 0.99, buoyancy if vy < 0.06), lava (xz *= 0.95, same boost); vy uses FRICTION_Y (double 0.98), vx/vz use FRICTION_AIR (float 0.98F)
-- `FluidStatus.class` added to ACCESS reads (SnapshotView enforcement + entity pre-filter)
-- `FluidMovementTest`: 6 discriminating oracle tests (water/lava formula, buoyancy threshold, NONE + absent fallback to gravity, DeterminismHarness hash-flat)
-- `LiveMovementSystemTest`: all spawns include FluidStatus(NONE) (ACCESS reads enforcement)
-
-**Key files changed:**
-- `src/main/java/io/github/mainulf/lattice/ecs/FluidStatus.java` (new)
-- `src/main/java/io/github/mainulf/lattice/ecs/LiveMovementSystem.java` (fluid branch)
-- `src/main/java/io/github/mainulf/lattice/LatticeServer.java` (PICKUP_CARVED, syncFluidStatus, applyToMC pickup)
-- `src/test/java/io/github/mainulf/lattice/ecs/FluidMovementTest.java` (new)
-- `src/test/java/io/github/mainulf/lattice/ecs/LiveMovementSystemTest.java` (FluidStatus(NONE) spawns)
-- `patches/server/0009-feat-2.3-PickupDelaySystem-carve-guard-pickupDelay-a.patch` (new)
-
----
-
-**Previously completed (session 37):**
-
-### §2.1 RegionBlockSnapshot.blockStateId + MC-bootstrap integration test
-- `BlockSource`: added `default blockStateId(x,y,z)` returning 0 (air baseline)
-- `RegionBlockSnapshot`: overrides `blockStateId` via `Block.getId(getBlockState(...))` — full state granularity
-- `RegionBlockSnapshotTest`: first MC-bootstrap integration test (4b.0 method)
-
-### §2.2 ItemEntity lifetime/despawn carve
-- `Age`, `Despawn` components; `LifetimeSystem` Phase.MOVEMENT priority 100
-- `AGE_CARVED` flag; `seedAgeOnce()`; `applyToMC` calls `discard()`
-- `PhaseScheduler.precomputeMatchingEntities` bug fix: filter by reads only (not writes)
+- `syncFluidStatus()` synced per-tick (entities move in/out of water)
+- `LiveMovementSystem` fluid branch: water (xz *= 0.99, buoyancy), lava (xz *= 0.95, same boost)
+- `FluidMovementTest`: 6 discriminating oracle tests
 
 ---
 
 ## Next step
 
-**§2.5 on-fire / arrow-in-block carve** — or **§3.1 region-split gate**.
+**§3.1 multi-region replayDiff gate** — the infrastructure is fully in place (Milestone S). Just needs verification:
 
-Option A — §2.5 extend carved surface further:
-- `FireStatus` component — ticks remaining on fire; guard `ItemEntity.setSecondsOnFire()` and the fire-tick countdown under `!CARVED`
-- ECS takes ownership: `FireSystem` decrements each tick; `applyToMC` syncs back
+```bash
+./gradlew replayDiff -Dlattice.regions=4 -Dlattice.schedCores=4
+```
 
-Option B — §3.1 region split:
-- Wire `RegionCoordinator` with N regions; `regionFor(entityId)` splits by entityId % N
-- Gate: `./gradlew replayDiff -Dlattice.regions=4 -Dlattice.schedCores=4` must PASS
+This runs the vanilla vs carved oracle with 4 ECS regions (entityId % 4 sharding) and 4 scheduler cores. Must PASS (all 30 tick hashes identical). If it fails, the cause will be in the ECS-to-MC sync path — check `syncFromMC`/`applyToMC` for cross-region routing issues.
+
+**After §3.1 passes:**
+- §2.6 ItemEntity health carve (fire damage decrement; involves patching `hurtServer` in ItemEntity)
+- OR §3.2 cross-region message bus (region-local systems send messages to other regions via `commit.message()`)
 
 **4b.0 applies:** write the discriminating oracle test first.
 
@@ -74,3 +69,5 @@ Option B — §3.1 region split:
 - `PhaseScheduler.precomputeMatchingEntities`: filter by reads only (not writes). Write-only components may not exist on entities yet.
 - `FluidStatus` synced per-tick (not seeded-once): entities move in/out of water each tick.
 - FRICTION_AIR = 0.98F (float) for vx/vz; FRICTION_Y = 0.98 (double) for vy — distinct precision paths.
+- `seedFireTicksOnce()`: FireTicks seeded from MC ONCE. After first tick, FireSystem owns countdown.
+- Fire damage (`hurtServer` every 20 ticks) is NOT guarded in Entity.java — vanilla applies damage using the ECS-synced tick count from `applyToMC`.
