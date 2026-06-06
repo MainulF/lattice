@@ -36,7 +36,8 @@ class LiveMovementSystemTest {
                 for (long id = 1; id <= entities; id++) {
                     store.spawn(id,
                         new Position(id * 1.0, startY, id * 0.5),
-                        new Velocity(0.0, 0.0, 0.0));
+                        new Velocity(0.0, 0.0, 0.0),
+                        new FluidStatus(FluidStatus.NONE));
                 }
                 return store;
             }
@@ -98,7 +99,8 @@ class LiveMovementSystemTest {
         ComponentStore store = new ComponentStore();
         store.spawn(1L,
             new Position(0.0, 0.03, 0.0),
-            new Velocity(0.0, 0.0, 0.0));
+            new Velocity(0.0, 0.0, 0.0),
+            new FluidStatus(FluidStatus.NONE));
 
         PhaseScheduler scheduler = new PhaseScheduler(store);
         scheduler.setBlockSource(flatWorld(0, GRASS_FRICTION));
@@ -143,7 +145,8 @@ class LiveMovementSystemTest {
         for (long id = 1; id <= entities; id++) {
             storeA.spawn(id,
                 new Position(id * 1.0, startY, id * 0.5),
-                new Velocity(0.0, 0.0, 0.0));
+                new Velocity(0.0, 0.0, 0.0),
+                new FluidStatus(FluidStatus.NONE));
             storeB.spawn(id,
                 new Position(id * 1.0, startY, id * 0.5),
                 new Velocity(0.0, 0.0, 0.0));
@@ -190,8 +193,8 @@ class LiveMovementSystemTest {
     void liveMovementSystem_iceVsGrass_differentFrictionProducesDistinctVelocity() {
         // Entity 1 at x=0 (ice), entity 2 at x=100 (grass); both on ground at y=0.03
         ComponentStore store = new ComponentStore();
-        store.spawn(1L, new Position(0.0,   0.03, 0.0), new Velocity(1.0, 0.0, 0.0));
-        store.spawn(2L, new Position(100.0, 0.03, 0.0), new Velocity(1.0, 0.0, 0.0));
+        store.spawn(1L, new Position(0.0,   0.03, 0.0), new Velocity(1.0, 0.0, 0.0), new FluidStatus(FluidStatus.NONE));
+        store.spawn(2L, new Position(100.0, 0.03, 0.0), new Velocity(1.0, 0.0, 0.0), new FluidStatus(FluidStatus.NONE));
 
         PhaseScheduler scheduler = new PhaseScheduler(store);
         scheduler.setBlockSource(new BlockSource() {

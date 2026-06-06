@@ -2,6 +2,7 @@ package io.github.mainulf.lattice;
 
 import io.github.mainulf.lattice.ecs.*;
 import net.minecraft.core.SectionPos;
+import net.minecraft.tags.FluidTags;
 import net.minecraft.util.Mth;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.item.ItemEntity;
@@ -180,10 +181,11 @@ public final class LatticeServer implements AutoCloseable {
                     blockSnapshots[i].capture(level, chunkKeysByRegion[i]);
             }
 
-            // Second pass: sync positions/velocities and seed per-entity components once.
+            // Second pass: sync positions/velocities and seed per-entity components.
             for (Entity e : entityList) {
                 Vec3 v = e.getDeltaMovement();
                 syncEntity(e.getId(), e.getX(), e.getY(), e.getZ(), v.x, v.y, v.z);
+                syncFluidStatus(e);
                 seedAgeOnce(e);
                 seedPickupDelayOnce(e);
             }
@@ -330,6 +332,24 @@ public final class LatticeServer implements AutoCloseable {
      * the vanilla age field is frozen (ItemEntity.tick() skips the increment when
      * {@link #AGE_CARVED} is set).
      */
+    /**
+     * Sync {@link FluidStatus} from the current MC entity state. Updated every tick
+     * because entities can move in/out of fluid between ticks.
+     * Only called when {@link #MOVEMENT_CARVED} is set (fluid physics is part of movement).
+     */
+    private void syncFluidStatus(Entity e) {
+        int ri = regionFor(e.getId());
+        int kind;
+        if (e.isInWater() && e.getFluidHeight(FluidTags.WATER) > 0.1F) {
+            kind = FluidStatus.WATER;
+        } else if (e.isInLava() && e.getFluidHeight(FluidTags.LAVA) > 0.1F) {
+            kind = FluidStatus.LAVA;
+        } else {
+            kind = FluidStatus.NONE;
+        }
+        stores[ri].set(e.getId(), new FluidStatus(kind));
+    }
+
     /**
      * Seed {@link PickupDelay} from the MC entity's private {@code pickupDelay} field,
      * but only on the first sync (when {@code PickupDelay} is not yet in the store).
