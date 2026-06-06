@@ -1,16 +1,72 @@
-# HANDOFF — §2.1 genuine Layer-2 cleanse COMPLETE (session 32, 2026-06-04)
+# HANDOFF — §2.1 replayDiff discriminator hardened (session 33, 2026-06-05)
 
-**Written:** 2026-06-04 (session 32)
-**Session:** §2.1 genuine cleanse — scalar `BlockSource` seam; `LiveMovementSystem` reads `view.blocks()` directly; `FloorY`/`BlockFriction` components deleted; discriminating ice-vs-grass test added; 114 tests green; replayDiff PASS 1-core and N-core.
+**Written:** 2026-06-05 (session 33)
+**Session:** Three vanilla-parity bugs found and fixed in `LiveMovementSystem`; replayDiff now PASS 30/30 on real MC ice-vs-grass discriminating world; discriminator confirmed live (FAIL when friction forced uniform). 114 tests green.
 **Next instance:** read `CLAUDE.md` and this file for state.
 
 ---
 
 ## 1. Where we are
 
-**Phase 0–4 PoC complete. Milestone S: ✅ COMPLETE. GlobalTickThread: ✅ COMPLETE. Phase 4b: 4b.0–4b.4(a) done; 4b.4(b) deferred. Milestone K: ✅ COMPLETE. Milestone 4d: ✅ COMPLETE. Ecosystem Cut Thread A: ✅ COMPLETE. Ecosystem Cut Thread B: ✅ COMPLETE. `regionFor()` port: ✅ COMPLETE. Phase 5 PoC: ✅ COMPLETE. Phase 5 throughput bench: ✅ COMPLETE. Phase 6: ✅ COMPLETE. §10.6 (replayDiff + on-ground carve + N-core gate): ✅ COMPLETE. §2.1 block-snapshot scaffold: ✅ COMPLETE. §2.1 genuine Layer-2 cleanse: ✅ COMPLETE. 114 tests green, 0 skipped.**
+**Phase 0–4 PoC complete. Milestone S: ✅ COMPLETE. GlobalTickThread: ✅ COMPLETE. Phase 4b: 4b.0–4b.4(a) done; 4b.4(b) deferred. Milestone K: ✅ COMPLETE. Milestone 4d: ✅ COMPLETE. Ecosystem Cut Thread A: ✅ COMPLETE. Ecosystem Cut Thread B: ✅ COMPLETE. `regionFor()` port: ✅ COMPLETE. Phase 5 PoC: ✅ COMPLETE. Phase 5 throughput bench: ✅ COMPLETE. Phase 6: ✅ COMPLETE. §10.6 (replayDiff + on-ground carve + N-core gate): ✅ COMPLETE. §2.1 block-snapshot scaffold: ✅ COMPLETE. §2.1 genuine Layer-2 cleanse: ✅ COMPLETE. §2.1 replayDiff discriminator (ice-vs-grass oracle, 3 bugs fixed): ✅ COMPLETE. 114 tests green, 0 skipped.**
 
-### Session 32 (this session): §2.1 genuine Layer-2 cleanse complete
+### Session 33 (this session): §2.1 replayDiff discriminating oracle — 3 bugs fixed, PASS 30/30
+
+**What was fixed:**
+
+**Bug 1 — vy signed zero (ticks 2–17):**
+- Vanilla's `Block.updateEntityMovementAfterFallOn` zeroes vy via `multiply(1,0,1)`. After gravity, vy is negative; `negative * 0 = -0.0` in IEEE 754. ECS used `0.0`, producing a different bit pattern (though equal under `==`). `VanillaStateHasher` hashes raw bits, so hashes diverged.
+- Fix: `onGround ? -0.0 : vy * FRICTION_Y` in `LiveMovementSystem`.
+
+**Bug 2 — chunk boundary spawn (ticks 3–5 entity count divergence):**
+- `latticeInitScenario` used `sx = spawnChunk.getWorldPosition().getX() + 8.0`. With 10 items at `sx+i` for i=0..9, items i=8,9 landed at x=16,17 (chunk 1). Chunk 1 is not loaded in carved mode, so `getAllEntities()` returned a different count between vanilla and carved at ticks 3–5.
+- Fix: changed to `+ 2.0`, placing all 10 items at x=2..11 (within chunk 0, x=0..15). Also updated log message: `iceItems=0-4` → `iceItems=0-3` (4 ice items, not 5).
+
+**Bug 3 — Entity.move() position-update threshold (tick 18+):**
+- `Entity.move()` (line ~735) skips `setPos` when both: `movementLength ≤ 1e-7` AND `delta.lengthSqr() - movementLength ≥ 1e-7`. For an on-ground entity with tiny `vx` (< 3.16e-4 ≈ sqrt(1e-7)): floor clips vy to 0, leaving only `vx²` as movementLength. `vy = -0.04` (after gravity) means `deltaSq - movSq = vy² = 1.6e-3 >> 1e-7`. Both conditions met → vanilla skips setPos. ECS always applied `x += vx`.
+- First triggered at tick 18 when grass items' vx decayed to ~2e-4 < 3.16e-4.
+- Fix: mirror the same threshold in `LiveMovementSystem`:
+  ```java
+  double actualDy = ny - pos.y();
+  double movSq = vel.dx() * vel.dx() + actualDy * actualDy + vel.dz() * vel.dz();
+  double deltaSq = vel.dx() * vel.dx() + vy * vy + vel.dz() * vel.dz();
+  if (movSq > 1.0e-7 || (deltaSq - movSq) < 1.0e-7) {
+      commit.set(id, new Position(nx, ny, nz));
+  }
+  commit.set(id, new Velocity(fx, fy, fz)); // always applied
+  ```
+  Key: `actualDy` (not `vy`) in `movSq`, so landing (pos.y > floor → ny-pos.y ≠ 0 → large movSq) always updates position.
+
+**Discriminator confirmed live:**
+- Temporarily forced `frictionBelow()` to return `0.6f` (grass for everything).
+- replayDiff FAILed on tick 26+ (ice items decelerate at grass rate, diverging from vanilla).
+- Reverted, confirmed PASS 30/30.
+- Ice read IS load-bearing; the oracle is not vacuous.
+
+**Key invariant added (do not break):**
+- `actualDy = ny - pos.y()` (not `vy`) must be used in `movSq`. Using `vy` would incorrectly skip position update on landing (entity at y > floor: `ny` clipped to floor, `ny - pos.y() ≠ 0` → large movSq → update applied; but `vy` is large downward → `movSq` would appear large regardless — actually correct here, but the `vy` form breaks on the air-to-ground transition edge case confirmed by test `liveMovementSystem_onGroundLanding_correctPosition_and_velocity`).
+
+**Gate results:**
+```
+./gradlew test       # PASS — 114/114 green
+./gradlew replayDiff # PASS — 30/30 identical (1-core), ice-vs-grass discriminating world
+```
+
+**Caveats / not yet tested:**
+- Cross-chunk entity handling in carved mode: the scenario deliberately keeps all items in chunk 0. Multi-chunk scenarios remain untested.
+- N-core discriminating replayDiff not re-run this session (was green last session; §2.1 changes are in `LiveMovementSystem` run loop, not the scheduler).
+
+**Modified files (session 33):**
+
+| File | Change |
+|---|---|
+| `ecs/LiveMovementSystem.java` | vy=-0.0 fix; Entity.move() threshold mirror |
+| `work/server/net/minecraft/server/MinecraftServer.java` | sx +8.0→+2.0; ice comment; debug output added then removed |
+| `patches/server/*.patch` | Rebuilt to reflect MinecraftServer spawn-position fix |
+
+---
+
+### Session 32 (previous): §2.1 genuine Layer-2 cleanse complete
 
 **What was built:**
 - `ecs/BlockSource.java` — kernel interface with `surfaceHeight(x,z)`, `frictionBelow(x,y,z)`, and `NONE` constant. MC-free; lives in `ecs` package alongside `View`.

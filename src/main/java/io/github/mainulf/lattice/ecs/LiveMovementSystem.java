@@ -76,13 +76,25 @@ public final class LiveMovementSystem implements LatticeSystem {
                 horizFric = FRICTION_AIR;
             }
             double fx = vel.dx() * horizFric;
-            // Block.updateEntityMovementAfterFallOn (called by Entity.move on vertical collision)
-            // zeroes vy for all normal blocks. The -0.5 bounce in ItemEntity.tick() is dead code
-            // for non-slime/bed blocks — vy is already 0 by the time the bounce condition runs.
-            double fy = onGround ? 0.0 : vy * FRICTION_Y;
+            // Block.updateEntityMovementAfterFallOn zeroes vy via multiply(1,0,1) on the
+            // pre-zero velocity (which is negative after gravity). IEEE 754: negative * 0 = -0.0.
+            // Must use -0.0 here to produce bit-identical output to vanilla's VanillaStateHasher.
+            double fy = onGround ? -0.0 : vy * FRICTION_Y;
             double fz = vel.dz() * horizFric;
 
-            commit.set(id, new Position(nx, ny, nz));
+            // Mirror Entity.move()'s position-update threshold (Entity.java ~line 735):
+            //   setPos only if: movementLength > 1e-7 OR delta.lengthSqr() - movementLength < 1e-7
+            // movement = actual displacement after collision (y clipped by floor).
+            // delta    = requested displacement (includes uncollided vy).
+            // When entity is already at the floor with tiny vx: movement=(vx,0,0),
+            // movementLength=vx²≤1e-7, delta.y² large → condition FALSE → setPos skipped.
+            // When landing (pos.y > floor): movement.y = floor-pos.y ≠ 0, movementLength is large → applied.
+            double actualDy = ny - pos.y();
+            double movSq = vel.dx() * vel.dx() + actualDy * actualDy + vel.dz() * vel.dz();
+            double deltaSq = vel.dx() * vel.dx() + vy * vy + vel.dz() * vel.dz();
+            if (movSq > 1.0e-7 || (deltaSq - movSq) < 1.0e-7) {
+                commit.set(id, new Position(nx, ny, nz));
+            }
             commit.set(id, new Velocity(fx, fy, fz));
         }
     }
