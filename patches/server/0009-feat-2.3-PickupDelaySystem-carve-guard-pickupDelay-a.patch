@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mainul Fahad <mfahad70@stuy.edu>
+Date: Sat, 6 Jun 2026 10:09:48 -0400
+Subject: [PATCH] =?UTF-8?q?feat:=20=C2=A72.3=20PickupDelaySystem=20carve?=
+ =?UTF-8?q?=20=E2=80=94=20guard=20pickupDelay--,=20add=20getPickupDelay(),?=
+ =?UTF-8?q?=20extend=20sync=20guards?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index 493a0fd2ef5639be3ec6463b9e2a13e05c0297d3..9f4fc17867320ea22ffa59f89bb52288b018b1c7 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1014,14 +1014,16 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             // When movement is carved into MovementSystem, sync MC entity state into the ECS
+             // store BEFORE lattice.tick() so the MOVEMENT-phase snapshot sees current positions.
+             if (io.github.mainulf.lattice.LatticeServer.MOVEMENT_CARVED
+-                    || io.github.mainulf.lattice.LatticeServer.AGE_CARVED) {
++                    || io.github.mainulf.lattice.LatticeServer.AGE_CARVED
++                    || io.github.mainulf.lattice.LatticeServer.PICKUP_CARVED) {
+                 this.lattice.syncFromMC(ow.getAllEntities());
+             }
+             this.lattice.tick(() -> this.tickChildren(haveTime));
+             // When carved: apply ECS-computed positions/velocities (and despawn signals) back
+             // to MC entities before the remainder of ItemEntity.tick() runs.
+             if (io.github.mainulf.lattice.LatticeServer.MOVEMENT_CARVED
+-                    || io.github.mainulf.lattice.LatticeServer.AGE_CARVED) {
++                    || io.github.mainulf.lattice.LatticeServer.AGE_CARVED
++                    || io.github.mainulf.lattice.LatticeServer.PICKUP_CARVED) {
+                 this.lattice.applyToMC(ow.getAllEntities());
+             }
+             // Headless servers don't drive entity ticking via the player-range system.
+diff --git a/net/minecraft/world/entity/item/ItemEntity.java b/net/minecraft/world/entity/item/ItemEntity.java
+index e4cbae5262030febb1d757f628b7f6e9a49beefc..a1b691f608bdc8ca25082c78700364c59c8d0bd6 100644
+--- a/net/minecraft/world/entity/item/ItemEntity.java
++++ b/net/minecraft/world/entity/item/ItemEntity.java
+@@ -119,8 +119,11 @@ public class ItemEntity extends Entity implements TraceableEntity {
+             this.discard();
+         } else {
+             super.tick();
+-            if (this.pickupDelay > 0 && this.pickupDelay != 32767) {
+-                this.pickupDelay--;
++            // LATTICE CARVE: pickup-delay countdown handled by PickupDelaySystem when flag is set.
++            if (!io.github.mainulf.lattice.LatticeServer.PICKUP_CARVED) {
++                if (this.pickupDelay > 0 && this.pickupDelay != 32767) {
++                    this.pickupDelay--;
++                }
+             }
+ 
+             this.xo = this.getX();
+@@ -421,6 +424,11 @@ public class ItemEntity extends Entity implements TraceableEntity {
+         return this.pickupDelay > 0;
+     }
+ 
++    // LATTICE CARVE: pickup-delay getter for §2.3 PickupDelaySystem scenario seeding.
++    public int getPickupDelay() {
++        return this.pickupDelay;
++    }
++
+     public void setUnlimitedLifetime() {
+         this.age = -32768;
+     }

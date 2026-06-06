@@ -51,6 +51,10 @@ public final class LatticeServer implements AutoCloseable {
     public static final boolean AGE_CARVED =
         System.getProperty("lattice.ageCarved") != null;
 
+    /** Set via {@code -Dlattice.pickupCarved} to enable the PickupDelaySystem carve. */
+    public static final boolean PICKUP_CARVED =
+        System.getProperty("lattice.pickupCarved") != null;
+
     private final int numRegions;
     private final ComponentStore[] stores;
     private final PhaseScheduler[] schedulers;
@@ -113,6 +117,12 @@ public final class LatticeServer implements AutoCloseable {
                     LifetimeSystem.ACCESS, Phase.MOVEMENT, 100);
             }
         }
+        if (PICKUP_CARVED) {
+            for (int i = 0; i < numRegions; i++) {
+                schedulers[i].register("pickup-delay", new PickupDelaySystem(),
+                    PickupDelaySystem.ACCESS, Phase.AI, 0);
+            }
+        }
     }
 
     // ── Tick ─────────────────────────────────────────────────────────────────
@@ -147,7 +157,7 @@ public final class LatticeServer implements AutoCloseable {
      * This is the genuine §2.1 Layer-2 cleanse with per-region snapshot ownership.
      */
     public void syncFromMC(Iterable<? extends Entity> entities) {
-        if (MOVEMENT_CARVED) {
+        if (MOVEMENT_CARVED || PICKUP_CARVED) {
             // First pass: collect entities, partition chunk keys by region.
             List<Entity> entityList = new ArrayList<>();
             @SuppressWarnings("unchecked")
@@ -170,17 +180,19 @@ public final class LatticeServer implements AutoCloseable {
                     blockSnapshots[i].capture(level, chunkKeysByRegion[i]);
             }
 
-            // Second pass: sync positions/velocities (and age on first encounter).
+            // Second pass: sync positions/velocities and seed per-entity components once.
             for (Entity e : entityList) {
                 Vec3 v = e.getDeltaMovement();
                 syncEntity(e.getId(), e.getX(), e.getY(), e.getZ(), v.x, v.y, v.z);
                 seedAgeOnce(e);
+                seedPickupDelayOnce(e);
             }
         } else {
             for (Entity e : entities) {
                 Vec3 v = e.getDeltaMovement();
                 syncEntity(e.getId(), e.getX(), e.getY(), e.getZ(), v.x, v.y, v.z);
                 seedAgeOnce(e);
+                seedPickupDelayOnce(e);
             }
         }
     }
@@ -198,11 +210,18 @@ public final class LatticeServer implements AutoCloseable {
             Velocity vel = stores[ri].get(id, Velocity.class);
             if (pos != null) e.setPos(pos.x(), pos.y(), pos.z());
             if (vel != null) e.setDeltaMovement(vel.dx(), vel.dy(), vel.dz());
-            // If LifetimeSystem staged Despawn, mirror the removal to MC and clean up ECS.
-            // kill() is safe here: called on the global tick thread, outside any system body.
-            if (AGE_CARVED && e instanceof ItemEntity && stores[ri].has(id, Despawn.class)) {
-                e.discard();
-                stores[ri].kill(id);
+            if (e instanceof ItemEntity item) {
+                // Write ECS pickup-delay back so vanilla pickup check (pickupDelay == 0) sees
+                // the current value. Called before tickNonPassenger so the check is current.
+                if (PICKUP_CARVED) {
+                    PickupDelay pd = stores[ri].get(id, PickupDelay.class);
+                    if (pd != null) item.setPickUpDelay(pd.value());
+                }
+                // If LifetimeSystem staged Despawn, mirror the removal to MC and clean up ECS.
+                if (AGE_CARVED && stores[ri].has(id, Despawn.class)) {
+                    e.discard();
+                    stores[ri].kill(id);
+                }
             }
         }
     }
@@ -311,6 +330,38 @@ public final class LatticeServer implements AutoCloseable {
      * the vanilla age field is frozen (ItemEntity.tick() skips the increment when
      * {@link #AGE_CARVED} is set).
      */
+    /**
+     * Seed {@link PickupDelay} from the MC entity's private {@code pickupDelay} field,
+     * but only on the first sync (when {@code PickupDelay} is not yet in the store).
+     * After the first tick {@link PickupDelaySystem} owns the countdown.
+     *
+     * <p>Uses reflection because {@code ItemEntity.pickupDelay} is private and the vanilla
+     * jar has no getter. Cached via {@link #PICKUP_DELAY_FIELD}.
+     */
+    private void seedPickupDelayOnce(Entity e) {
+        if (!PICKUP_CARVED) return;
+        if (!(e instanceof ItemEntity)) return;
+        int ri = regionFor(e.getId());
+        if (!stores[ri].has(e.getId(), PickupDelay.class)) {
+            try {
+                int delay = PICKUP_DELAY_FIELD.getInt(e);
+                stores[ri].set(e.getId(), new PickupDelay(delay));
+            } catch (IllegalAccessException ex) {
+                throw new RuntimeException("Cannot read ItemEntity.pickupDelay", ex);
+            }
+        }
+    }
+
+    private static final java.lang.reflect.Field PICKUP_DELAY_FIELD;
+    static {
+        try {
+            PICKUP_DELAY_FIELD = ItemEntity.class.getDeclaredField("pickupDelay");
+            PICKUP_DELAY_FIELD.setAccessible(true);
+        } catch (NoSuchFieldException ex) {
+            throw new ExceptionInInitializerError(ex);
+        }
+    }
+
     private void seedAgeOnce(Entity e) {
         if (!AGE_CARVED) return;
         if (!(e instanceof ItemEntity item)) return;

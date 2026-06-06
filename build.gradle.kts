@@ -135,8 +135,9 @@ tasks.named<JavaExec>("runServer") {
     // Add -PlatticeMoveCarve to also enable the MovementSystem carve for replay-diff testing.
     // Deletes world dirs (so every run starts from a fresh fixed-seed world), sets the tick limit.
     val tickLimit = project.findProperty("latticeTickLimit") as String?
-    val moveCarve = project.findProperty("latticeMoveCarve")
-    val ageCarve  = project.findProperty("latticeAgeCarve")
+    val moveCarve    = project.findProperty("latticeMoveCarve")
+    val ageCarve     = project.findProperty("latticeAgeCarve")
+    val pickupCarve  = project.findProperty("latticePickupCarve")
     if (tickLimit != null) {
         jvmArgs("-Dlattice.tickLimit=$tickLimit")
         doFirst {
@@ -168,6 +169,10 @@ tasks.named<JavaExec>("runServer") {
     if (ageCarve != null) {
         jvmArgs("-Dlattice.ageCarved=1")
         logger.lifecycle("[Lattice] LifetimeSystem carve enabled")
+    }
+    if (pickupCarve != null) {
+        jvmArgs("-Dlattice.pickupCarved=1")
+        logger.lifecycle("[Lattice] PickupDelaySystem carve enabled")
     }
     // Multi-region / parallelism flags: accept via -Dlattice.* on the Gradle command line.
     // Gradle sets -D args as JVM properties on the build JVM; we read them here and forward
@@ -298,7 +303,7 @@ tasks.register("replayDiff") {
         }
 
         val vanilla = captureHashes("vanilla", emptyList())
-        val carved  = captureHashes("carved",  listOf("-PlatticeMoveCarve", "-PlatticeAgeCarve") + parallelArgs)
+        val carved  = captureHashes("carved",  listOf("-PlatticeMoveCarve", "-PlatticeAgeCarve", "-PlatticePickupCarve") + parallelArgs)
 
         check(vanilla.isNotEmpty()) {
             "[replayDiff] FAIL: vanilla run produced no hash output. " +
