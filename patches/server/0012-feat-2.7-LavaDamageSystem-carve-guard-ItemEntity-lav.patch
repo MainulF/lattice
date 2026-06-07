@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mainul Fahad <mfahad70@stuy.edu>
+Date: Sat, 6 Jun 2026 21:04:50 -0400
+Subject: [PATCH] =?UTF-8?q?feat:=20=C2=A72.7=20LavaDamageSystem=20carve=20?=
+ =?UTF-8?q?=E2=80=94=20guard=20ItemEntity=20lavaHurt()=20under=20HEALTH=5F?=
+ =?UTF-8?q?CARVED?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index 1d1b98643c889ad5ebe8b00b65ff3890b7489b0b..47dae43f1f722bbcef40fdddb59db3eeee5472e2 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -613,6 +613,13 @@ public abstract class Entity
+ 
+     public void lavaHurt() {
+         if (!this.fireImmune()) {
++            // Lattice §2.7: ECS owns lava-damage for ItemEntities when HEALTH_CARVED.
++            // lavaHurt() is normally called from applyEffectsFromBlocks(), which is suppressed
++            // by the !MOVEMENT_CARVED guard in ItemEntity.tick(). This guard handles the edge
++            // case where HEALTH_CARVED is set without MOVEMENT_CARVED (e.g. future configurations).
++            if (this instanceof net.minecraft.world.entity.item.ItemEntity && io.github.mainulf.lattice.LatticeServer.HEALTH_CARVED) {
++                return;
++            }
+             if (this.level() instanceof ServerLevel serverLevel
+                 && this.hurtServer(serverLevel, this.damageSources().lava(), 4.0F)
+                 && this.shouldPlayLavaHurtSound()
