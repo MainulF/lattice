@@ -64,6 +64,15 @@ public final class LatticeServer implements AutoCloseable {
     public static final boolean HEALTH_CARVED =
         System.getProperty("lattice.healthCarved") != null;
 
+    /**
+     * Singleton reference, set at construction and cleared at {@link #close()}.
+     * Used by {@link #stageBombDamage} which is called from the vanilla explosion patch
+     * on the GlobalTickThread (inside {@code vanillaTick.run()}, before
+     * {@code coordinator.tick()} fans out). Never call {@code stageBombDamage} from a
+     * region or scheduler pool thread — there is no synchronisation.
+     */
+    private static volatile LatticeServer INSTANCE;
+
     private final int numRegions;
     private final ComponentStore[] stores;
     private final PhaseScheduler[] schedulers;
@@ -144,6 +153,7 @@ public final class LatticeServer implements AutoCloseable {
                     HealthSystem.ACCESS, Phase.INPUT, 0);
             }
         }
+        INSTANCE = this;
     }
 
     // ── Tick ─────────────────────────────────────────────────────────────────
@@ -312,6 +322,26 @@ public final class LatticeServer implements AutoCloseable {
     }
 
     /**
+     * Stage explosion blast damage for a carved {@link net.minecraft.world.entity.item.ItemEntity}
+     * this tick (§2.8). Called from the vanilla {@code ServerExplosion} patch on the
+     * GlobalTickThread, inside {@code vanillaTick.run()}, before {@code coordinator.tick()}.
+     *
+     * <p>Accumulates damage additively (multiple overlapping explosions per tick each call
+     * {@code hurtServer} independently in vanilla — this mirrors that behaviour).
+     * {@link #syncFromMC} resets {@link BombDamage} to 0 each tick so stale values
+     * never carry over.
+     *
+     * <p><b>Thread safety:</b> only call from the GlobalTickThread. No synchronisation.
+     */
+    public static void stageBombDamage(long entityId, int amount) {
+        LatticeServer inst = INSTANCE;
+        if (!HEALTH_CARVED || inst == null) return;
+        int ri = inst.regionFor(entityId);
+        BombDamage prev = inst.stores[ri].get(entityId, BombDamage.class);
+        inst.stores[ri].set(entityId, new BombDamage(prev != null ? prev.amount() + amount : amount));
+    }
+
+    /**
      * Set the world seed for all region schedulers (§1.4).
      * Call before the first tick.
      */
@@ -332,6 +362,7 @@ public final class LatticeServer implements AutoCloseable {
     @Override
     public void close() {
         coordinator.close();
+        INSTANCE = null;
     }
 
     // ── Accessors ─────────────────────────────────────────────────────────────
@@ -449,12 +480,11 @@ public final class LatticeServer implements AutoCloseable {
             // when only HEALTH_CARVED is set, seed a NONE default here (overwritten if fluid).
             stores[ri].set(e.getId(), new FluidStatus(FluidStatus.NONE));
         }
-        // HealthSystem declares BombDamage as a read (§2.8 explosion damage). Seed BombDamage(0)
-        // on all carved items so the ChunkedView pre-filter includes every entity; the explosion
-        // subsystem overwrites this with the staged blast damage for items caught in a blast.
-        if (!stores[ri].has(e.getId(), BombDamage.class)) {
-            stores[ri].set(e.getId(), new BombDamage(0));
-        }
+        // HealthSystem declares BombDamage as a read (§2.8 explosion damage). Reset to 0 every
+        // tick (like FluidStatus, not seeded-once) so staged blast damage from the previous tick
+        // never carries over. The explosion subsystem overwrites this with a non-zero value for
+        // items caught in a blast; items not in a blast carry BombDamage(0), a no-op.
+        stores[ri].set(e.getId(), new BombDamage(0));
     }
 
     private static final java.lang.reflect.Field ITEM_HEALTH_FIELD;

@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mainul Fahad <mfahad70@stuy.edu>
+Date: Sun, 7 Jun 2026 17:24:48 -0400
+Subject: [PATCH] =?UTF-8?q?feat:=20=C2=A72.8=20explosion=20carve=20?=
+ =?UTF-8?q?=E2=80=94=20guard=20ItemEntity=20blast=20damage=20+=20BombDamag?=
+ =?UTF-8?q?e=20staging=20in=20ServerExplosion;=20fix=20oracle=20syncFromMC?=
+ =?UTF-8?q?/applyToMC=20guards=20to=20include=20HEALTH=5FCARVED?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index 9f4fc17867320ea22ffa59f89bb52288b018b1c7..2affe9b9b0f5067606d64d84166d2ba1a880137c 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1011,19 +1011,20 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         String latticeLimit = System.getProperty("lattice.tickLimit");
+         if (latticeLimit != null) {
+             net.minecraft.server.level.ServerLevel ow = this.overworld();
+-            // When movement is carved into MovementSystem, sync MC entity state into the ECS
+-            // store BEFORE lattice.tick() so the MOVEMENT-phase snapshot sees current positions.
++            // Sync MC entity state into ECS before the tick. HEALTH_CARVED is included because
++            // syncFromMC resets BombDamage(0) each tick (the explosion staging window).
+             if (io.github.mainulf.lattice.LatticeServer.MOVEMENT_CARVED
+                     || io.github.mainulf.lattice.LatticeServer.AGE_CARVED
+-                    || io.github.mainulf.lattice.LatticeServer.PICKUP_CARVED) {
++                    || io.github.mainulf.lattice.LatticeServer.PICKUP_CARVED
++                    || io.github.mainulf.lattice.LatticeServer.HEALTH_CARVED) {
+                 this.lattice.syncFromMC(ow.getAllEntities());
+             }
+             this.lattice.tick(() -> this.tickChildren(haveTime));
+-            // When carved: apply ECS-computed positions/velocities (and despawn signals) back
+-            // to MC entities before the remainder of ItemEntity.tick() runs.
++            // Apply ECS-computed values back to MC entities (positions, health, despawn signals).
+             if (io.github.mainulf.lattice.LatticeServer.MOVEMENT_CARVED
+                     || io.github.mainulf.lattice.LatticeServer.AGE_CARVED
+-                    || io.github.mainulf.lattice.LatticeServer.PICKUP_CARVED) {
++                    || io.github.mainulf.lattice.LatticeServer.PICKUP_CARVED
++                    || io.github.mainulf.lattice.LatticeServer.HEALTH_CARVED) {
+                 this.lattice.applyToMC(ow.getAllEntities());
+             }
+             // Headless servers don't drive entity ticking via the player-range system.
+diff --git a/net/minecraft/world/level/ServerExplosion.java b/net/minecraft/world/level/ServerExplosion.java
+index c128ce6363b08c2b16f12e68bc84dd685bc8f424..952c432b5ae8372a57c6f33e73799ce65d3df57f 100644
+--- a/net/minecraft/world/level/ServerExplosion.java
++++ b/net/minecraft/world/level/ServerExplosion.java
+@@ -187,7 +187,16 @@ public class ServerExplosion implements Explosion {
+                         float knockbackMultiplier = this.damageCalculator.getKnockbackMultiplier(entity);
+                         float exposure = !shouldDamageEntity && knockbackMultiplier == 0.0F ? 0.0F : getSeenPercent(this.center, entity);
+                         if (shouldDamageEntity) {
+-                            entity.hurtServer(this.level, this.damageSource, this.damageCalculator.getEntityDamageAmount(this, entity, exposure));
++                            float blastDamage = this.damageCalculator.getEntityDamageAmount(this, entity, exposure);
++                            // Lattice §2.8: ECS owns explosion damage for ItemEntities when HEALTH_CARVED.
++                            // Stage the blast damage so HealthSystem applies it this tick; guard hurtServer
++                            // to prevent vanilla from double-applying it.
++                            if (entity instanceof net.minecraft.world.entity.item.ItemEntity
++                                    && io.github.mainulf.lattice.LatticeServer.HEALTH_CARVED) {
++                                io.github.mainulf.lattice.LatticeServer.stageBombDamage(entity.getId(), (int) blastDamage);
++                            } else {
++                                entity.hurtServer(this.level, this.damageSource, blastDamage);
++                            }
+                         }
+ 
+                         double knockbackResistance = entity instanceof LivingEntity livingEntity
