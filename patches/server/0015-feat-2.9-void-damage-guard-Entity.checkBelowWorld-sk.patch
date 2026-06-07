@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mainul Fahad <mfahad70@stuy.edu>
+Date: Sun, 7 Jun 2026 18:55:33 -0400
+Subject: [PATCH] =?UTF-8?q?feat:=20=C2=A72.9=20void=20damage=20guard=20?=
+ =?UTF-8?q?=E2=80=94=20Entity.checkBelowWorld()=20skips=20ItemEntity=20whe?=
+ =?UTF-8?q?n=20HEALTH=5FCARVED?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index 47dae43f1f722bbcef40fdddb59db3eeee5472e2..0be5c62a1a0f619e47554010ca7620d1779eee9a 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -578,6 +578,12 @@ public abstract class Entity
+     }
+ 
+     public void checkBelowWorld() {
++        // Lattice §2.9: ECS owns void kill for ItemEntities when HEALTH_CARVED.
++        // applyToMC() checks the ECS position after MovementSystem and discards the entity then.
++        if (this instanceof net.minecraft.world.entity.item.ItemEntity
++                && io.github.mainulf.lattice.LatticeServer.HEALTH_CARVED) {
++            return;
++        }
+         if (this.getY() < this.level().getMinY() - 64) {
+             this.onBelowWorld();
+         }

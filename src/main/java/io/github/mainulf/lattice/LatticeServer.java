@@ -271,6 +271,14 @@ public final class LatticeServer implements AutoCloseable {
                             stores[ri].kill(id);
                         }
                     }
+                    // Void kill: item fell below the world (§2.9). Guard in Entity.checkBelowWorld()
+                    // prevents vanilla from discarding first; ECS position is authoritative here
+                    // (MovementSystem already ran). Uses pos.y() not e.getY() so the value is
+                    // consistent with what applyToMC wrote via setPos above.
+                    if (!item.isRemoved() && pos != null && pos.y() < item.level().getMinY() - 64) {
+                        item.discard();
+                        stores[ri].kill(id);
+                    }
                 }
                 // If LifetimeSystem staged Despawn, mirror the removal to MC and clean up ECS.
                 if (AGE_CARVED && stores[ri].has(id, Despawn.class)) {
