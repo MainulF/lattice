@@ -24,16 +24,17 @@ class HealthSystemTest {
 
     private static ComponentStore buildStore() {
         ComponentStore store = new ComponentStore();
-        // FluidStatus is a declared read — all entities must carry it so multi-core
-        // pre-filtering (ChunkedView) includes them. NONE = dry land (default case).
+        // FluidStatus and BombDamage are declared reads — all entities must carry them so
+        // multi-core pre-filtering (ChunkedView) includes them. NONE = dry land; BombDamage(0)
+        // = not caught in a blast (the host seeds both on every carved item; see HealthSystem).
         // Entity 1: on fire, damage tick (40 % 20 == 0) — must decrement health
-        store.spawn(1L, new FireTicks(40), new FluidStatus(FluidStatus.NONE), new ItemHealth(5));
+        store.spawn(1L, new FireTicks(40), new FluidStatus(FluidStatus.NONE), new ItemHealth(5), new BombDamage(0));
         // Entity 2: on fire, no damage tick (39 % 20 != 0) — health unchanged
-        store.spawn(2L, new FireTicks(39), new FluidStatus(FluidStatus.NONE), new ItemHealth(5));
+        store.spawn(2L, new FireTicks(39), new FluidStatus(FluidStatus.NONE), new ItemHealth(5), new BombDamage(0));
         // Entity 3: not on fire — health unchanged
-        store.spawn(3L, new FireTicks(0), new FluidStatus(FluidStatus.NONE), new ItemHealth(5));
+        store.spawn(3L, new FireTicks(0), new FluidStatus(FluidStatus.NONE), new ItemHealth(5), new BombDamage(0));
         // Entity 4: fire tick + in lava — lava damage (4 HP) takes priority over fire damage (§2.7)
-        store.spawn(4L, new FireTicks(40), new FluidStatus(FluidStatus.LAVA), new ItemHealth(5));
+        store.spawn(4L, new FireTicks(40), new FluidStatus(FluidStatus.LAVA), new ItemHealth(5), new BombDamage(0));
         return store;
     }
 
@@ -69,7 +70,7 @@ class HealthSystemTest {
     @Test
     void healthSystem_fireDamage_twoEvents() {
         ComponentStore store = new ComponentStore();
-        store.spawn(1L, new FireTicks(40), new FluidStatus(FluidStatus.NONE), new ItemHealth(5));
+        store.spawn(1L, new FireTicks(40), new FluidStatus(FluidStatus.NONE), new ItemHealth(5), new BombDamage(0));
 
         try (PhaseScheduler scheduler = new PhaseScheduler(store)) {
             scheduler.register("health", new HealthSystem(),
@@ -109,11 +110,11 @@ class HealthSystemTest {
     void healthSystem_lavaDamage_oneTick() {
         ComponentStore store = new ComponentStore();
         // Entity 1: in lava, full health — must lose 4 HP
-        store.spawn(1L, new FireTicks(0), new FluidStatus(FluidStatus.LAVA), new ItemHealth(5));
+        store.spawn(1L, new FireTicks(0), new FluidStatus(FluidStatus.LAVA), new ItemHealth(5), new BombDamage(0));
         // Entity 2: dry land, not on fire — health unchanged
-        store.spawn(2L, new FireTicks(0), new FluidStatus(FluidStatus.NONE), new ItemHealth(5));
+        store.spawn(2L, new FireTicks(0), new FluidStatus(FluidStatus.NONE), new ItemHealth(5), new BombDamage(0));
         // Entity 3: in lava with low health — health goes to -1 (destroyed in applyToMC)
-        store.spawn(3L, new FireTicks(0), new FluidStatus(FluidStatus.LAVA), new ItemHealth(3));
+        store.spawn(3L, new FireTicks(0), new FluidStatus(FluidStatus.LAVA), new ItemHealth(3), new BombDamage(0));
 
         try (PhaseScheduler scheduler = new PhaseScheduler(store)) {
             scheduler.register("health", new HealthSystem(), HealthSystem.ACCESS, Phase.INPUT, 0);
@@ -136,7 +137,7 @@ class HealthSystemTest {
     void healthSystem_lavaDamage_priorityOverFireDamage() {
         ComponentStore store = new ComponentStore();
         // Entity on fire at a %20 tick but also in lava — must take 4 HP (lava), not 1 HP (fire).
-        store.spawn(1L, new FireTicks(40), new FluidStatus(FluidStatus.LAVA), new ItemHealth(5));
+        store.spawn(1L, new FireTicks(40), new FluidStatus(FluidStatus.LAVA), new ItemHealth(5), new BombDamage(0));
 
         try (PhaseScheduler scheduler = new PhaseScheduler(store)) {
             scheduler.register("health", new HealthSystem(), HealthSystem.ACCESS, Phase.INPUT, 0);
@@ -147,6 +148,73 @@ class HealthSystemTest {
             "in lava + fire %20 tick: lava damage (4 HP) takes priority, health = 5-4 = 1");
     }
 
+    /**
+     * Explosion damage oracle (§2.8): an item caught in a blast loses {@code (int) blastDamage}
+     * HP, mirroring vanilla {@code ItemEntity.hurtServer(explosion, dmg)} → {@code health -= (int)dmg}.
+     *
+     * <p>Fail-first: without the explosion branch in {@link HealthSystem}, entity 1's health stays
+     * at 5 and entity 3's health stays at 2 — neither decrement assertion holds, which is exactly
+     * the behavioral signal that the carve is missing.
+     *
+     * <p>{@link BombDamage} is a declared read seeded on all carved items by the host, but the
+     * system's {@link View#get} call is null-guarded so it is also correct in pure-ECS tests that
+     * omit the component: entity 2 carries no {@link BombDamage} and is left untouched.
+     */
+    @Test
+    void healthSystem_bombDamage_oneTick() {
+        ComponentStore store = new ComponentStore();
+        // Entity 1: caught in a blast (6 HP) on dry land, not on fire — loses 6 HP → -1 (destroyed)
+        store.spawn(1L, new FireTicks(0), new FluidStatus(FluidStatus.NONE), new ItemHealth(5),
+            new BombDamage(6));
+        // Entity 2: no BombDamage component at all — health unchanged
+        store.spawn(2L, new FireTicks(0), new FluidStatus(FluidStatus.NONE), new ItemHealth(5));
+        // Entity 3: small blast (3 HP) — 5 - 3 = 2, survives
+        store.spawn(3L, new FireTicks(0), new FluidStatus(FluidStatus.NONE), new ItemHealth(5),
+            new BombDamage(3));
+        // Entity 4: BombDamage(0) — explicit no-op, health unchanged
+        store.spawn(4L, new FireTicks(0), new FluidStatus(FluidStatus.NONE), new ItemHealth(5),
+            new BombDamage(0));
+
+        try (PhaseScheduler scheduler = new PhaseScheduler(store)) {
+            scheduler.register("health", new HealthSystem(), HealthSystem.ACCESS, Phase.INPUT, 0);
+            scheduler.tick();
+        }
+
+        assertEquals(-1, store.get(1L, ItemHealth.class).value(),
+            "blast 6 HP: 5 - 6 = -1 (destroyed in applyToMC)");
+        assertEquals(5, store.get(2L, ItemHealth.class).value(),
+            "no BombDamage component: health unchanged");
+        assertEquals(2, store.get(3L, ItemHealth.class).value(),
+            "blast 3 HP: 5 - 3 = 2 (survives)");
+        assertEquals(5, store.get(4L, ItemHealth.class).value(),
+            "BombDamage(0): no-op, health unchanged");
+    }
+
+    /**
+     * Additive-damage oracle (§2.8): explosion damage stacks with lava/fire damage in the same
+     * tick, matching vanilla where each {@code hurtServer} call subtracts independently.
+     */
+    @Test
+    void healthSystem_bombDamage_stacksWithLavaAndFire() {
+        ComponentStore store = new ComponentStore();
+        // In lava (4 HP) AND caught in a blast (3 HP) → 10 - 4 - 3 = 3
+        store.spawn(1L, new FireTicks(0), new FluidStatus(FluidStatus.LAVA), new ItemHealth(10),
+            new BombDamage(3));
+        // On fire at a %20 tick (1 HP) AND caught in a blast (2 HP) → 10 - 1 - 2 = 7
+        store.spawn(2L, new FireTicks(40), new FluidStatus(FluidStatus.NONE), new ItemHealth(10),
+            new BombDamage(2));
+
+        try (PhaseScheduler scheduler = new PhaseScheduler(store)) {
+            scheduler.register("health", new HealthSystem(), HealthSystem.ACCESS, Phase.INPUT, 0);
+            scheduler.tick();
+        }
+
+        assertEquals(3, store.get(1L, ItemHealth.class).value(),
+            "lava (4) + blast (3): 10 - 4 - 3 = 3");
+        assertEquals(7, store.get(2L, ItemHealth.class).value(),
+            "fire (1) + blast (2): 10 - 1 - 2 = 7");
+    }
+
     /** Determinism oracle: fire-damage and lava-damage are hash-flat at 1, 2, and 4 scheduler cores. */
     @Test
     void healthSystem_hashFlatAcrossCoreCounts() {
@@ -154,11 +222,19 @@ class HealthSystemTest {
             @Override
             public ComponentStore buildStore() {
                 ComponentStore store = new ComponentStore();
-                // Mix of fire damage, lava damage, and no-damage entities
-                store.spawn(1L, new FireTicks(40), new FluidStatus(FluidStatus.NONE), new ItemHealth(5));
-                store.spawn(2L, new FireTicks(0),  new FluidStatus(FluidStatus.LAVA), new ItemHealth(5));
-                store.spawn(3L, new FireTicks(39), new FluidStatus(FluidStatus.NONE), new ItemHealth(5));
-                store.spawn(4L, new FireTicks(40), new FluidStatus(FluidStatus.LAVA), new ItemHealth(5));
+                // Mix of fire damage, lava damage, explosion damage, and no-damage entities.
+                // All carry BombDamage (declared read, seeded on all items) so the ChunkedView
+                // pre-filter includes them identically at every core count.
+                store.spawn(1L, new FireTicks(40), new FluidStatus(FluidStatus.NONE), new ItemHealth(5), new BombDamage(0));
+                store.spawn(2L, new FireTicks(0),  new FluidStatus(FluidStatus.LAVA), new ItemHealth(5), new BombDamage(0));
+                store.spawn(3L, new FireTicks(39), new FluidStatus(FluidStatus.NONE), new ItemHealth(5), new BombDamage(0));
+                store.spawn(4L, new FireTicks(40), new FluidStatus(FluidStatus.LAVA), new ItemHealth(5), new BombDamage(0));
+                // Entity 5: caught in a blast every tick (§2.8) — explosion damage must be hash-flat too
+                store.spawn(5L, new FireTicks(0),  new FluidStatus(FluidStatus.NONE), new ItemHealth(100),
+                    new BombDamage(2));
+                // Entity 6: lava + blast each tick — additive damage must be hash-flat
+                store.spawn(6L, new FireTicks(0),  new FluidStatus(FluidStatus.LAVA), new ItemHealth(100),
+                    new BombDamage(3));
                 return store;
             }
 

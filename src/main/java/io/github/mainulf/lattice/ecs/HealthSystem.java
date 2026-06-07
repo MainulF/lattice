@@ -12,10 +12,23 @@ package io.github.mainulf.lattice.ecs;
  *       this system provides the equivalent damage.</li>
  *   <li><b>Fire damage (§2.6, 1 HP every 20 ticks):</b> when {@code FireTicks > 0 && FireTicks % 20 == 0}
  *       and the entity is NOT in lava. Mirrors vanilla {@code Entity.baseTick()} fire-damage check.</li>
+ *   <li><b>Explosion damage (§2.8, {@code (int) blastDamage} HP):</b> when an optional
+ *       {@link BombDamage} component is present. Mirrors vanilla
+ *       {@code ItemEntity.hurtServer(explosion, dmg)} → {@code health -= (int) dmg}. Applied
+ *       <i>additively</i> on top of lava/fire damage in the same tick, matching vanilla where
+ *       each {@code hurtServer} call subtracts independently.</li>
  * </ul>
  *
- * <p>Lava takes priority: an entity in lava takes 4 HP regardless of fire-tick state (vanilla
- * never applies the fire-damage branch while in lava).</p>
+ * <p>Lava takes priority over fire: an entity in lava takes 4 HP regardless of fire-tick state
+ * (vanilla never applies the fire-damage branch while in lava). Explosion damage is independent
+ * of the fluid/fire branch and stacks with whichever of the two applies.</p>
+ *
+ * <p>{@link BombDamage} is a declared read in {@link #ACCESS}, synced from MC and never written
+ * by an ECS system — exactly like {@link FluidStatus}. Because the {@code ChunkedView} pre-filter
+ * requires every declared read to be present on every processed entity, the host seeds
+ * {@code BombDamage(0)} on all carved items (see {@code LatticeServer.seedHealthOnce}); items not
+ * caught in a blast carry {@code BombDamage(0)}, a no-op. The {@link View#get} call is still
+ * null-guarded so the system is also correct in pure-ECS tests that omit the component.</p>
  *
  * <p>Registered at {@link Phase#INPUT} (priority 0), running before {@link Phase#AI}
  * where {@link FireSystem} decrements fire ticks. No intra-phase conflict (§3.4).</p>
@@ -26,6 +39,7 @@ public final class HealthSystem implements LatticeSystem {
     public static final Access ACCESS = Access.builder()
         .reads(FireTicks.class)
         .reads(FluidStatus.class)
+        .reads(BombDamage.class)
         .reads(ItemHealth.class)
         .writes(ItemHealth.class)
         .build();
@@ -33,17 +47,29 @@ public final class HealthSystem implements LatticeSystem {
     @Override
     public void run(View view, Commit commit) {
         for (long id : view.query(FireTicks.class, ItemHealth.class)) {
+            int damage = 0;
+
+            // Fluid/fire damage: lava takes priority over fire (vanilla skips the fire-damage
+            // branch while in lava).
             FluidStatus fs = view.get(id, FluidStatus.class);
             if (fs != null && fs.kind() == FluidStatus.LAVA) {
                 // Lava damage: 4 HP per tick (§2.7, mirrors vanilla lavaHurt()).
-                ItemHealth h = view.get(id, ItemHealth.class);
-                commit.set(id, new ItemHealth(h.value() - 4));
+                damage += 4;
             } else {
                 // Fire damage: 1 HP every 20 ticks (§2.6, mirrors vanilla baseTick fire check).
                 FireTicks ft = view.get(id, FireTicks.class);
-                if (ft.value() <= 0 || ft.value() % 20 != 0) continue;
+                if (ft.value() > 0 && ft.value() % 20 == 0) damage += 1;
+            }
+
+            // Explosion damage: additive on top of lava/fire (§2.8, mirrors a separate
+            // hurtServer(explosion, dmg) call → health -= (int) dmg). Declared read, seeded as
+            // BombDamage(0) on all carved items; null-guarded for pure-ECS tests that omit it.
+            BombDamage bomb = view.get(id, BombDamage.class);
+            if (bomb != null) damage += bomb.amount();
+
+            if (damage > 0) {
                 ItemHealth h = view.get(id, ItemHealth.class);
-                commit.set(id, new ItemHealth(h.value() - 1));
+                commit.set(id, new ItemHealth(h.value() - damage));
             }
         }
     }

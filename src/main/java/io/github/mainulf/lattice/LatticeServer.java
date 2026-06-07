@@ -427,7 +427,8 @@ public final class LatticeServer implements AutoCloseable {
     /**
      * Seed {@link ItemHealth} from the MC ItemEntity's private {@code health} field,
      * but only on the first sync. After the first tick {@link HealthSystem} owns it.
-     * Also seeds {@link FluidStatus} for HealthSystem's declared-read pre-filter requirement.
+     * Also seeds {@link FluidStatus} and {@link BombDamage} for HealthSystem's declared-read
+     * pre-filter requirement.
      */
     private void seedHealthOnce(Entity e) {
         if (!HEALTH_CARVED) return;
@@ -447,6 +448,12 @@ public final class LatticeServer implements AutoCloseable {
             // FluidStatus is synced per-tick by syncFluidStatus when MOVEMENT_CARVED;
             // when only HEALTH_CARVED is set, seed a NONE default here (overwritten if fluid).
             stores[ri].set(e.getId(), new FluidStatus(FluidStatus.NONE));
+        }
+        // HealthSystem declares BombDamage as a read (§2.8 explosion damage). Seed BombDamage(0)
+        // on all carved items so the ChunkedView pre-filter includes every entity; the explosion
+        // subsystem overwrites this with the staged blast damage for items caught in a blast.
+        if (!stores[ri].has(e.getId(), BombDamage.class)) {
+            stores[ri].set(e.getId(), new BombDamage(0));
         }
     }
 
