@@ -220,6 +220,7 @@ public final class LatticeServer implements AutoCloseable {
                 seedPickupDelayOnce(e);
                 seedFireTicksOnce(e);
                 seedHealthOnce(e);
+                syncCactusContact(e);
             }
         } else {
             for (Entity e : entities) {
@@ -424,6 +425,24 @@ public final class LatticeServer implements AutoCloseable {
     }
 
     /**
+     * Sync {@link CactusContact} from the block snapshot (§2.9). Checks the block at the
+     * entity's floor position; sets {@code CactusContact(true)} if it is a cactus block.
+     * Called after {@link #seedHealthOnce} (which seeds {@code CactusContact(false)}) so the
+     * reset-then-override ordering is correct. Only called when {@link #HEALTH_CARVED}.
+     */
+    private void syncCactusContact(Entity e) {
+        if (!HEALTH_CARVED) return;
+        if (!(e instanceof ItemEntity)) return;
+        int ri = regionFor(e.getId());
+        int bx = Mth.floor(e.getX());
+        int by = Mth.floor(e.getY());
+        int bz = Mth.floor(e.getZ());
+        if (blockSnapshots[ri].getBlockState(bx, by, bz).is(net.minecraft.world.level.block.Blocks.CACTUS)) {
+            stores[ri].set(e.getId(), new CactusContact(true));
+        }
+    }
+
+    /**
      * Seed {@link PickupDelay} from the MC entity's private {@code pickupDelay} field,
      * but only on the first sync (when {@code PickupDelay} is not yet in the store).
      * After the first tick {@link PickupDelaySystem} owns the countdown.
@@ -481,10 +500,11 @@ public final class LatticeServer implements AutoCloseable {
             stores[ri].set(e.getId(), new FluidStatus(FluidStatus.NONE));
         }
         // HealthSystem declares BombDamage as a read (§2.8 explosion damage). Reset to 0 every
-        // tick (like FluidStatus, not seeded-once) so staged blast damage from the previous tick
-        // never carries over. The explosion subsystem overwrites this with a non-zero value for
-        // items caught in a blast; items not in a blast carry BombDamage(0), a no-op.
+        // tick so staged blast damage from the previous tick never carries over.
         stores[ri].set(e.getId(), new BombDamage(0));
+        // HealthSystem declares CactusContact as a read (§2.9 cactus damage). Reset to false
+        // every tick; syncCactusContact() overrides with true for entities inside a cactus block.
+        stores[ri].set(e.getId(), new CactusContact(false));
     }
 
     private static final java.lang.reflect.Field ITEM_HEALTH_FIELD;

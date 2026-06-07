@@ -40,6 +40,7 @@ public final class HealthSystem implements LatticeSystem {
         .reads(FireTicks.class)
         .reads(FluidStatus.class)
         .reads(BombDamage.class)
+        .reads(CactusContact.class)
         .reads(ItemHealth.class)
         .writes(ItemHealth.class)
         .build();
@@ -61,11 +62,16 @@ public final class HealthSystem implements LatticeSystem {
                 if (ft.value() > 0 && ft.value() % 20 == 0) damage += 1;
             }
 
-            // Explosion damage: additive on top of lava/fire (§2.8, mirrors a separate
-            // hurtServer(explosion, dmg) call → health -= (int) dmg). Declared read, seeded as
-            // BombDamage(0) on all carved items; null-guarded for pure-ECS tests that omit it.
+            // Explosion damage: additive on top of lava/fire (§2.8).
             BombDamage bomb = view.get(id, BombDamage.class);
             if (bomb != null) damage += bomb.amount();
+
+            // Cactus damage: 1 HP when inside a cactus block (§2.9, mirrors
+            // CactusBlock.entityInside() → hurtServer(cactus, 1.0F)). Independent of
+            // lava/fire/explosion — stacks additively. Declared read, seeded as
+            // CactusContact(false) on all carved items; null-guarded for pure-ECS tests.
+            CactusContact cactus = view.get(id, CactusContact.class);
+            if (cactus != null && cactus.value()) damage += 1;
 
             if (damage > 0) {
                 ItemHealth h = view.get(id, ItemHealth.class);
