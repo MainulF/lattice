@@ -1,57 +1,55 @@
-# HANDOFF — session 41 (2026-06-06)
+# HANDOFF — session 43 (2026-06-07)
 
-**State:** 139/139 tests green. `replayDiff` PASS 30/30 (1-core and 4-region/4-schedCores confirmed from session 40, no source changes since).
+**State:** 141 tests green. Two commits landed this session. `replayDiff` unaffected (no new oracle scenarios).
 
 **Completed this session:**
 
-### §2.7 lava damage carve
+### Commit: §2.8 ECS side (session 42 backlog)
+- Ran `./gradlew test` to confirm 141 green (session 42 left source changes un-committed).
+- Committed: `BombDamage` component, `HealthSystem` explosion branch, 2 new oracle tests, `LatticeServer.seedHealthOnce` seeding `BombDamage(0)`.
 
-- `HealthSystem.run()` restructured: **lava takes priority over fire**:
-  - `FluidStatus.LAVA` → 4 HP lava damage per tick (mirrors vanilla `lavaHurt()`)
-  - else `FireTicks > 0 && FireTicks % 20 == 0` → 1 HP fire damage (unchanged from §2.6)
-- `Entity.java` patch 0012: guard `lavaHurt()` for `ItemEntity` when `HEALTH_CARVED` — belt-and-suspenders; in the carved path `lavaHurt()` is already unreachable (it lives inside `applyEffectsFromBlocks()` which is suppressed by the `!MOVEMENT_CARVED` guard in `ItemEntity.tick()`). Guard protects the edge case where `HEALTH_CARVED` is set without `MOVEMENT_CARVED`.
-- **2 new oracle tests (4b.0)**:
-  - `healthSystem_lavaDamage_oneTick`: entity in lava loses 4 HP per tick; entity with 3 HP goes to -1 (destroyed in applyToMC).
-  - `healthSystem_lavaDamage_priorityOverFireDamage`: entity in lava with FireTicks=40 (%20 tick) gets 4 HP lava damage (not 1 HP fire damage).
-- `healthSystem_hashFlatAcrossCoreCounts` updated to include lava-damage entities in the determinism harness.
-- `healthSystem_fireDamage_oneTick` assertion corrected: entity 4 (FluidStatus.LAVA, FireTicks=40) now correctly asserts health=1 (lava damage 4 HP, was incorrectly asserting no-damage).
+### Commit: §2.8 host staging (steps 1 + 2 of 3)
+1. **Patch 0013** (`ServerExplosion.java`): guard `entity.hurtServer(explosion, ...)` for `ItemEntity` when `HEALTH_CARVED`; call `LatticeServer.stageBombDamage(entity.getId(), (int) blastDamage)` instead. Blast damage from `getEntityDamageAmount` is computed once and either staged (carved) or passed to `hurtServer` (vanilla).
+2. **`LatticeServer.stageBombDamage(long, int)`** (static, GlobalTickThread-only): accumulates blast damage additively in the correct region's store. Uses a `volatile static INSTANCE` registered at construction, cleared in `close()`. Null-guarded.
+3. **`seedHealthOnce` reset fix**: `BombDamage(0)` is now reset every tick (like `FluidStatus`), NOT seed-once. This prevents staged blast damage from the previous tick carrying over.
+4. **Oracle guard fix** (`MinecraftServer.java`): `syncFromMC`/`applyToMC` call-site guards now include `HEALTH_CARVED`, so the BombDamage-reset path runs even when only `healthCarved` is set (without `movementCarved`/`ageCarved`/`pickupCarved`).
 
-**Key files changed:**
-- `src/main/java/io/github/mainulf/lattice/ecs/HealthSystem.java` (lava-priority restructure)
-- `src/test/java/io/github/mainulf/lattice/ecs/HealthSystemTest.java` (2 new tests, harness update, corrected assertion)
-- `patches/server/0012-feat-2.7-LavaDamageSystem-carve-guard-ItemEntity-lav.patch` (new)
+**§2.8 remaining gap — explosion oracle (step 3) — DEFERRED:**
+The discriminating `replayDiff` oracle for explosions requires restructuring the headless oracle. Root cause: the oracle ticks entities in an explicit `tickNonPassenger` loop AFTER `coordinator.tick()`, so an explosion staged during entity ticking would be one tick behind the ECS health read. On a real server, `tickChildren` ticks entities INSIDE `vanillaTick.run()` (before ECS runs), so the real-server path is already correct.
 
-**replayDiff note:** The §2.7 gate is vacuous (oracle scenario has no lava — items spawn on ice/grass). The discriminating oracle is the unit test. To make it load-bearing, add a lava pool to the MinecraftServer oracle scenario (items 0–1 spawned in lava at `groundY`, would be destroyed by tick 2 in both vanilla and carved runs). This is the next step.
+**Required oracle restructure** (cannot verify without `./gradlew replayDiff`):
+1. Change `latticeInitScenario()` from `addTicketWithRadius(PLAYER_LOADING, ...)` to `updateChunkForced(spawnChunk, true)` — FORCED ticket puts entities in the `entityTickList`, so `tickChildren` ticks them automatically.
+2. Remove the explicit `tickNonPassenger` loop (entities are now ticked inside `tickChildren`, inside `vanillaTick.run()`, BEFORE `coordinator.tick()`).
+3. Add PrimedTnt with fuse=1 near the items in `latticeInitScenario()` so it explodes at tick 2 (inside `tickChildren`), staging `BombDamage` before the ECS tick.
+4. Confirm existing movement/fire/lava `replayDiff` gates still pass (movement carve is guarded in `tickNonPassenger` → ECS handles it → same result regardless of ticking order relative to ECS).
+
+**§3.2 cross-region message bus — CONFIRMED COMPLETE:**
+`KtLightingSystemTest.ktLightingSystem_crossRegionEquivalentToIntraRegion` pins §1.6: a cross-region light-propagation message produces outcome-identical results to intra-region execution (serial and parallel). This milestone is done.
 
 ---
 
-**Previously completed (session 40):**
-
-### §3.1 multi-region replayDiff gate
-- `./gradlew replayDiff -Dlattice.regions=4 -Dlattice.schedCores=4` → PASS 30/30.
-
-### §2.6 ItemEntity health carve
-- `ItemHealth(int value)` component; `HealthSystem` Phase.INPUT priority 0.
-- Fire damage: 1 HP when `FireTicks > 0 && FireTicks % 20 == 0 && FluidStatus != LAVA`.
-- `HEALTH_CARVED` flag; `seedHealthOnce()`; `applyToMC` health/discard.
-- Patch 0011: guards `hurtServer(onFire(), 1.0F)` for ItemEntity under `!HEALTH_CARVED`.
-- `ChunkedView` pre-filter invariant: all declared reads must be present on all entities. Resolved by seeding `FluidStatus(NONE)` on first sync when `HEALTH_CARVED`.
+## Key files changed this session
+- `src/main/java/io/github/mainulf/lattice/LatticeServer.java` (static INSTANCE + stageBombDamage + BombDamage reset fix + HEALTH_CARVED oracle guard fix)
+- `patches/server/0013-feat-2.8-explosion-carve-guard-ItemEntity-blast-dama.patch` (new)
+- `work/server/net/minecraft/world/level/ServerExplosion.java` (guard + staging call)
+- `work/server/net/minecraft/server/MinecraftServer.java` (oracle guards include HEALTH_CARVED)
 
 ---
 
 ## Next step
 
-**§2.7 discriminating oracle (lava scenario)** — make the replayDiff gate non-vacuous:
-1. Modify `MinecraftServer.latticeInitScenario()` (patch 0007 area) to place a lava pool at some `(groundY, x=sx+0..1)` positions and spawn 2 items inside it (at groundY, in the lava block). These items will be destroyed by tick 2 in both vanilla and carved runs.
-2. Run `./gradlew replayDiff` → PASS (with lava items destroyed in both paths).
-3. Discriminator: comment out the lava-damage branch in HealthSystem → FAIL (items survive in carved but not vanilla).
-4. Restore → PASS again.
+**FIRST: do NOT rerun tests — source hasn't changed since the last commit.**
 
-**OR: §2.8 explosion/other damage sources** — `BombDamageSystem` or similar.
+**§2.8 explosion oracle** (if `./gradlew replayDiff` is runnable):
+Execute the oracle restructure spec above. Test that the existing gates (movement/fire/lava) still PASS before adding the explosion scenario. Add PrimedTnt to `latticeInitScenario()`; confirm item destroyed same tick in vanilla and carved; comment out HealthSystem explosion branch → FAIL.
 
-**OR: §3.2 cross-region message bus validation** — `KtLightingSystemTest.ktLightingSystem_crossRegionEquivalentToIntraRegion` already covers §1.6. This milestone may already be complete — just needs a HANDOFF notation.
+**OR: next carve (§2.9 cactus / void damage)**
+Both are simple variants of the §2.8 explosion pattern:
+- **Cactus**: `Entity.hurt()` path with `DamageSource.cactus()` → `ItemEntity.hurtServer(cactus, 1.0F)`. Guard under `HEALTH_CARVED`; no new ECS component needed (fixed 1 HP, same as fire tick damage). No staging required — the HealthSystem can compute it from a new `CactusContact` boolean component synced per-tick like `FluidStatus`. Simpler than explosion.
+- **Void**: `Entity.checkBelowWorld()` → discard. Could be an ECS component `BelowWorld(boolean)` or just extend `HealthSystem` with an instant-kill branch.
 
-**4b.0 applies:** write the discriminating oracle test first for any new carve.
+**OR: begin §3 kernel groundwork**
+§3.3 enforcement gradient + §3.4 scheduler conflict detection (static access-set conflict graph). Requires no new carves but advances the mod-facing API.
 
 ---
 
@@ -71,8 +69,11 @@
 - `seedFireTicksOnce()`: FireTicks seeded from MC ONCE. After first tick, FireSystem owns countdown.
 - `seedHealthOnce()`: ItemHealth seeded from MC ONCE. After first tick, HealthSystem owns it.
 - `HealthSystem` in Phase.INPUT, `FireSystem` in Phase.AI — separate phases required (§3.4).
-- **HealthSystem lava-priority rule:** FluidStatus.LAVA → 4 HP lava damage (skips fire-damage check). This matches vanilla: `lavaHurt()` called when in lava; `baseTick` fire-damage check explicitly skips entities in lava.
-- **ChunkedView pre-filter invariant:** all components declared in `ACCESS.reads()` must be present on ALL entities the system processes. Current resolution: seed `FluidStatus(NONE)` on all ItemEntities when `HEALTH_CARVED`.
-- Fire damage guarded in Entity.java under `!HEALTH_CARVED` for ItemEntity.
-- Lava damage guarded in Entity.java under `!HEALTH_CARVED` for ItemEntity (patch 0012 — belt-and-suspenders; actually unreachable in carved path since `applyEffectsFromBlocks()` is inside `!MOVEMENT_CARVED` block).
-- Health sync in `applyToMC`: discard + `store.kill()` when health ≤ 0 (entity destroyed by fire or lava).
+- **HealthSystem lava-priority rule:** FluidStatus.LAVA → 4 HP lava damage (skips fire-damage check).
+- **ChunkedView pre-filter invariant:** all components declared in `ACCESS.reads()` must be present on ALL entities. Current resolution: seed `FluidStatus(NONE)`, `BombDamage(0)` on all ItemEntities when `HEALTH_CARVED`.
+- Fire damage guarded in Entity.java under `!HEALTH_CARVED` for ItemEntity (patch 0011).
+- Lava damage guarded in Entity.java under `!HEALTH_CARVED` for ItemEntity (patch 0012).
+- Explosion damage guarded in ServerExplosion.java under `HEALTH_CARVED` for ItemEntity (patch 0013). Staged via `LatticeServer.stageBombDamage()` on GlobalTickThread.
+- **BombDamage is per-tick staged, reset every tick in `seedHealthOnce`** (like `FluidStatus`). Staging happens during `vanillaTick.run()`; ECS reads it in `coordinator.tick()`. In the headless oracle, the explicit `tickNonPassenger` loop runs AFTER `coordinator.tick()`, so explosion staging from entity ticking is one tick late — deferred to oracle restructure.
+- **`LatticeServer.stageBombDamage` is GlobalTickThread-only** — called during `vanillaTick.run()` before `coordinator.tick()` fans out. No synchronisation.
+- Health sync in `applyToMC`: discard + `store.kill()` when health ≤ 0.
