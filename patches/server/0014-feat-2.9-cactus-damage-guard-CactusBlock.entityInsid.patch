@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mainul Fahad <mfahad70@stuy.edu>
+Date: Sun, 7 Jun 2026 18:41:12 -0400
+Subject: [PATCH] =?UTF-8?q?feat:=20=C2=A72.9=20cactus=20damage=20guard=20?=
+ =?UTF-8?q?=E2=80=94=20CactusBlock.entityInside()=20skips=20ItemEntity=20w?=
+ =?UTF-8?q?hen=20HEALTH=5FCARVED?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+
+diff --git a/net/minecraft/world/level/block/CactusBlock.java b/net/minecraft/world/level/block/CactusBlock.java
+index 37839337fda1e3ac4aec2d34b52be47101f13836..818f1a301538b1b77b3925e1fd5617d977afa652 100644
+--- a/net/minecraft/world/level/block/CactusBlock.java
++++ b/net/minecraft/world/level/block/CactusBlock.java
+@@ -131,6 +131,14 @@ public class CactusBlock extends Block {
+         final InsideBlockEffectApplier effectApplier,
+         final boolean isPrecise
+     ) {
++        // Lattice §2.9: ECS owns cactus damage for ItemEntities when HEALTH_CARVED.
++        // CactusContact is detected via block snapshot in LatticeServer.syncCactusContact()
++        // and applied by HealthSystem. Bypassing here prevents double-damage and vanilla's
++        // premature discard when health reaches 0 during vanillaTick.run().
++        if (entity instanceof net.minecraft.world.entity.item.ItemEntity
++                && io.github.mainulf.lattice.LatticeServer.HEALTH_CARVED) {
++            return;
++        }
+         entity.hurt(level.damageSources().cactus(), 1.0F);
+     }
+ 
