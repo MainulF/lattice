@@ -1,35 +1,53 @@
-# HANDOFF — session 44 (2026-06-07)
+# HANDOFF — session 45 (2026-06-09)
 
-**State:** 143 tests green. Three commits landed this session. `replayDiff` unaffected (existing gates still pass).
+**State:** 143 tests green. §2.9 cactus replayDiff oracle COMPLETE — PASS 30/30 at 1-core AND 4-regions/4-schedCores, negative discrimination verified (FAILs at exactly tick 6 with the HealthSystem cactus branch disabled). One commit landed: `4ee805a`.
 
 **Completed this session:**
 
-### §2.9 cactus damage carve (ECS side)
-- New `CactusContact(boolean)` component in `ecs/` package.
-- `HealthSystem` cactus branch: +1 HP when `CactusContact.value() == true`. Declared as `reads(CactusContact.class)` in ACCESS.
-- `LatticeServer.seedHealthOnce()` resets `CactusContact(false)` every tick (like `BombDamage`, not seed-once).
-- New `LatticeServer.syncCactusContact(Entity e)`: detects cactus at entity floor position via `blockSnapshots[ri].getBlockState(bx, by, bz).is(Blocks.CACTUS)`. No staging required — position-based sync like `FluidStatus`. Called in `syncFromMC` entity loop after `seedHealthOnce`.
-- All existing `HealthSystemTest` entity spawns updated with `CactusContact(false)`.
-- Two new oracle tests: `healthSystem_cactusDamage_oneTick`, `healthSystem_cactusDamage_stacksWithFireAndLava`.
-- Determinism hash-flat test updated with entity 7 (in cactus every tick).
-- **Patch 0014** (`CactusBlock.java`): `entityInside()` returns early for `ItemEntity` when `HEALTH_CARVED`, preventing double-damage. (When `MOVEMENT_CARVED` is set, `applyEffectsFromBlocks()` is already skipped in `ItemEntity.tick()`, so this guard matters for `HEALTH_CARVED`-only configurations.)
+### §2.9 cactus replayDiff oracle (HANDOFF 44 Option 1) — with a semantics fix
 
-### §2.9 void damage carve
-- **Patch 0015** (`Entity.java`): `checkBelowWorld()` returns early for `ItemEntity` when `HEALTH_CARVED`. Prevents vanilla from discarding the entity during `vanillaTick.run()` before ECS has a chance to run.
-- `LatticeServer.applyToMC`: after writing ECS health, void kill check: `!item.isRemoved() && pos != null && pos.y() < item.level().getMinY() - 64` → `item.discard()` + `stores[ri].kill(id)`. Uses ECS position (post-MovementSystem) for consistency with what `setPos` wrote. `!item.isRemoved()` prevents double-discard when health-kill already fired.
-- No new ECS component: void is instant death, not HP drain — handled directly in `applyToMC`.
+The HANDOFF-44 plan (item spawned *inside* the cactus block, floor(pos)-based contact) was
+wrong in two ways, discovered via a tick-2 hash divergence and a new `hashVerbose` diagnostic:
 
----
+1. **Vanilla items overlapping a collision shape take NO block effects.** An item inside the
+   cactus shape gets `noPhysics=true` (`ItemEntity.tick` noCollision check), and
+   `Entity.isAffectedByBlocks() = !isRemoved() && !noPhysics` suppresses `entityInside`
+   entirely. The vanilla item never died — it was shoved out by `moveTowardsClosestSpace`
+   and fell through the world with noPhysics.
+2. **Vanilla cactus contact is AABB-based, not floor(pos)-based.** `Entity.checkInsideBlocks`
+   fires `entityInside` for every block pos the entity's AABB (deflated 1e-5) intersects;
+   `CactusBlock` does not override `getEntityInsideCollisionShape` (default `Shapes.block()`),
+   so plain block-pos intersection is the test. The classic "item dies next to a cactus"
+   works because the cactus collision shape is inset 1px from the block bounds — the
+   neighbor item's box pokes into the *block* without touching the *shape*.
+
+Fixes landed:
+- **`LatticeServer.syncCactusContact` rewritten**: enumerates blocks intersecting
+  `e.getBoundingBox().deflate(1.0E-5F)` (y-outer/x/z loop order), contact if any is CACTUS.
+  Mirrors vanilla semantics exactly. Javadoc documents both failure modes above.
+- **Oracle scenario (patch 0016, `MinecraftServer.latticeInitScenario`)**: sand at
+  `(floor(sx)+12, groundY-1, floor(sz)+3)`, cactus at groundY above it (z+3 keeps it out of
+  the sliding ice items' lane at z+0 — they travel ~17 blocks in +x). Item spawns at
+  `(cactusX - 0.09375, groundY, cactusZ + 0.5)`, vel (0,0,0): box pokes 0.03125 into the
+  cactus block, clear of the 1px-inset shape. Stationary in both runs (vanilla setPos
+  threshold == ECS movSq threshold), 1 HP/tick, health 5 → both runs discard at tick 6.
+- **`VanillaStateHasher` diagnostic mode**: `-Dlattice.hashVerbose=true` prints per-entity
+  `[LatticeV] id/pos/vel` raw-bit lines (ignored by the replayDiff comparator); forwarded
+  through `replayDiff` and `runServer` in build.gradle.kts. Use this FIRST next time a
+  replayDiff mismatch appears — it localised this bug in one run.
+
+### Gates run this session
+- `./gradlew replayDiff` — PASS 30/30 (1-core)
+- `./gradlew replayDiff -Dlattice.regions=4 -Dlattice.schedCores=4` — PASS 30/30
+- Negative: cactus branch disabled → MISMATCH at exactly line/tick 6 (death tick) → restored
+- `./gradlew test` — 143 green
 
 ## Key files changed this session
-- `src/main/java/io/github/mainulf/lattice/ecs/CactusContact.java` (new)
-- `src/main/java/io/github/mainulf/lattice/ecs/HealthSystem.java` (CactusContact read + branch)
-- `src/test/java/io/github/mainulf/lattice/ecs/HealthSystemTest.java` (2 new tests, all spawns updated)
-- `src/main/java/io/github/mainulf/lattice/LatticeServer.java` (syncCactusContact, seedHealthOnce reset, applyToMC void kill)
-- `patches/server/0014-feat-2.9-cactus-damage-guard-CactusBlock.entityInsid.patch` (new)
-- `patches/server/0015-feat-2.9-void-damage-guard-Entity.checkBelowWorld-sk.patch` (new)
-- `work/server/net/minecraft/world/level/block/CactusBlock.java` (guard)
-- `work/server/net/minecraft/world/entity/Entity.java` (checkBelowWorld guard)
+- `src/main/java/io/github/mainulf/lattice/LatticeServer.java` (syncCactusContact AABB rewrite)
+- `src/main/java/io/github/mainulf/lattice/VanillaStateHasher.java` (hashVerbose)
+- `build.gradle.kts` (hashVerbose forwarding in runServer + replayDiff)
+- `patches/server/0016-feat-2.9-cactus-oracle-scenario-item-rests-beside-ca.patch` (new)
+- `work/server/net/minecraft/server/MinecraftServer.java` (scenario, committed in work/server)
 
 ---
 
@@ -37,24 +55,22 @@
 
 **FIRST: do NOT rerun tests — source hasn't changed since the last commit.**
 
-**Option 1: §2.9 cactus replayDiff oracle**
-The snapshot approach avoids the §2.8 timing issue entirely. To add a cactus scenario to `latticeInitScenario()`:
-- Place sand at `(floor(sx)+12, groundY-1, floor(sz))`, cactus at `(floor(sx)+12, groundY, floor(sz))`.
-- Spawn item at `(floor(sx)+12 + 0.5, groundY, floor(sz) + 0.5)` — entity inside the cactus block.
-- In vanilla: `tickNonPassenger` → `applyEffectsFromBlocks()` → `entityInside()` → 1 HP/tick.
-- In carved: `syncCactusContact` detects cactus → `HealthSystem` applies 1 HP. Guard prevents double.
-- The item will move (gravity/noPhysics) so it may only take damage on the first tick before leaving the block. That's fine — the discriminating signal is the health/position hash diverging when HealthSystem cactus branch is commented out.
-- Run `./gradlew replayDiff` to verify PASS, then comment out cactus branch → must FAIL.
-
-**Option 2: §2.8 explosion oracle restructure (from HANDOFF 43)**
-Required steps (still unresolved from session 43):
-1. Change `latticeInitScenario()` from `PLAYER_LOADING` to `updateChunkForced(spawnChunk, true)` — FORCED ticket adds entities to `entityTickList` so `tickChildren` ticks them automatically.
+**Option 1: §2.8 explosion oracle restructure (from HANDOFF 43, still open)**
+1. Change `latticeInitScenario()` from `PLAYER_LOADING` to `updateChunkForced(spawnChunk, true)` —
+   FORCED ticket adds entities to `entityTickList` so `tickChildren` ticks them automatically.
 2. Remove the explicit `tickNonPassenger` loop.
 3. Add `PrimedTnt` with fuse=1 near items so it explodes at tick 2.
-4. Verify movement/fire/lava/cactus/void `replayDiff` gates still pass.
+4. Verify movement/fire/lava/cactus replayDiff gates still pass after the restructure.
+Note: freshly-spawned entities are invisible to `getAllEntities()` until tick 2
+(`visible=0` in the scenario log) — the whole oracle effectively starts at tick 2.
 
-**Option 3: §3 kernel groundwork**
-§3.3 enforcement gradient + §3.4 scheduler conflict detection (static access-set conflict graph). Requires no new carves. The conflict graph is the machine-checkable gate that makes races unrepresentable.
+**Option 2: §3 kernel groundwork**
+§3.3 enforcement gradient (`Access.opaque()` → serial-on-global-thread fallback) +
+§3.4 scheduler conflict detection (static access-set conflict graph; unresolved intra-phase
+conflict = build error). Requires no new carves; pure src/ work, no server runs needed.
+Design: lattice-design.md §3.3/§3.4 (lines ~256–271).
+
+**Option 3: §2.9 follow-ups** — none. Cactus + void are done end-to-end.
 
 ---
 
@@ -63,24 +79,31 @@ Required steps (still unresolved from session 43):
 - `vy = onGround ? -0.0 : vy * FRICTION_Y` — signed zero, IEEE-754.
 - `actualDy = ny - pos.y()` (not `vy`) in `LiveMovementSystem` movSq.
 - All oracle items stay within chunk 0 (x=0..15). Chunk 1 not loaded in carved mode.
-- `blockSnapshots[i]` wired to `schedulers[i]` once at construction; `syncFromMC` routes each entity's chunk to `blockSnapshots[regionFor(entityId)]`.
+- **Oracle entities are invisible to `getAllEntities()` at tick 1** (spawned during tick 1,
+  visible from tick 2). Nothing is synced/ticked/damaged at tick 1.
+- **Carved movement floor model is WORLD_SURFACE-heightmap-based** — it cannot represent an
+  item resting *inside* or *on top of* a partial-height block (cactus = 15/16). Oracle items
+  must rest on integer surfaces; cactus contact comes from box overlap while standing beside.
+- **`syncCactusContact` is AABB-based** (deflate 1e-5, mirror of `Entity.checkInsideBlocks`),
+  NOT floor(pos). Vanilla never damages a noPhysics (shape-overlapping) entity.
+- `blockSnapshots[i]` wired to `schedulers[i]` once at construction; `syncFromMC` routes each
+  entity's chunk to `blockSnapshots[regionFor(entityId)]`.
 - `BlockSource` stays in `ecs` (MC-free). Never put `BlockState` through `View`.
 - `blockStateId` is opaque: callers compare IDs, never interpret numerics.
 - `vanillaTick.run()` before `coordinator.tick()`, always on the calling thread.
-- `seedAgeOnce()`: Age is seeded from MC ONCE per entity lifetime.
+- `seedAgeOnce()` / `seedFireTicksOnce()` / `seedHealthOnce()` / `seedPickupDelayOnce()`:
+  seeded from MC ONCE per entity lifetime; ECS owns the value afterwards.
 - `PhaseScheduler.precomputeMatchingEntities`: filter by reads only (not writes).
-- `FluidStatus` synced per-tick (not seeded-once): entities move in/out of fluid each tick.
+- `FluidStatus` synced per-tick (not seeded-once); `BombDamage` and `CactusContact` reset
+  every tick in `seedHealthOnce` then overridden by staging/sync.
 - FRICTION_AIR = 0.98F (float) for vx/vz; FRICTION_Y = 0.98 (double) for vy.
-- `seedFireTicksOnce()`: FireTicks seeded from MC ONCE. After first tick, FireSystem owns countdown.
-- `seedHealthOnce()`: ItemHealth seeded from MC ONCE. After first tick, HealthSystem owns it.
 - `HealthSystem` in Phase.INPUT, `FireSystem` in Phase.AI — separate phases required (§3.4).
-- **HealthSystem lava-priority rule:** FluidStatus.LAVA → 4 HP lava damage (skips fire-damage check).
-- **ChunkedView pre-filter invariant:** all components declared in `ACCESS.reads()` must be present on ALL entities. Current resolution: seed `FluidStatus(NONE)`, `BombDamage(0)`, `CactusContact(false)` on all ItemEntities when `HEALTH_CARVED`.
-- Fire damage guarded in Entity.java under `!HEALTH_CARVED` for ItemEntity (patch 0011).
-- Lava damage guarded in Entity.java under `!HEALTH_CARVED` for ItemEntity (patch 0012).
-- Explosion damage guarded in ServerExplosion.java under `HEALTH_CARVED` for ItemEntity (patch 0013). Staged via `LatticeServer.stageBombDamage()` on GlobalTickThread.
-- **BombDamage is per-tick staged, reset every tick in `seedHealthOnce`** (like FluidStatus). Staging happens during `vanillaTick.run()`; ECS reads it in `coordinator.tick()`. In the headless oracle, the explicit `tickNonPassenger` loop runs AFTER `coordinator.tick()`, so explosion staging from entity ticking is one tick late — deferred to oracle restructure (see §2.8 oracle restructure above).
-- **`LatticeServer.stageBombDamage` is GlobalTickThread-only** — called during `vanillaTick.run()` before `coordinator.tick()` fans out. No synchronisation.
-- Health sync in `applyToMC`: discard + `store.kill()` when health ≤ 0.
-- **CactusContact synced via block snapshot in `syncCactusContact()`**: checks block at `(floor(x), floor(y), floor(z))`. Reset to `false` every tick in `seedHealthOnce()`, overridden with `true` for entities inside cactus. Cactus guard in `CactusBlock.entityInside()` prevents double-damage (patch 0014).
-- **Void kill in `applyToMC`**: checks `pos.y() < level.getMinY() - 64` after writing ECS position. Guard in `Entity.checkBelowWorld()` (patch 0015) prevents vanilla discard during `vanillaTick.run()`.
+- **HealthSystem lava-priority rule:** FluidStatus.LAVA → 4 HP lava damage (skips fire check).
+- **ChunkedView pre-filter invariant:** all components declared in `ACCESS.reads()` must be
+  present on ALL entities → seed `FluidStatus(NONE)`, `BombDamage(0)`, `CactusContact(false)`.
+- Fire/lava/explosion/cactus/void guards in patches 0011–0015; oracle scenario in 0016.
+- `LatticeServer.stageBombDamage` is GlobalTickThread-only.
+- Health sync in `applyToMC`: discard + `store.kill()` when health ≤ 0; void kill checks
+  `pos.y() < level.getMinY() - 64` (patch 0015 guard prevents vanilla discard).
+- **Debugging a replayDiff mismatch: run `./gradlew replayDiff -Dlattice.hashVerbose=true`**
+  and diff the `[LatticeV]` lines in `build/replayDiff/{vanilla,carved}.log`.
