@@ -433,8 +433,15 @@ public final class LatticeServer implements AutoCloseable {
     }
 
     /**
-     * Sync {@link CactusContact} from the block snapshot (§2.9). Checks the block at the
-     * entity's floor position; sets {@code CactusContact(true)} if it is a cactus block.
+     * Sync {@link CactusContact} from the block snapshot (§2.9). Mirrors vanilla
+     * {@code Entity.checkInsideBlocks}: {@code entityInside} fires for every block position
+     * the entity's AABB (deflated by 1e-5) intersects, and {@code CactusBlock} does not
+     * override {@code getEntityInsideCollisionShape} (default {@code Shapes.block()}), so
+     * plain block-pos intersection is the contact test. A floor(pos) check alone would be
+     * wrong twice over: an item standing <i>beside</i> a cactus pokes its box into the cactus
+     * block (the cactus shape is inset 1px from the block bounds) and takes damage in vanilla,
+     * while an item <i>overlapping</i> the cactus collision shape gets {@code noPhysics=true}
+     * and takes no block effects at all ({@code Entity.isAffectedByBlocks}).
      * Called after {@link #seedHealthOnce} (which seeds {@code CactusContact(false)}) so the
      * reset-then-override ordering is correct. Only called when {@link #HEALTH_CARVED}.
      */
@@ -442,11 +449,20 @@ public final class LatticeServer implements AutoCloseable {
         if (!HEALTH_CARVED) return;
         if (!(e instanceof ItemEntity)) return;
         int ri = regionFor(e.getId());
-        int bx = Mth.floor(e.getX());
-        int by = Mth.floor(e.getY());
-        int bz = Mth.floor(e.getZ());
-        if (blockSnapshots[ri].getBlockState(bx, by, bz).is(net.minecraft.world.level.block.Blocks.CACTUS)) {
-            stores[ri].set(e.getId(), new CactusContact(true));
+        net.minecraft.world.phys.AABB bb = e.getBoundingBox().deflate(1.0E-5F);
+        int x0 = Mth.floor(bb.minX), x1 = Mth.floor(bb.maxX);
+        int y0 = Mth.floor(bb.minY), y1 = Mth.floor(bb.maxY);
+        int z0 = Mth.floor(bb.minZ), z1 = Mth.floor(bb.maxZ);
+        for (int by = y0; by <= y1; by++) {
+            for (int bx = x0; bx <= x1; bx++) {
+                for (int bz = z0; bz <= z1; bz++) {
+                    if (blockSnapshots[ri].getBlockState(bx, by, bz)
+                            .is(net.minecraft.world.level.block.Blocks.CACTUS)) {
+                        stores[ri].set(e.getId(), new CactusContact(true));
+                        return;
+                    }
+                }
+            }
         }
     }
 

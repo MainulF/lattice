@@ -41,8 +41,25 @@ public final class VanillaStateHasher {
         }
         entities.sort((a, b) -> Integer.compare(a.getId(), b.getId()));
 
+        // Diagnostic mode (-Dlattice.hashVerbose=true): dump per-entity state so a
+        // replayDiff mismatch can be localised to an entity/field by diffing the logs.
+        // Lines deliberately do not contain "tick=" + "hash=" so the replayDiff
+        // comparator ignores them.
+        boolean verbose = Boolean.getBoolean("lattice.hashVerbose");
+
         long h = FNV_OFFSET;
         for (Entity e : entities) {
+            if (verbose) {
+                Vec3 dm = e.getDeltaMovement();
+                System.out.printf("[LatticeV] id=%d pos=%s,%s,%s vel=%s,%s,%s%n",
+                    e.getId(),
+                    Long.toHexString(Double.doubleToRawLongBits(e.getX())),
+                    Long.toHexString(Double.doubleToRawLongBits(e.getY())),
+                    Long.toHexString(Double.doubleToRawLongBits(e.getZ())),
+                    Long.toHexString(Double.doubleToRawLongBits(dm.x)),
+                    Long.toHexString(Double.doubleToRawLongBits(dm.y)),
+                    Long.toHexString(Double.doubleToRawLongBits(dm.z)));
+            }
             h = fnv(h, e.getId());
             h = fnv(h, Double.doubleToRawLongBits(e.getX()));
             h = fnv(h, Double.doubleToRawLongBits(e.getY()));

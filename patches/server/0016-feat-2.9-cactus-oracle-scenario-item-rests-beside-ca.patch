@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mainul Fahad <mfahad70@stuy.edu>
+Date: Tue, 9 Jun 2026 14:00:19 -0400
+Subject: [PATCH] =?UTF-8?q?feat:=20=C2=A72.9=20cactus=20oracle=20scenario?=
+ =?UTF-8?q?=20=E2=80=94=20item=20rests=20beside=20cactus=20(AABB=20pokes?=
+ =?UTF-8?q?=20into=20block),=20dies=20tick=206=20both=20runs?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index 2affe9b9b0f5067606d64d84166d2ba1a880137c..6d04b487b8d1d7711484fb9db66e1476a531f9ba 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1205,9 +1205,31 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             if (i < 3) item.setAge(5975); // near-death items: die at tick 25
+             if (overworld.addFreshEntity(item)) spawned++;
+         }
++        // §2.9 cactus oracle: sand + cactus at z+3 (off the sliding items' lane at z+0 — ice
++        // items travel far in +x and must never touch the cactus column). The item rests
++        // BESIDE the cactus, its box poking 0.03125 into the cactus block but clear of the
++        // 1px-inset cactus collision shape. Inside the shape would set noPhysics=true and
++        // vanilla skips ALL block effects (Entity.isAffectedByBlocks) — no damage ever.
++        // Beside it: stationary (vanilla setPos threshold and ECS movSq threshold both skip),
++        // AABB intersects the cactus block pos → entityInside fires (cactus uses the default
++        // Shapes.block() entity-inside shape) → 1 HP/tick in vanilla; syncCactusContact
++        // mirrors the same AABB test in carved. Health 5 → both runs discard at tick 6.
++        // Discriminating signal: with the HealthSystem cactus branch disabled, the carved
++        // item survives past tick 6 and the hash diverges (entity present vs absent).
++        int cactusX = (int) Math.floor(sx) + 12;
++        int cactusZ = (int) Math.floor(sz) + 3;
++        overworld.setBlock(new net.minecraft.core.BlockPos(cactusX, groundY - 1, cactusZ),
++            net.minecraft.world.level.block.Blocks.SAND.defaultBlockState(), 3);
++        overworld.setBlock(new net.minecraft.core.BlockPos(cactusX, groundY, cactusZ),
++            net.minecraft.world.level.block.Blocks.CACTUS.defaultBlockState(), 3);
++        net.minecraft.world.entity.item.ItemEntity cactusItem = new net.minecraft.world.entity.item.ItemEntity(
++            overworld, cactusX - 0.09375, groundY, cactusZ + 0.5,
++            new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.STONE), 0.0, 0.0, 0.0);
++        cactusItem.setNeverPickUp();
++        if (overworld.addFreshEntity(cactusItem)) spawned++;
+         int visible = 0;
+         for (net.minecraft.world.entity.Entity e : overworld.getAllEntities()) visible++;
+-        LOGGER.info("[Lattice] scenario init: spawned={} visible={} chunk={} groundY={} iceItems=0-3 grassItems=4-9", spawned, visible, spawnChunk, groundY);
++        LOGGER.info("[Lattice] scenario init: spawned={} visible={} chunk={} groundY={} iceItems=0-3 grassItems=4-9 cactusItem=10", spawned, visible, spawnChunk, groundY);
+     }
+ 
+     protected void tickChildren(final BooleanSupplier haveTime) {

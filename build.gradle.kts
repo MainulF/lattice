@@ -187,7 +187,7 @@ tasks.named<JavaExec>("runServer") {
     // Multi-region / parallelism flags: accept via -Dlattice.* on the Gradle command line.
     // Gradle sets -D args as JVM properties on the build JVM; we read them here and forward
     // to the server JVM so the syntax ./gradlew runServer -Dlattice.regions=4 works as written.
-    listOf("lattice.regions", "lattice.coordCores", "lattice.schedCores").forEach { key ->
+    listOf("lattice.regions", "lattice.coordCores", "lattice.schedCores", "lattice.hashVerbose").forEach { key ->
         val v = System.getProperty(key)
         if (v != null) jvmArgs("-D$key=$v")
     }
@@ -312,8 +312,12 @@ tasks.register("replayDiff") {
             }
         }
 
-        val vanilla = captureHashes("vanilla", emptyList())
-        val carved  = captureHashes("carved",  listOf("-PlatticeMoveCarve", "-PlatticeAgeCarve", "-PlatticePickupCarve", "-PlatticeFireCarve", "-PlatticeHealthCarve") + parallelArgs)
+        // Diagnostic per-entity dumps in both logs: ./gradlew replayDiff -Dlattice.hashVerbose=true
+        val verboseArgs = System.getProperty("lattice.hashVerbose")
+            ?.let { listOf("-Dlattice.hashVerbose=$it") } ?: emptyList()
+
+        val vanilla = captureHashes("vanilla", verboseArgs)
+        val carved  = captureHashes("carved",  listOf("-PlatticeMoveCarve", "-PlatticeAgeCarve", "-PlatticePickupCarve", "-PlatticeFireCarve", "-PlatticeHealthCarve") + parallelArgs + verboseArgs)
 
         check(vanilla.isNotEmpty()) {
             "[replayDiff] FAIL: vanilla run produced no hash output. " +
