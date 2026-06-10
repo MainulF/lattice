@@ -17,27 +17,29 @@ See [`lattice-design.md`](lattice-design.md) for the full architecture.
 
 ---
 
-## Honest status (2026-06-05)
+## Honest status (2026-06-10)
 
 **What exists and works:**
 
 | Layer | State |
 |---|---|
-| ECS kernel (`PhaseScheduler`, `Commit`, `RegionCoordinator`, `LatticeRng`, `WorldStateHasher`, `DeterminismHarness`) | ✅ Real, solid, 114 tests green |
+| ECS kernel (`PhaseScheduler`, `Commit`, `RegionCoordinator`, `LatticeRng`, `WorldStateHasher`, `DeterminismHarness`) | ✅ Real, solid, 143 tests green |
 | Java + Kotlin mod authoring API (`Component`, `Access` DSL, `View`, reified extensions, `lattice.math.*`) | ✅ Cross-language hash equivalence gated |
-| Live server seam (`LatticeServer`, `replayDiff` oracle) | ✅ One real carved subsystem: item entity gravity/friction — PASS 30/30 at 1-core and 4-regions/4-schedCores, ice-vs-grass discriminating world |
+| Live server seam (`LatticeServer`, `replayDiff` oracle) | ✅ Nine item-entity subsystems carved (§2.1–§2.9): movement/friction, lifetime, pickup delay, fluid movement, fire ticks, fire/lava/explosion/cactus damage, void kill — all PASS 30/30 at 1-core and 4-regions/4-schedCores |
 | Per-region frozen block snapshots (`RegionBlockSnapshot`, `BlockSource`) | ✅ Each region captures only its entities' chunks; `BlockSource` interface is MC-free in the kernel |
+| §3.3/§3.4 scheduler enforcement | ✅ `Access.OPAQUE` → serial-on-caller-thread fallback; intra-phase declared conflict = hard error at tick time |
 | Phase 5 worldgen PoC (scalar Perlin oracle + Vector API FMA shim) | ✅ Numbers only; not wired to chunk output |
 | Phase 6 block cascade toy (`HeatLevel`, `ConnectedComponentPartitioner`) | ✅ Synthetic; no real `BlockState` |
 
 **What does NOT yet exist:**
 
-- Real §2 host cleanse: `Level` dissolution, region-owned chunk writes, real entity SoA columns from MC, stateless-lighting substrate — all aspirational. Vanilla still does all real work.
+- Deeper §2 host cleanse: `Level` dissolution, region-owned chunk writes, real entity SoA columns from MC, stateless-lighting substrate — still aspirational. Vanilla still does all real work; carved systems shadow it.
+- Spatial regions: `entityId%N` sharding replaced by chunk-ownership-based assignment and dynamic split/merge.
 - Mod loader: no discovery, no classloading, no manifest, no packaging. A "mod" is a class compiled into the engine jar.
 - Real block writes via `Commit`.
 - Phase 7 PoC workload (10k entities, MSPT curves proving the thesis on real MC).
 
-**Honest bottom line:** Lattice is a deterministic multicore ECS engine. It is ~20% of the way to a mod loader. The kernel is done. The host cleanse (the hard 80%) is in progress.
+**Honest bottom line:** Lattice is a deterministic multicore ECS engine with nine live carved subsystems on a real MC server, all hash-identical at 1 and N cores. It is ~30% of the way to a mod loader. The kernel is done, nine subsystems are cleansed. The deeper host cleanse (Level dissolution, spatial regions) is the remaining hard work.
 
 ---
 
@@ -46,7 +48,7 @@ See [`lattice-design.md`](lattice-design.md) for the full architecture.
 | Layer | What | Status |
 |---|---|---|
 | **1. Kernel** | ECS, scheduler, Commit, Region/RegionCoordinator, LatticeRng, WorldStateHasher, DeterminismHarness | ✅ Done |
-| **2. Cleansed host** | De-godded `Level` → per-region views, region-owned chunk storage, entity SoA from real MC, stateless-lighting substrate, scheduled-tick queues, immutable registries | 🔄 §2.1 in progress — block reads only, one subsystem carved |
+| **2. Cleansed host** | De-godded `Level` → per-region views, region-owned chunk storage, entity SoA from real MC, stateless-lighting substrate, scheduled-tick queues, immutable registries | 🔄 §2.1–§2.9 complete — nine subsystems carved (block reads, movement, lifetime, fire, health, explosion, cactus/void); block writes + spatial regions not yet started |
 | **3. Reference mods** | Gravity/movement/AI, lighting logic, worldgen noise kernel + GPU shim | ⚠️ Exist against synthetic stand-ins only |
 
 The engine/mod boundary is **mechanism vs. policy**. §2 cleanses are engine work — only the engine can remove shared mutable state from the host. Game behavior running on top of the contract is a mod.
@@ -55,11 +57,12 @@ The engine/mod boundary is **mechanism vs. policy**. §2 cleanses are engine wor
 
 ## Critical path to a real mod loader
 
-1. **`view.blocks().blockState(x,y,z)`** — MC-free block state handle through `BlockSource`; discriminating test first.
-2. **Real §2.1 host cleanse** — region-owned block writes via `Commit`; dissolve `Level` coupling. Hard, high variance (~10–20 sessions).
+1. ~~**`view.blocks().blockState(x,y,z)`**~~ ✅ Done — `BlockSource` + `RegionBlockSnapshot`, MC-free in the kernel.
+2. **Block writes via `Commit`** — allow systems to stage block-state writes that commit back to the real `Level`. Needed before mods can do anything structural.
 3. **Spatial regions** — replace `entityId%N` sharding with chunk-ownership-based assignment; unblocks dynamic split/merge.
-4. **Phase 7 PoC** — 10k entities, MSPT-vs-core-count + flat-hash-vs-core-count. The flat hash is the thesis.
-5. **Mod loader** — discovery, classloading, packaging. Meaningful only after Layer 2 exists.
+4. **Deeper §2 host cleanse** — region-owned chunk storage, real entity SoA from MC, dissolve `Level` coupling. Hard, high variance (~10–20 sessions).
+5. **Phase 7 PoC** — 10k entities, MSPT-vs-core-count + flat-hash-vs-core-count. The flat hash is the thesis.
+6. **Mod loader** — discovery, classloading, packaging. Meaningful only after Layer 2 exists.
 
 ---
 
@@ -71,7 +74,7 @@ The engine/mod boundary is **mechanism vs. policy**. §2 cleanses are engine wor
 ./gradlew decompile              # download + decompile MC 26.1 (~2 min first run, cached)
 ./gradlew applyPatches           # extract decompiled sources + apply patches to work/server/
 ./gradlew build                  # compile Lattice source
-./gradlew test                   # run all 114 tests
+./gradlew test                   # run all 143 tests
 ./gradlew runServer              # run live server (edit run/runServer/eula.txt → eula=true first)
 ./gradlew replayDiff             # vanilla vs carved oracle (30 ticks, PASS = bit-identical)
 ./gradlew replayDiff -Dlattice.regions=4 -Dlattice.schedCores=4  # N-core gate

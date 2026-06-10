@@ -334,4 +334,79 @@ class EcsTest {
         // Two declared systems writing the same type in the same phase → hard error (§3.4)
         assertThrows(IllegalStateException.class, scheduler::tick);
     }
+
+    // ── 8. §3.3 opaque-serial guarantee ──────────────────────────────────────
+
+    /**
+     * An opaque system must run on the caller thread even when a thread pool is active
+     * (§3.3 enforcement gradient). The pool is used only for declared (non-opaque) systems;
+     * opaque systems always run synchronously on the GlobalTickThread.
+     *
+     * This is the correctness property that makes the two-stage porting on-ramp safe:
+     * "drop it in as opaque — it always runs serial and correct" must hold regardless of
+     * how many cores are allocated to declared systems.
+     */
+    @Test
+    void opaqueSystem_runsSerialized_whenParallelPoolIsActive() throws Exception {
+        ComponentStore store = new ComponentStore();
+        store.spawn(1L, new Position(0, 0, 0));
+
+        Thread callerThread = Thread.currentThread();
+        Thread[] capturedThread = {null};
+
+        try (PhaseScheduler scheduler = new PhaseScheduler(store)) {
+            scheduler.setParallelism(4);
+            scheduler.register("opaque-system", (view, commit) -> {
+                capturedThread[0] = Thread.currentThread();
+            }, Access.OPAQUE, Phase.MOVEMENT, 0);
+
+            scheduler.tick();
+        }
+
+        assertSame(callerThread, capturedThread[0],
+            "opaque system must run on the caller thread, not a pool thread (§3.3)");
+    }
+
+    /**
+     * Declared (non-opaque) disjoint systems may run on pool threads at parallelism > 1.
+     * This is the complement to the opaque-serial test above: confirms the pool is actually
+     * used for declared systems (makes the §3.3 guarantee non-vacuous).
+     *
+     * Two declared systems in the same phase with disjoint access (Position vs Velocity)
+     * are both submitted to the pool at parallelism=2. We verify at least one system ran
+     * on a non-caller thread, proving the pool is active and the opaque guarantee is meaningful.
+     */
+    @Test
+    void declaredSystems_mayRunOnPoolThreads_whenParallelPoolIsActive() throws Exception {
+        ComponentStore store = new ComponentStore();
+        for (long id = 1; id <= 20; id++) {
+            store.spawn(id, new Position(id, 0, 0), new Velocity(0, 0, 0));
+        }
+
+        Thread callerThread = Thread.currentThread();
+        var seenThreads = java.util.concurrent.ConcurrentHashMap.<Thread>newKeySet();
+
+        Access posAccess = Access.builder().reads(Position.class).writes(Position.class).build();
+        Access velAccess = Access.builder().reads(Velocity.class).writes(Velocity.class).build();
+
+        try (PhaseScheduler scheduler = new PhaseScheduler(store)) {
+            scheduler.setParallelism(4);
+            scheduler.register("pos-system", (view, commit) -> {
+                for (long id : view.query(Position.class)) {
+                    seenThreads.add(Thread.currentThread());
+                }
+            }, posAccess, Phase.MOVEMENT, 0);
+
+            scheduler.register("vel-system", (view, commit) -> {
+                for (long id : view.query(Velocity.class)) {
+                    seenThreads.add(Thread.currentThread());
+                }
+            }, velAccess, Phase.MOVEMENT, 1);
+
+            scheduler.tick();
+        }
+
+        assertTrue(seenThreads.stream().anyMatch(t -> t != callerThread),
+            "at least one declared system must have run on a pool thread at parallelism=4 (§3.3)");
+    }
 }
