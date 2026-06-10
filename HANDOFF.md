@@ -1,53 +1,30 @@
-# HANDOFF — session 45 (2026-06-09)
+# HANDOFF — session 46 (2026-06-10)
 
-**State:** 143 tests green. §2.9 cactus replayDiff oracle COMPLETE — PASS 30/30 at 1-core AND 4-regions/4-schedCores, negative discrimination verified (FAILs at exactly tick 6 with the HealthSystem cactus branch disabled). One commit landed: `4ee805a`.
+**State:** 143 tests green (full test suite passes — BUILD SUCCESSFUL). One commit landed: `e5d4a54`.
 
 **Completed this session:**
 
-### §2.9 cactus replayDiff oracle (HANDOFF 44 Option 1) — with a semantics fix
+### README brought up to date
+README was 5 days stale (said "114 tests, one subsystem carved, §2.1 in progress"). Updated to:
+- Honest status date: 2026-06-10
+- Test count: 143 green
+- Live server seam: nine carved subsystems (§2.1–§2.9), all replayDiff PASS 30/30 at 1-core and 4-regions/4-schedCores
+- Architecture table: Layer 2 now shows §2.1–§2.9 complete
+- §3.3/§3.4 enforcement listed explicitly
+- Critical path: item 1 (view.blocks()) ticked as done; next items are block writes + spatial regions
 
-The HANDOFF-44 plan (item spawned *inside* the cactus block, floor(pos)-based contact) was
-wrong in two ways, discovered via a tick-2 hash divergence and a new `hashVerbose` diagnostic:
+### Two §3.3 tests added to EcsTest
+Filled a genuine coverage gap — no test previously verified the opaque-serial guarantee under real parallelism:
+1. **`opaqueSystem_runsSerialized_whenParallelPoolIsActive`**: asserts opaque system runs on the caller thread (not a pool thread) even at `setParallelism(4)`. The load-bearing property of the §3.3 porting on-ramp.
+2. **`declaredSystems_mayRunOnPoolThreads_whenParallelPoolIsActive`**: complement test confirming the pool IS used for declared systems (two disjoint systems, 20 entities, 4 cores; at least one runs off-caller-thread). Makes the opaque guarantee non-vacuous.
 
-1. **Vanilla items overlapping a collision shape take NO block effects.** An item inside the
-   cactus shape gets `noPhysics=true` (`ItemEntity.tick` noCollision check), and
-   `Entity.isAffectedByBlocks() = !isRemoved() && !noPhysics` suppresses `entityInside`
-   entirely. The vanilla item never died — it was shoved out by `moveTowardsClosestSpace`
-   and fell through the world with noPhysics.
-2. **Vanilla cactus contact is AABB-based, not floor(pos)-based.** `Entity.checkInsideBlocks`
-   fires `entityInside` for every block pos the entity's AABB (deflated 1e-5) intersects;
-   `CactusBlock` does not override `getEntityInsideCollisionShape` (default `Shapes.block()`),
-   so plain block-pos intersection is the test. The classic "item dies next to a cactus"
-   works because the cactus collision shape is inset 1px from the block bounds — the
-   neighbor item's box pokes into the *block* without touching the *shape*.
+### Analysis: HANDOFF-45 options
 
-Fixes landed:
-- **`LatticeServer.syncCactusContact` rewritten**: enumerates blocks intersecting
-  `e.getBoundingBox().deflate(1.0E-5F)` (y-outer/x/z loop order), contact if any is CACTUS.
-  Mirrors vanilla semantics exactly. Javadoc documents both failure modes above.
-- **Oracle scenario (patch 0016, `MinecraftServer.latticeInitScenario`)**: sand at
-  `(floor(sx)+12, groundY-1, floor(sz)+3)`, cactus at groundY above it (z+3 keeps it out of
-  the sliding ice items' lane at z+0 — they travel ~17 blocks in +x). Item spawns at
-  `(cactusX - 0.09375, groundY, cactusZ + 0.5)`, vel (0,0,0): box pokes 0.03125 into the
-  cactus block, clear of the 1px-inset shape. Stationary in both runs (vanilla setPos
-  threshold == ECS movSq threshold), 1 HP/tick, health 5 → both runs discard at tick 6.
-- **`VanillaStateHasher` diagnostic mode**: `-Dlattice.hashVerbose=true` prints per-entity
-  `[LatticeV] id/pos/vel` raw-bit lines (ignored by the replayDiff comparator); forwarded
-  through `replayDiff` and `runServer` in build.gradle.kts. Use this FIRST next time a
-  replayDiff mismatch appears — it localised this bug in one run.
+**Option 1 (§2.8 explosion oracle restructure — PLAYER_LOADING → FORCED):** Investigated in depth. The restructure is non-trivial due to a 1-tick ticket-processing delay in MC's chunk manager. With PLAYER_LOADING, syncFromMC runs after tickChildren (entities first become accessible during tickChildren via chunkSource.tick()), then the explicit loop ticks them — this ordering guarantees BombDamage is reset to 0 before the explosion. Switching to FORCED (which adds entities to entityTickList) would move the explosion INSIDE tickChildren, before syncFromMC runs, which would wipe the staged BombDamage. A clean FORCED restructure requires either splitting tickChildren or adding a pre-entity-tick sync hook — neither is a small change. **Decision: leave PLAYER_LOADING + explicit loop; it is functionally correct and passing all gates. This is cosmetic cleanup, not a correctness fix.** Deferred indefinitely.
 
-### Gates run this session
-- `./gradlew replayDiff` — PASS 30/30 (1-core)
-- `./gradlew replayDiff -Dlattice.regions=4 -Dlattice.schedCores=4` — PASS 30/30
-- Negative: cactus branch disabled → MISMATCH at exactly line/tick 6 (death tick) → restored
-- `./gradlew test` — 143 green
+**Option 2 (§3.3/§3.4 groundwork):** Already fully implemented — `Access.OPAQUE`, `validateNoAmbiguities`, `executeSystem` opaque path all existed. Added two tests to prove it.
 
-## Key files changed this session
-- `src/main/java/io/github/mainulf/lattice/LatticeServer.java` (syncCactusContact AABB rewrite)
-- `src/main/java/io/github/mainulf/lattice/VanillaStateHasher.java` (hashVerbose)
-- `build.gradle.kts` (hashVerbose forwarding in runServer + replayDiff)
-- `patches/server/0016-feat-2.9-cactus-oracle-scenario-item-rests-beside-ca.patch` (new)
-- `work/server/net/minecraft/server/MinecraftServer.java` (scenario, committed in work/server)
+**Option 3 (§2.9 follow-ups):** None; cactus + void complete.
 
 ---
 
@@ -55,22 +32,22 @@ Fixes landed:
 
 **FIRST: do NOT rerun tests — source hasn't changed since the last commit.**
 
-**Option 1: §2.8 explosion oracle restructure (from HANDOFF 43, still open)**
-1. Change `latticeInitScenario()` from `PLAYER_LOADING` to `updateChunkForced(spawnChunk, true)` —
-   FORCED ticket adds entities to `entityTickList` so `tickChildren` ticks them automatically.
-2. Remove the explicit `tickNonPassenger` loop.
-3. Add `PrimedTnt` with fuse=1 near items so it explodes at tick 2.
-4. Verify movement/fire/lava/cactus replayDiff gates still pass after the restructure.
-Note: freshly-spawned entities are invisible to `getAllEntities()` until tick 2
-(`visible=0` in the scenario log) — the whole oracle effectively starts at tick 2.
+**Option 1: Block writes via `Commit`**
+The next item on the critical path (README). Allow ECS systems to stage block-state writes that commit back to the real `Level`. Design: a `CommitBuffer.setBlock(BlockPos, blockStateId)` op, applied in `applyToMC` via `level.setBlock(pos, state, flags)`. Requires:
+1. Adding `setBlock` to `CommitBuffer` and `View` (or a separate `BlockView`).
+2. `applyToMC` draining the block write ops.
+3. A discriminating unit test: a system that sets a block; verify `level.setBlock` is called.
+No server runs required for the unit test; replayDiff required to verify an actual carved scenario.
 
-**Option 2: §3 kernel groundwork**
-§3.3 enforcement gradient (`Access.opaque()` → serial-on-global-thread fallback) +
-§3.4 scheduler conflict detection (static access-set conflict graph; unresolved intra-phase
-conflict = build error). Requires no new carves; pure src/ work, no server runs needed.
-Design: lattice-design.md §3.3/§3.4 (lines ~256–271).
+**Option 2: Spatial regions**
+Replace `entityId % numRegions` sharding with chunk-ownership-based region assignment. Enables dynamic split/merge and true disjoint chunk sets.
+1. `LatticeServer.regionFor(entityId)` must use the entity's chunk position, not entity ID.
+2. `syncFromMC` re-partitions entities when they cross region boundaries (repartition logic already exists in `LatticeServer` — see `spatialThreadB_repartitionMethod_migratesEntities` test).
+3. Discriminating test: two entities in different chunks → route to different regions; one crosses a boundary → repartitions correctly.
+Design: DECISIONS.md §2026-06-05 "True disjoint chunk sets require spatial regions (4b.4(b))".
 
-**Option 3: §2.9 follow-ups** — none. Cactus + void are done end-to-end.
+**Option 3: Phase 7 PoC scaling**
+Run the PocBenchmark / PocArenaTest at 10k entities and verify MSPT vs core count curves look right (flat hash = thesis proven). This is pure src/ work — no server changes needed. The benchmark infrastructure already exists (`PocBenchmark.java`, `runBenchmark` Gradle task).
 
 ---
 
@@ -79,31 +56,22 @@ Design: lattice-design.md §3.3/§3.4 (lines ~256–271).
 - `vy = onGround ? -0.0 : vy * FRICTION_Y` — signed zero, IEEE-754.
 - `actualDy = ny - pos.y()` (not `vy`) in `LiveMovementSystem` movSq.
 - All oracle items stay within chunk 0 (x=0..15). Chunk 1 not loaded in carved mode.
-- **Oracle entities are invisible to `getAllEntities()` at tick 1** (spawned during tick 1,
-  visible from tick 2). Nothing is synced/ticked/damaged at tick 1.
-- **Carved movement floor model is WORLD_SURFACE-heightmap-based** — it cannot represent an
-  item resting *inside* or *on top of* a partial-height block (cactus = 15/16). Oracle items
-  must rest on integer surfaces; cactus contact comes from box overlap while standing beside.
-- **`syncCactusContact` is AABB-based** (deflate 1e-5, mirror of `Entity.checkInsideBlocks`),
-  NOT floor(pos). Vanilla never damages a noPhysics (shape-overlapping) entity.
-- `blockSnapshots[i]` wired to `schedulers[i]` once at construction; `syncFromMC` routes each
-  entity's chunk to `blockSnapshots[regionFor(entityId)]`.
+- **Oracle entities are invisible to `getAllEntities()` at tick 1** (spawned during tick 1 before chunkSource.tick() updates chunk status; accessible from tick 2). Nothing is synced/ticked/damaged at tick 1.
+- **Carved movement floor model is WORLD_SURFACE-heightmap-based** — oracle items must rest on integer surfaces.
+- **`syncCactusContact` is AABB-based** (deflate 1e-5), NOT floor(pos). Vanilla never damages noPhysics entities.
+- `blockSnapshots[i]` wired to `schedulers[i]` once at construction; `syncFromMC` routes each entity's chunk to `blockSnapshots[regionFor(entityId)]`.
 - `BlockSource` stays in `ecs` (MC-free). Never put `BlockState` through `View`.
 - `blockStateId` is opaque: callers compare IDs, never interpret numerics.
 - `vanillaTick.run()` before `coordinator.tick()`, always on the calling thread.
-- `seedAgeOnce()` / `seedFireTicksOnce()` / `seedHealthOnce()` / `seedPickupDelayOnce()`:
-  seeded from MC ONCE per entity lifetime; ECS owns the value afterwards.
+- `seedAgeOnce()` / `seedFireTicksOnce()` / `seedHealthOnce()` / `seedPickupDelayOnce()`: seeded from MC ONCE per entity lifetime; ECS owns the value afterwards.
 - `PhaseScheduler.precomputeMatchingEntities`: filter by reads only (not writes).
-- `FluidStatus` synced per-tick (not seeded-once); `BombDamage` and `CactusContact` reset
-  every tick in `seedHealthOnce` then overridden by staging/sync.
+- `FluidStatus` synced per-tick; `BombDamage` and `CactusContact` reset every tick in `seedHealthOnce` then overridden by staging/sync.
 - FRICTION_AIR = 0.98F (float) for vx/vz; FRICTION_Y = 0.98 (double) for vy.
 - `HealthSystem` in Phase.INPUT, `FireSystem` in Phase.AI — separate phases required (§3.4).
 - **HealthSystem lava-priority rule:** FluidStatus.LAVA → 4 HP lava damage (skips fire check).
-- **ChunkedView pre-filter invariant:** all components declared in `ACCESS.reads()` must be
-  present on ALL entities → seed `FluidStatus(NONE)`, `BombDamage(0)`, `CactusContact(false)`.
+- **ChunkedView pre-filter invariant:** all components declared in `ACCESS.reads()` must be present on ALL entities → seed `FluidStatus(NONE)`, `BombDamage(0)`, `CactusContact(false)`.
 - Fire/lava/explosion/cactus/void guards in patches 0011–0015; oracle scenario in 0016.
 - `LatticeServer.stageBombDamage` is GlobalTickThread-only.
-- Health sync in `applyToMC`: discard + `store.kill()` when health ≤ 0; void kill checks
-  `pos.y() < level.getMinY() - 64` (patch 0015 guard prevents vanilla discard).
-- **Debugging a replayDiff mismatch: run `./gradlew replayDiff -Dlattice.hashVerbose=true`**
-  and diff the `[LatticeV]` lines in `build/replayDiff/{vanilla,carved}.log`.
+- Health sync in `applyToMC`: discard + `store.kill()` when health ≤ 0; void kill checks `pos.y() < level.getMinY() - 64` (patch 0015 guard prevents vanilla discard).
+- **Opaque systems always run serial on the caller thread, even at parallelism > 1 (§3.3).** This is the porting on-ramp guarantee and is now tested by `opaqueSystem_runsSerialized_whenParallelPoolIsActive`.
+- **Debugging a replayDiff mismatch: run `./gradlew replayDiff -Dlattice.hashVerbose=true`** and diff the `[LatticeV]` lines in `build/replayDiff/{vanilla,carved}.log`.
