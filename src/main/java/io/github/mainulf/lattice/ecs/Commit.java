@@ -13,6 +13,23 @@ public interface Commit {
     /** Stage a component removal. */
     void remove(long entity, Class<? extends Component> type);
 
+    /**
+     * Stage a block-state write at the given block position (§2.1 write path).
+     *
+     * <p>{@code blockStateId} is the opaque palette ID — the same space as
+     * {@link BlockSource#blockStateId}. Callers obtain IDs from
+     * {@code view.blocks().blockStateId(...)} (or a registry the host exposes) and must not
+     * interpret the numeric value; it is stable only on a fixed binary.
+     *
+     * <p>Writes are staged thread-locally during compute and applied after the whole tick
+     * completes (not at phase-end — block reads come from the frozen pre-tick snapshot, so a
+     * staged block write is never observed by another system this tick). They are applied in
+     * deterministic order {@code (systemPriority, systemId, position)} — last writer wins per
+     * position, independent of thread or dispatch order. Only write positions inside your own
+     * region's chunks; cross-region block mutation is not an API (§2.1).
+     */
+    void setBlock(BlockPos pos, int blockStateId);
+
     /** Stage entity creation. Applied before sets/removes/kills in the same phase. */
     void spawn(long entity, Component... initialComponents);
 

@@ -240,7 +240,9 @@ public final class LatticeServer implements AutoCloseable {
      * Call AFTER {@link #tick(Runnable)} so entities reflect the committed values.
      */
     public void applyToMC(Iterable<? extends Entity> entities) {
+        Level level = null;
         for (Entity e : entities) {
+            if (level == null) level = e.level();
             long id      = e.getId();
             int  ri      = regionFor(id);
             Position pos = stores[ri].get(id, Position.class);
@@ -287,6 +289,31 @@ public final class LatticeServer implements AutoCloseable {
                 }
             }
         }
+        // §2.1 block writes: drain each region's staged block-state writes and apply them to the
+        // live Level. The opaque blockStateId is translated back to a BlockState here (the
+        // MC-aware host), keeping the kernel MC-free. Applied in the scheduler's deterministic
+        // (priority, systemId, position) order — last writer wins per position.
+        applyBlockWrites(level);
+    }
+
+    /**
+     * Translate and apply this tick's staged block-state writes (§2.1) to the live {@code Level}.
+     * The kernel stages opaque palette IDs via {@link Commit#setBlock}; this is the sole place
+     * the ID is mapped back to a {@code BlockState} (via {@link net.minecraft.world.level.block.Block#stateById}),
+     * so the {@code ecs} package never sees an MC type. No-op when no level is available or no
+     * writes were staged.
+     */
+    private void applyBlockWrites(Level level) {
+        if (level == null) return;
+        for (int i = 0; i < numRegions; i++) {
+            for (BlockWrite w : schedulers[i].drainBlockWrites()) {
+                BlockPos p = w.pos();
+                level.setBlock(
+                    new net.minecraft.core.BlockPos(p.x(), p.y(), p.z()),
+                    net.minecraft.world.level.block.Block.stateById(w.blockStateId()),
+                    net.minecraft.world.level.block.Block.UPDATE_ALL);
+            }
+        }
     }
 
     // ── Hash ─────────────────────────────────────────────────────────────────
@@ -328,6 +355,45 @@ public final class LatticeServer implements AutoCloseable {
                 entityRegionIndex.put(eid, i);
             }
         }
+    }
+
+    /**
+     * Deterministic chunk → region assignment (spatial sharding — critical-path item 3).
+     *
+     * <p>A pure function of chunk coordinates: every block in a chunk maps to exactly one
+     * region, so a chunk is never split across regions ("chunk ownership"). This is the
+     * spatial replacement for {@code entityId % numRegions} identity sharding — entities are
+     * grouped by <em>where they are</em>, not by an arbitrary id, which is the precondition
+     * for region-owned chunk storage and dynamic split/merge.
+     *
+     * <p>The mapping is a fibonacci-style hash stripe over the packed chunk key, reduced mod
+     * {@code numRegions}. It is deterministic on a fixed {@code numRegions}. Note the
+     * determinism contract holds for <em>any</em> partition (§1.6 — boundaries change
+     * scheduling, never results), so the hash-flatness gates pass regardless of this function;
+     * spatial <em>locality</em> (a region owning a contiguous block of chunks, to minimise
+     * cross-region messaging) is a later tuning of this mapping, not a correctness concern.
+     */
+    public int regionForChunk(int chunkX, int chunkZ) {
+        long key   = ((long) chunkX << 32) ^ (chunkZ & 0xFFFFFFFFL);
+        long mixed = (key ^ (key >>> 33)) * 0xFF51AFD7ED558CCDL;
+        return (int) Long.remainderUnsigned(mixed >>> 1, numRegions);
+    }
+
+    /**
+     * Re-partition all entities by the chunk their {@link Position} occupies, via
+     * {@link #regionForChunk}. The spatial counterpart to the {@code entityId % numRegions}
+     * initial assignment: call between ticks (after {@link #applyToMC}, before the next
+     * {@link #syncFromMC}) so each entity lives in the region that owns its current chunk.
+     * Component data migrates with the entity through {@link #repartitionByPosition}, so the
+     * seed-once "ECS owns the value afterwards" invariant is preserved across the move.
+     *
+     * <p>Chunk coords derive from block coords as {@code floor(pos) >> 4}, matching MC's
+     * {@code SectionPos.blockToSectionCoord(Mth.floor(x))} — computed MC-free here.
+     */
+    public void repartitionBySpatialChunk() {
+        repartitionByPosition(pos -> (long) regionForChunk(
+            Math.floorDiv((int) Math.floor(pos.x()), 16),
+            Math.floorDiv((int) Math.floor(pos.z()), 16)));
     }
 
     /**

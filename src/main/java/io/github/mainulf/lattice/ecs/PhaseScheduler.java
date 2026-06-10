@@ -76,6 +76,9 @@ public final class PhaseScheduler implements AutoCloseable {
     /** Block updates enqueued this tick; drained into cascade sub-phases after the main loop. */
     private final List<BlockUpdateEntry> pendingBlockUpdates = new ArrayList<>();
 
+    /** Block-state writes staged this tick (§2.1); drained by the host after tick() to apply to the Level. */
+    private final List<CommitBuffer.BlockSetOp> pendingBlockWrites = new ArrayList<>();
+
     /** Max cascade sub-phases per tick; updates beyond this depth are dropped (§2.5). */
     private int maxCascadeDepth = 8;
 
@@ -214,6 +217,27 @@ public final class PhaseScheduler implements AutoCloseable {
     }
 
     /**
+     * Drain and return block-state writes staged during the last tick (§2.1), sorted into the
+     * deterministic apply order {@code (systemPriority, systemId, position)}. The host applies
+     * them to the live {@code Level} after {@code tick()} returns; last writer wins per position
+     * because equal positions sort adjacently and are applied in order. The returned list is a
+     * fresh copy; the internal buffer is cleared. Returns an empty list if no writes were staged.
+     */
+    public List<BlockWrite> drainBlockWrites() {
+        List<CommitBuffer.BlockSetOp> ops = new ArrayList<>(pendingBlockWrites);
+        pendingBlockWrites.clear();
+        ops.sort(Comparator
+            .comparingInt(CommitBuffer.BlockSetOp::systemPriority)
+            .thenComparing(CommitBuffer.BlockSetOp::systemId)
+            .thenComparing(CommitBuffer.BlockSetOp::pos));
+        List<BlockWrite> out = new ArrayList<>(ops.size());
+        for (CommitBuffer.BlockSetOp op : ops) {
+            out.add(new BlockWrite(op.pos(), op.blockStateId()));
+        }
+        return out;
+    }
+
+    /**
      * Register a system with an explicit id, access declaration, phase, and priority.
      * Systems registered with {@link Access#OPAQUE} run serial with full store access.
      */
@@ -247,6 +271,7 @@ public final class PhaseScheduler implements AutoCloseable {
         pendingMessages.clear();
         pendingEntityMessages.clear();
         pendingBlockUpdates.clear();
+        pendingBlockWrites.clear();
         accComputeNs = 0;
         accCommitNs  = 0;
         // Capture the inbox snapshot for this tick; reset for next tick.
@@ -502,6 +527,13 @@ public final class PhaseScheduler implements AutoCloseable {
             for (CommitBuffer.BlockUpdateOp op : buf.blockUpdateOps()) {
                 pendingBlockUpdates.add(new BlockUpdateEntry(op.pos(), op.payload()));
             }
+        }
+
+        // 6. Block-state writes (§2.1) — accumulate for the whole tick; applied to the Level
+        // by the host after tick() via drainBlockWrites(). Not applied to any ECS state and
+        // never observed by this tick's block reads (which come from the frozen snapshot).
+        for (CommitBuffer buf : buffers) {
+            pendingBlockWrites.addAll(buf.blockSets());
         }
     }
 

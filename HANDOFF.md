@@ -1,77 +1,73 @@
-# HANDOFF — session 46 (2026-06-10)
+# HANDOFF — session 47 (2026-06-10)
 
-**State:** 143 tests green (full test suite passes — BUILD SUCCESSFUL). One commit landed: `e5d4a54`.
+**State:** 154 tests green (full suite — BUILD SUCCESSFUL). Source changed this session (block-write path + spatial chunk-ownership); tests were run. Not yet committed at time of writing — two milestones landed: critical-path items 2 (block writes) and 3 (spatial regions, core mechanism).
 
-**Completed this session:**
+## Completed this session — Part 2: Spatial regions / chunk ownership (critical-path item 3)
 
-### README brought up to date
-README was 5 days stale (said "114 tests, one subsystem carved, §2.1 in progress"). Updated to:
-- Honest status date: 2026-06-10
-- Test count: 143 green
-- Live server seam: nine carved subsystems (§2.1–§2.9), all replayDiff PASS 30/30 at 1-core and 4-regions/4-schedCores
-- Architecture table: Layer 2 now shows §2.1–§2.9 complete
-- §3.3/§3.4 enforcement listed explicitly
-- Critical path: item 1 (view.blocks()) ticked as done; next items are block writes + spatial regions
+Replaced `entityId % numRegions` identity sharding with **deterministic chunk-ownership assignment**, reusing the proven `repartitionByPosition` component-migration path (so the seed-once "ECS owns the value" invariant survives migration).
 
-### Two §3.3 tests added to EcsTest
-Filled a genuine coverage gap — no test previously verified the opaque-serial guarantee under real parallelism:
-1. **`opaqueSystem_runsSerialized_whenParallelPoolIsActive`**: asserts opaque system runs on the caller thread (not a pool thread) even at `setParallelism(4)`. The load-bearing property of the §3.3 porting on-ramp.
-2. **`declaredSystems_mayRunOnPoolThreads_whenParallelPoolIsActive`**: complement test confirming the pool IS used for declared systems (two disjoint systems, 20 entities, 4 cores; at least one runs off-caller-thread). Makes the opaque guarantee non-vacuous.
+**Files changed (`LatticeServer.java`):**
+- `int regionForChunk(int chunkX, int chunkZ)` — pure, deterministic chunk→region (fibonacci-hash stripe mod numRegions). Whole-chunk ownership: a chunk is never split across regions. `numRegions==1` → always 0.
+- `void repartitionBySpatialChunk()` — repartitions all entities by their `Position`'s chunk (`floor(pos)>>4`, MC-free) via `regionForChunk`, delegating to `repartitionByPosition` (full component migration + routing-map rebuild).
+- `LatticeServerTest.java` — 3 new tests: `regionForChunk_isPureAndOwnsWholeChunks`, `repartitionBySpatialChunk_routesByChunkOwnership` (distinct chunks → owning region; same chunk → same region), `repartitionBySpatialChunk_migratesEntityOnChunkCrossing`.
 
-### Analysis: HANDOFF-45 options
+**Design fit:** README critical-path item 3; §1.6 (boundaries change scheduling, never results — so existing hash-flatness gates pass for any partition). This is the *mechanism* (assignment + migration). NOT yet done: driving `repartitionBySpatialChunk()` automatically each tick from the server loop, a replayDiff spatial gate, and dynamic split/merge on top.
 
-**Option 1 (§2.8 explosion oracle restructure — PLAYER_LOADING → FORCED):** Investigated in depth. The restructure is non-trivial due to a 1-tick ticket-processing delay in MC's chunk manager. With PLAYER_LOADING, syncFromMC runs after tickChildren (entities first become accessible during tickChildren via chunkSource.tick()), then the explicit loop ticks them — this ordering guarantees BombDamage is reset to 0 before the explosion. Switching to FORCED (which adds entities to entityTickList) would move the explosion INSIDE tickChildren, before syncFromMC runs, which would wipe the staged BombDamage. A clean FORCED restructure requires either splitting tickChildren or adding a pre-entity-tick sync hook — neither is a small change. **Decision: leave PLAYER_LOADING + explicit loop; it is functionally correct and passing all gates. This is cosmetic cleanup, not a correctness fix.** Deferred indefinitely.
-
-**Option 2 (§3.3/§3.4 groundwork):** Already fully implemented — `Access.OPAQUE`, `validateNoAmbiguities`, `executeSystem` opaque path all existed. Added two tests to prove it.
-
-**Option 3 (§2.9 follow-ups):** None; cactus + void complete.
+### Spatial regions — how to extend
+- **Auto-drive:** call `repartitionBySpatialChunk()` between ticks (after `applyToMC`, before next `syncFromMC`), exactly as the existing spatial tests call `repartitionByPosition`. Do NOT bury it inside `syncFromMC` — that fights the per-region block-snapshot capture ordering (snapshots are captured by `regionFor(id)` before positions are written). Repartition must run when Positions are settled and snapshots aren't mid-capture.
+- **First tick:** new entities have no store entry → `defaultRegionFor` (`id%N`) routes them until the first repartition migrates them spatially. Matches how spatial tests already bootstrap.
+- **Locality:** `regionForChunk` is a hash stripe (no spatial locality). Folia-style contiguous-chunk regions (to cut cross-region messaging) is a future tuning of this one function; correctness is unaffected (determinism holds for any partition).
 
 ---
+
+## Completed this session — Part 1: Block writes via `Commit` (critical-path item 2)
+
+The `Commit.setBlock` → `Level.setBlock` write path, the second item on the README critical path. Kernel stays MC-free; the opaque palette ID crosses the `ecs` boundary, and only `LatticeServer` (the MC-aware host) translates it back to a `BlockState`.
+
+**Files changed:**
+- `ecs/Commit.java` — new `void setBlock(BlockPos pos, int blockStateId)`. Documents: opaque ID space (same as `BlockSource.blockStateId`), staged thread-locally, applied after the **whole tick** (not phase-end — block reads come from the frozen snapshot, so a staged write is never observed this tick), deterministic `(priority, systemId, pos)` order, last-writer-wins per position, region-local only.
+- `ecs/CommitBuffer.java` — `BlockSetOp(systemId, priority, pos, blockStateId)` record + list + `setBlock` override (ungated, like `enqueueBlockUpdate`) + `blockSets()` accessor.
+- `ecs/PhaseScheduler.java` — `pendingBlockWrites` accumulator (cleared at tick start, filled in `applyCommits` step 6 across all phases/cascade), new public `drainBlockWrites()` that sorts by `(priority, systemId, pos)` and maps to the public `BlockWrite` record.
+- `ecs/BlockWrite.java` — **new** public record `(BlockPos pos, int blockStateId)`. The host-facing drained shape; needed because `CommitBuffer` is package-private and `LatticeServer` lives in a different package.
+- `LatticeServer.java` — `applyToMC` now captures `level` from the entity iterable and calls new private `applyBlockWrites(level)`: drains each region's scheduler and calls `level.setBlock(new net.minecraft.core.BlockPos(...), Block.stateById(id), Block.UPDATE_ALL)`. No-op when no level / no writes.
+- `BlockWriteTest.java` — **new**, 6 tests: stagedSetBlock_isDrainedToHost, drainBlockWrites_clearsBuffer, noSetBlock_drainsEmpty, blockWrites_areDeterministicallyOrdered_byPriority, sameSystemSamePosition_lastCallAppliesLast, blockWrites_accumulateAcrossPhases.
+
+**Design fit:** §2.1 says block *writes* go through `Commit`; §1.2 deterministic total order. Mechanism complete + unit-tested MC-free. The MC-aware half (`applyBlockWrites`) is wired but not yet exercised by a carve — same status as `stageBombDamage` before §2.8 had a scenario.
+
+### Known characteristics / limits (read before extending)
+- **`setBlock` is NOT access-gated.** Block writes aren't part of the `Access` reads/writes contract (that's component-level). Two declared systems can both write the same position without a §3.4 conflict error; determinism is preserved by the `(priority, systemId, pos)` sort + last-wins, not by ambiguity rejection. If block-write conflicts ever need to be a build error, `Access` must grow a block-write axis. Documented as future work.
+- **Parallel-mode gotcha:** a declared system with empty `reads()` and **no matching entities** is skipped under `parallelism>1` (entity-range fan-out: `m==0` → `continue` in `runPhaseParallel`). A pure block-writer that touches no entities therefore won't run in parallel mode. Real block-writing systems read *something* (a block-entity/position component), so they fan out fine. The `BlockWriteTest` uses empty-access systems and runs serial (default parallelism=1) — correct for the kernel test; don't naively copy it into a parallel test.
 
 ## Next step
 
-**FIRST: do NOT rerun tests — source hasn't changed since the last commit.**
+**FIRST: do NOT rerun tests unless you changed source — `git diff --stat HEAD src/` first.** 154 is the green count.
 
-**Option 1: Block writes via `Commit`**
-The next item on the critical path (README). Allow ECS systems to stage block-state writes that commit back to the real `Level`. Design: a `CommitBuffer.setBlock(BlockPos, blockStateId)` op, applied in `applyToMC` via `level.setBlock(pos, state, flags)`. Requires:
-1. Adding `setBlock` to `CommitBuffer` and `View` (or a separate `BlockView`).
-2. `applyToMC` draining the block write ops.
-3. A discriminating unit test: a system that sets a block; verify `level.setBlock` is called.
-No server runs required for the unit test; replayDiff required to verify an actual carved scenario.
+**Option A — Block-write carve + replayDiff (finishes critical-path item 2 end-to-end):**
+Find a vanilla item-entity-adjacent block mutation to shadow through `Commit.setBlock`, or introduce a synthetic carved system gated by a new `-Dlattice.blockWriteCarved` flag and add a replayDiff scenario patch (next free patch number after 0016). This is the only way to prove the `applyBlockWrites` half against vanilla bit-for-bit. Non-trivial: needs a vanilla behavior that places/changes a block deterministically within chunk 0.
 
-**Option 2: Spatial regions**
-Replace `entityId % numRegions` sharding with chunk-ownership-based region assignment. Enables dynamic split/merge and true disjoint chunk sets.
-1. `LatticeServer.regionFor(entityId)` must use the entity's chunk position, not entity ID.
-2. `syncFromMC` re-partitions entities when they cross region boundaries (repartition logic already exists in `LatticeServer` — see `spatialThreadB_repartitionMethod_migratesEntities` test).
-3. Discriminating test: two entities in different chunks → route to different regions; one crosses a boundary → repartitions correctly.
-Design: DECISIONS.md §2026-06-05 "True disjoint chunk sets require spatial regions (4b.4(b))".
+**Option B — Auto-drive spatial regions + replayDiff gate (finishes item 3 end-to-end):** Wire `repartitionBySpatialChunk()` into the server loop (between `applyToMC` and next `syncFromMC` — see "how to extend" above), then add a replayDiff scenario that uses spatial assignment and asserts the carved hash still matches vanilla at N regions. This proves chunk-ownership routing on a live server, not just unit tests.
 
-**Option 3: Phase 7 PoC scaling**
-Run the PocBenchmark / PocArenaTest at 10k entities and verify MSPT vs core count curves look right (flat hash = thesis proven). This is pure src/ work — no server changes needed. The benchmark infrastructure already exists (`PocBenchmark.java`, `runBenchmark` Gradle task).
+**Option C — Phase 7 PoC scaling:** Run `PocBenchmark`/`PocArenaTest` at 10k entities, verify MSPT-vs-core curves + flat hash. Pure src/, no server. Infra exists (`PocBenchmark.java`, `runBenchmark`).
 
----
+## Critical invariants (unchanged — do not break)
 
-## Critical invariants (do not break)
-
+- Block writes apply **after the whole tick**, never observed by same-tick block reads (which come from the frozen `RegionBlockSnapshot`). Order: `(systemPriority, systemId, pos)`, last-wins per position.
+- `BlockWrite` is the only public drained type; `CommitBuffer`/`BlockSetOp` stay package-private (`ecs`). Opaque ID translated to `BlockState` only in `LatticeServer.applyBlockWrites`.
 - `vy = onGround ? -0.0 : vy * FRICTION_Y` — signed zero, IEEE-754.
 - `actualDy = ny - pos.y()` (not `vy`) in `LiveMovementSystem` movSq.
 - All oracle items stay within chunk 0 (x=0..15). Chunk 1 not loaded in carved mode.
-- **Oracle entities are invisible to `getAllEntities()` at tick 1** (spawned during tick 1 before chunkSource.tick() updates chunk status; accessible from tick 2). Nothing is synced/ticked/damaged at tick 1.
-- **Carved movement floor model is WORLD_SURFACE-heightmap-based** — oracle items must rest on integer surfaces.
-- **`syncCactusContact` is AABB-based** (deflate 1e-5), NOT floor(pos). Vanilla never damages noPhysics entities.
+- Oracle entities invisible to `getAllEntities()` at tick 1; accessible from tick 2.
+- Carved movement floor model is WORLD_SURFACE-heightmap-based.
+- `syncCactusContact` is AABB-based (deflate 1e-5), NOT floor(pos).
 - `blockSnapshots[i]` wired to `schedulers[i]` once at construction; `syncFromMC` routes each entity's chunk to `blockSnapshots[regionFor(entityId)]`.
-- `BlockSource` stays in `ecs` (MC-free). Never put `BlockState` through `View`.
-- `blockStateId` is opaque: callers compare IDs, never interpret numerics.
+- `BlockSource` stays in `ecs` (MC-free). Never put `BlockState` through `View`. `blockStateId` opaque.
 - `vanillaTick.run()` before `coordinator.tick()`, always on the calling thread.
-- `seedAgeOnce()` / `seedFireTicksOnce()` / `seedHealthOnce()` / `seedPickupDelayOnce()`: seeded from MC ONCE per entity lifetime; ECS owns the value afterwards.
+- seed*Once() seeded from MC ONCE per entity lifetime; ECS owns the value afterwards.
 - `PhaseScheduler.precomputeMatchingEntities`: filter by reads only (not writes).
-- `FluidStatus` synced per-tick; `BombDamage` and `CactusContact` reset every tick in `seedHealthOnce` then overridden by staging/sync.
-- FRICTION_AIR = 0.98F (float) for vx/vz; FRICTION_Y = 0.98 (double) for vy.
-- `HealthSystem` in Phase.INPUT, `FireSystem` in Phase.AI — separate phases required (§3.4).
-- **HealthSystem lava-priority rule:** FluidStatus.LAVA → 4 HP lava damage (skips fire check).
-- **ChunkedView pre-filter invariant:** all components declared in `ACCESS.reads()` must be present on ALL entities → seed `FluidStatus(NONE)`, `BombDamage(0)`, `CactusContact(false)`.
-- Fire/lava/explosion/cactus/void guards in patches 0011–0015; oracle scenario in 0016.
-- `LatticeServer.stageBombDamage` is GlobalTickThread-only.
-- Health sync in `applyToMC`: discard + `store.kill()` when health ≤ 0; void kill checks `pos.y() < level.getMinY() - 64` (patch 0015 guard prevents vanilla discard).
-- **Opaque systems always run serial on the caller thread, even at parallelism > 1 (§3.3).** This is the porting on-ramp guarantee and is now tested by `opaqueSystem_runsSerialized_whenParallelPoolIsActive`.
-- **Debugging a replayDiff mismatch: run `./gradlew replayDiff -Dlattice.hashVerbose=true`** and diff the `[LatticeV]` lines in `build/replayDiff/{vanilla,carved}.log`.
+- `FluidStatus` synced per-tick; `BombDamage`/`CactusContact` reset every tick in `seedHealthOnce` then overridden.
+- FRICTION_AIR = 0.98F (float) vx/vz; FRICTION_Y = 0.98 (double) vy.
+- HealthSystem in Phase.INPUT, FireSystem in Phase.AI — separate phases required (§3.4).
+- HealthSystem lava-priority: FluidStatus.LAVA → 4 HP, skips fire check.
+- ChunkedView pre-filter: all `ACCESS.reads()` components present on ALL entities → seed `FluidStatus(NONE)`, `BombDamage(0)`, `CactusContact(false)`.
+- Opaque systems always run serial on the caller thread, even at parallelism>1 (§3.3).
+- Debug a replayDiff mismatch: `./gradlew replayDiff -Dlattice.hashVerbose=true`, diff `[LatticeV]` lines in `build/replayDiff/{vanilla,carved}.log`.

@@ -16,6 +16,7 @@ final class CommitBuffer implements Commit {
     record MessageOp(long targetRegion, Object payload) {}
     record EntityMessageOp(long targetEntityId, Object payload) {}
     record BlockUpdateOp(BlockPos pos, Object payload) {}
+    record BlockSetOp(String systemId, int systemPriority, BlockPos pos, int blockStateId) {}
 
     private final String systemId;
     private final int    systemPriority;
@@ -28,6 +29,7 @@ final class CommitBuffer implements Commit {
     private final List<MessageOp>       messages       = new ArrayList<>();
     private final List<EntityMessageOp> entityMessages = new ArrayList<>();
     private final List<BlockUpdateOp>   blockUpdates   = new ArrayList<>();
+    private final List<BlockSetOp>      blockSets      = new ArrayList<>();
 
     CommitBuffer(String systemId, int systemPriority, Access access) {
         this.systemId       = systemId;
@@ -75,6 +77,11 @@ final class CommitBuffer implements Commit {
         blockUpdates.add(new BlockUpdateOp(pos, payload));
     }
 
+    @Override
+    public void setBlock(BlockPos pos, int blockStateId) {
+        blockSets.add(new BlockSetOp(systemId, systemPriority, pos, blockStateId));
+    }
+
     List<SetOp>           sets()           { return sets;           }
     List<RemoveOp>        removes()        { return removes;        }
     List<SpawnOp>         spawns()         { return spawns;         }
@@ -82,4 +89,5 @@ final class CommitBuffer implements Commit {
     List<MessageOp>       messages()       { return messages;       }
     List<EntityMessageOp> entityMessages() { return entityMessages; }
     List<BlockUpdateOp>   blockUpdateOps() { return blockUpdates;   }
+    List<BlockSetOp>      blockSets()      { return blockSets;      }
 }

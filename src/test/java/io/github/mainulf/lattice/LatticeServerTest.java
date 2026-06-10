@@ -264,6 +264,94 @@ class LatticeServerTest {
         }
     }
 
+    // ── Critical-path item 3: chunk-ownership spatial regions ──────────────────
+
+    /**
+     * {@link LatticeServer#regionForChunk} is a pure, deterministic function of chunk coords,
+     * and a single region owns every chunk. The foundation of chunk-ownership sharding: the
+     * same chunk always maps to the same region (so a chunk is never split across regions).
+     */
+    @Test
+    void regionForChunk_isPureAndOwnsWholeChunks() {
+        try (LatticeServer server = new LatticeServer(4)) {
+            int a = server.regionForChunk(3, -7);
+            assertEquals(a, server.regionForChunk(3, -7), "same chunk → same region (pure function)");
+            assertTrue(a >= 0 && a < 4, "region index must be in [0, numRegions)");
+        }
+        try (LatticeServer one = new LatticeServer(1)) {
+            assertEquals(0, one.regionForChunk(100, -100), "single region owns every chunk");
+        }
+    }
+
+    /**
+     * Discriminating test for chunk-ownership routing (replaces {@code entityId % numRegions}).
+     * Entities placed in distinct chunks are routed, after {@link LatticeServer#repartitionBySpatialChunk},
+     * to the region that <em>owns their chunk</em> — not the region implied by their id. Two
+     * entities in the <em>same</em> chunk must co-locate, proving a chunk is never split.
+     *
+     * <p>Fail-first: without spatial repartition the entities stay in their {@code id % 4}
+     * regions, so {@code regionIndexFor(id)} would not equal {@code regionForChunk(chunk)} unless
+     * the id-hash happened to coincide — the same-chunk co-location assertion in particular
+     * fails under id sharding (entities 1 and 99 hash to regions 1 and 3).
+     */
+    @Test
+    void repartitionBySpatialChunk_routesByChunkOwnership() {
+        try (LatticeServer server = new LatticeServer(4)) {
+            long[] ids    = {1L, 2L, 3L, 4L};
+            int[]  chunkX = {0, 1, 2, 3};
+            for (int i = 0; i < ids.length; i++) {
+                server.syncEntity(ids[i], chunkX[i] * 16 + 1, 0, 0.5, 0, 0, 0);
+            }
+            server.repartitionBySpatialChunk();
+
+            for (int i = 0; i < ids.length; i++) {
+                int owner = server.regionForChunk(chunkX[i], 0);
+                assertEquals(owner, server.regionIndexFor(ids[i]),
+                    "entity " + ids[i] + " must live in the region that owns its chunk");
+                assertNotNull(server.store(owner).get(ids[i], Position.class),
+                    "entity " + ids[i] + " components must have migrated into the owning store");
+            }
+
+            // Two entities in the SAME chunk (0,0) must share a region — chunks are atomic.
+            server.syncEntity(99L, 1, 0, 0.5, 0, 0, 0);
+            server.repartitionBySpatialChunk();
+            assertEquals(server.regionIndexFor(1L), server.regionIndexFor(99L),
+                "entities in the same chunk share a region (a chunk is never split)");
+        }
+    }
+
+    /**
+     * Crossing a chunk boundary into another region's territory migrates the entity (and its
+     * components) on the next {@link LatticeServer#repartitionBySpatialChunk} — the live
+     * split/merge precondition. Old region must no longer hold the entity.
+     */
+    @Test
+    void repartitionBySpatialChunk_migratesEntityOnChunkCrossing() {
+        try (LatticeServer server = new LatticeServer(4)) {
+            server.syncEntity(7L, 1, 0, 0.5, 0, 0, 0);     // chunk (0,0)
+            server.repartitionBySpatialChunk();
+            int home = server.regionIndexFor(7L);
+            assertEquals(server.regionForChunk(0, 0), home);
+
+            // Find a chunk owned by a different region.
+            int destChunkX = -1;
+            for (int cx = 1; cx < 1024; cx++) {
+                if (server.regionForChunk(cx, 0) != home) { destChunkX = cx; break; }
+            }
+            assertTrue(destChunkX > 0, "expected to find a chunk owned by another region");
+
+            server.syncEntity(7L, destChunkX * 16 + 1, 0, 0.5, 0, 0, 0);
+            server.repartitionBySpatialChunk();
+
+            int moved = server.regionIndexFor(7L);
+            assertEquals(server.regionForChunk(destChunkX, 0), moved,
+                "entity must migrate to the region owning its new chunk");
+            assertNotEquals(home, moved, "crossing into another region's chunk must repartition");
+            assertNull(server.store(home).get(7L, Position.class),
+                "old region must no longer hold the migrated entity");
+        }
+    }
+
     /**
      * Gate 2: the mixed-migrating/non-migrating inbox consumer case (§1.6 hazard).
      *
