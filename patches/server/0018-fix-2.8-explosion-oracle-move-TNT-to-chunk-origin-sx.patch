@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mainul Fahad <mfahad70@stuy.edu>
+Date: Tue, 9 Jun 2026 19:25:26 -0400
+Subject: [PATCH] =?UTF-8?q?fix:=20=C2=A72.8=20explosion=20oracle=20?=
+ =?UTF-8?q?=E2=80=94=20move=20TNT=20to=20chunk=20origin=20(sx-2,=20sz-8)?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Previous placement at (sx+13, sz+12) put the TNT at z=20, which is
+in the adjacent chunk (z=16..31). FORCED ticket only covers the spawn
+chunk; entities in adjacent chunks are not entity-ticking → TNT never
+fires. New placement: (sx-2, sz-8) = spawn chunk origin (relative
+x=0, z=0). Verified distances: nearest ice item 8.25 blocks, cactus
+item ~18 blocks — both safely outside the 8-block blast radius.
+
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index a64b1e174782744bd6945b83c524a466dcf8cc59..7796c0110838a22a68a662a9faf11bfb080c64ac 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1215,17 +1215,23 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         cactusItem.setNeverPickUp();
+         if (overworld.addFreshEntity(cactusItem)) spawned++;
+         // §2.8 explosion oracle: PrimedTnt with fuse=1 and a nearby bomb item.
+-        // TNT at (sx+13, groundY, sz+12): far enough from all other fixtures.
+-        //   ice items at z+0: min distance ~12.6 blocks (>>8 blast radius). SAFE.
+-        //   cactus item at (sx+11.9, sz+3.5): distance ~8.57 blocks (>8 radius). SAFE.
++        // TNT at (sx-2, groundY, sz-8) = chunk origin (relative x=0, z=0): the only
++        // corner of the spawn chunk (x=0..15, z=0..15 relative) that is safe from all
++        // oracle fixtures. Distances from the blast centre:
++        //   nearest ice item (sx+0, sz): sqrt(4+64) = 8.25 > 8. SAFE.
++        //   cactus item (sx+11.9, sz+3.5): sqrt(194+132) ≈ 18. SAFE.
++        // TNT and bomb item are both in the spawn chunk (FORCED ticket) — they ARE in
++        // entityTickList. This is critical: chunk 0 is x=0..15, z=0..15 relative; any
++        // position outside the spawn chunk's xz box (e.g. z+12 when sz=8 puts z=20 in
++        // the adjacent chunk) would not be entity-ticking and the TNT would never fire.
+         // The bomb item sits at the same (x,z) as the TNT — distance ~0 — so the blast
+         // deals ~57 damage (>>5 HP). Both vanilla and carved must discard it at tick 2.
+         // Freshly-spawned entities are invisible to getAllEntities() until tick 2; TNT
+         // spawned at tick 1 with fuse=1 → ticks first time at tick 2 → fuse 1→0 → explodes.
+         // Discrimination: if stageBombDamage is disabled, carved item survives (BombDamage=0)
+         // while vanilla kills it → hash diverges at tick 2.
+-        double tntX = sx + 13.0;
+-        double tntZ = sz + 12.0;
++        double tntX = sx - 2.0;
++        double tntZ = sz - 8.0;
+         net.minecraft.world.entity.item.PrimedTnt tnt = new net.minecraft.world.entity.item.PrimedTnt(
+             overworld, tntX, groundY, tntZ, null);
+         tnt.setDeltaMovement(0.0, 0.0, 0.0);  // zero out random kick for determinism

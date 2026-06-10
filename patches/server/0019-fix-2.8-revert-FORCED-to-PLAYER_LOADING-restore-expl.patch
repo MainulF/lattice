@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mainul Fahad <mfahad70@stuy.edu>
+Date: Tue, 9 Jun 2026 19:32:15 -0400
+Subject: [PATCH] =?UTF-8?q?fix:=20=C2=A72.8=20revert=20FORCED=20to=20PLAYE?=
+ =?UTF-8?q?R=5FLOADING=20+=20restore=20explicit=20loop?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+FORCED ticket has 2-3 tick propagation delay for inEntityTickingRange,
+causing carved ECS to move entities for 2 extra ticks before vanilla
+starts ticking them. Revert to PLAYER_LOADING + explicit tickNonPassenger
+loop (same as before), which guarantees entities start ticking at the
+same tick in both runs. TNT/bomb placement at (sx-2, sz-8) retained.
+
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index 7796c0110838a22a68a662a9faf11bfb080c64ac..4cbbe721b8924f751552c3bc713ef8535278ced4 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1027,9 +1027,15 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+                     || io.github.mainulf.lattice.LatticeServer.HEALTH_CARVED) {
+                 this.lattice.applyToMC(ow.getAllEntities());
+             }
+-            // Entity ticking is driven by the FORCED chunk ticket (FLAG_SIMULATION set), which
+-            // puts the spawn chunk at ENTITY_TICKING level. tickChildren above ticks all entities
+-            // in entityTickList via the normal entityTickList.forEach path — no explicit loop needed.
++            // Headless servers don't drive entity ticking via the player-range system.
++            // Tick scenario entities explicitly (gravity+move skipped by ItemEntity patch when carved).
++            // The PLAYER_LOADING ticket does not set FLAG_SIMULATION, so entities are not in
++            // entityTickList; this loop ensures both vanilla and carved tick entities at the same time.
++            java.util.List<net.minecraft.world.entity.Entity> toTick = new java.util.ArrayList<>();
++            for (net.minecraft.world.entity.Entity e : ow.getAllEntities()) toTick.add(e);
++            for (net.minecraft.world.entity.Entity e : toTick) {
++                if (!e.isRemoved()) ow.tickNonPassenger(e);
++            }
+             long h = io.github.mainulf.lattice.VanillaStateHasher.hash(this.getAllLevels());
+             System.out.printf("[Lattice] tick=%d hash=%016x%n", this.tickCount, h);
+             if (this.tickCount >= Integer.parseInt(latticeLimit)) {
+@@ -1149,14 +1155,24 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             level.getGameRules().set(net.minecraft.world.level.gamerules.GameRules.SPAWN_MOBS, false, this);
+             level.getGameRules().set(net.minecraft.world.level.gamerules.GameRules.SPAWN_MONSTERS, false, this);
+         }
+-        // Load the spawn chunk with a FORCED ticket (flags=15, FLAG_SIMULATION set).
+-        // FORCED puts the chunk at ENTITY_TICKING level: entities enter entityTickList and
+-        // tickChildren ticks them automatically via the normal entityTickList.forEach path.
+-        // setChunkForced also calls getChunk() internally, ensuring FULL generation status.
++        // Load the spawn chunk at FULL level (PLAYER_LOADING ticket: FLAG_LOADING only, no FLAG_SIMULATION).
++        // Using updateChunkForced/FORCED (flags=15) gives FLAG_SIMULATION, but the simulation
++        // tracker propagation takes 2-3 ticks so inEntityTickingRange() returns false until then.
++        // PLAYER_LOADING loads the chunk without simulation; the explicit tickNonPassenger loop
++        // below ensures entities are ticked regardless of simulation range status.
+         net.minecraft.server.level.ServerLevel overworld = this.overworld();
+         net.minecraft.core.BlockPos spawnPos = this.worldData.overworldData().getRespawnData().pos();
+         net.minecraft.world.level.ChunkPos spawnChunk = net.minecraft.world.level.ChunkPos.containing(spawnPos);
+-        overworld.setChunkForced(spawnChunk.x(), spawnChunk.z(), true);
++        overworld.getChunkSource().addTicketWithRadius(
++            net.minecraft.server.level.TicketType.PLAYER_LOADING, spawnChunk, 0);
++        // Synchronously wait for the chunk to reach FULL generation status.
++        try {
++            overworld.getChunkSource().getChunk(spawnChunk.x(), spawnChunk.z(),
++                net.minecraft.world.level.chunk.status.ChunkStatus.FULL, true);
++        } catch (Exception e) {
++            LOGGER.warn("[Lattice] scenario chunk load failed: {}", e.getMessage());
++            return;
++        }
+         // Spawn 10 stone items directly on the superflat surface with vx=1.0 (horizontal velocity).
+         // Items 0–3 land on ICE (placed programmatically below them); items 4–9 land on GRASS.
+         // Friction discrimination: ice friction=0.98 → vx *= 0.9604/tick; grass friction=0.6 → vx *= 0.5880/tick.
+@@ -1220,10 +1236,9 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         // oracle fixtures. Distances from the blast centre:
+         //   nearest ice item (sx+0, sz): sqrt(4+64) = 8.25 > 8. SAFE.
+         //   cactus item (sx+11.9, sz+3.5): sqrt(194+132) ≈ 18. SAFE.
+-        // TNT and bomb item are both in the spawn chunk (FORCED ticket) — they ARE in
+-        // entityTickList. This is critical: chunk 0 is x=0..15, z=0..15 relative; any
+-        // position outside the spawn chunk's xz box (e.g. z+12 when sz=8 puts z=20 in
+-        // the adjacent chunk) would not be entity-ticking and the TNT would never fire.
++        // TNT and bomb item must be in the spawn chunk (x=0..15, z=0..15 relative) —
++        // entities outside the spawn chunk are not tracked/ticked. Placement at (sx-2, sz-8)
++        // is the spawn chunk's corner (relative x=0, z=0), well clear of all other fixtures.
+         // The bomb item sits at the same (x,z) as the TNT — distance ~0 — so the blast
+         // deals ~57 damage (>>5 HP). Both vanilla and carved must discard it at tick 2.
+         // Freshly-spawned entities are invisible to getAllEntities() until tick 2; TNT

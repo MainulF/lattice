@@ -65,6 +65,16 @@ public final class LatticeServer implements AutoCloseable {
         System.getProperty("lattice.healthCarved") != null;
 
     /**
+     * Set via {@code -Dlattice.spatialRegions} to auto-drive {@link #repartitionBySpatialChunk}
+     * each tick. When true, the server loop calls {@code repartitionBySpatialChunk()} after
+     * {@code applyToMC} and before the next {@code syncFromMC}, keeping every entity in the
+     * region that owns its current chunk. Requires at least one carved system so entities
+     * exist in the ECS stores.
+     */
+    public static final boolean SPATIAL_REGIONS =
+        System.getProperty("lattice.spatialRegions") != null;
+
+    /**
      * Singleton reference, set at construction and cleared at {@link #close()}.
      * Used by {@link #stageBombDamage} which is called from the vanilla explosion patch
      * on the GlobalTickThread (inside {@code vanillaTick.run()}, before

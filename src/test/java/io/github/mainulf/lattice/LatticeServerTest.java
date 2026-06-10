@@ -353,6 +353,56 @@ class LatticeServerTest {
     }
 
     /**
+     * Auto-drive loop: simulates the server-tick sequence
+     * syncEntity → repartitionBySpatialChunk → syncEntity (next tick) → repartitionBySpatialChunk.
+     *
+     * <p>Verifies that the routing map is stable after the first repartition, and that after
+     * a simulated chunk crossing the entity migrates to the correct owning region on the next
+     * auto-drive call. Position data must survive the migration intact.
+     */
+    @Test
+    void spatialAutoDriver_loopMaintainsChunkOwnership() {
+        try (LatticeServer server = new LatticeServer(4)) {
+            // Tick 1: entity at x=1 → chunk (0,0)
+            server.syncEntity(5L, 1.0, 0, 0.5, 0, 0, 0);
+            server.repartitionBySpatialChunk();
+            int r0 = server.regionIndexFor(5L);
+            assertEquals(server.regionForChunk(0, 0), r0,
+                "after first auto-drive, entity must be in the region owning chunk (0,0)");
+
+            // Find a chunk owned by a different region
+            int destChunkX = -1;
+            for (int cx = 1; cx < 1024; cx++) {
+                if (server.regionForChunk(cx, 0) != r0) { destChunkX = cx; break; }
+            }
+            assertTrue(destChunkX > 0, "expected a chunk owned by a different region");
+
+            // Tick 2: entity moved to new chunk. syncEntity writes to r0 (routing map not yet
+            // updated); auto-drive then migrates the entity to the owning region for destChunkX.
+            double newX = destChunkX * 16 + 2.0;
+            server.syncEntity(5L, newX, 0, 0.5, 0, 0, 0);
+            // Routing map still points to r0 before the next repartition
+            assertEquals(r0, server.regionIndexFor(5L),
+                "routing map unchanged until next repartitionBySpatialChunk");
+
+            server.repartitionBySpatialChunk();
+            int r1 = server.regionIndexFor(5L);
+            assertEquals(server.regionForChunk(destChunkX, 0), r1,
+                "after second auto-drive, entity must be in the region owning its new chunk");
+            assertNotEquals(r0, r1, "entity must have migrated to a different region");
+
+            // Position must have migrated with the entity
+            Position pos = server.store(r1).get(5L, Position.class);
+            assertNotNull(pos, "position component must survive migration");
+            assertEquals(newX, pos.x(), 1e-9, "position x must match what was synced this tick");
+
+            // Old region must no longer hold the entity
+            assertNull(server.store(r0).get(5L, Position.class),
+                "old region must not retain the migrated entity");
+        }
+    }
+
+    /**
      * Gate 2: the mixed-migrating/non-migrating inbox consumer case (§1.6 hazard).
      *
      * <p>Entity 1 sends {@code commit.message(0L, vy)} each tick (always targets region 0).

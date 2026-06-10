@@ -1,0 +1,94 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mainul Fahad <mfahad70@stuy.edu>
+Date: Wed, 10 Jun 2026 10:40:45 -0400
+Subject: [PATCH] =?UTF-8?q?feat:=20=C2=A73=20spatial=20regions=20auto-driv?=
+ =?UTF-8?q?e=20=E2=80=94=20repartitionBySpatialChunk=20after=20applyToMC?=
+ =?UTF-8?q?=20when=20-Dlattice.spatialRegions=20is=20set?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index 4cbbe721b8924f751552c3bc713ef8535278ced4..4505f6c49ccae7fde0568a325e58e745e0685ef5 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1013,13 +1013,34 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             net.minecraft.server.level.ServerLevel ow = this.overworld();
+             // Sync MC entity state into ECS before the tick. HEALTH_CARVED is included because
+             // syncFromMC resets BombDamage(0) each tick (the explosion staging window).
+-            if (io.github.mainulf.lattice.LatticeServer.MOVEMENT_CARVED
+-                    || io.github.mainulf.lattice.LatticeServer.AGE_CARVED
+-                    || io.github.mainulf.lattice.LatticeServer.PICKUP_CARVED
+-                    || io.github.mainulf.lattice.LatticeServer.HEALTH_CARVED) {
+-                this.lattice.syncFromMC(ow.getAllEntities());
+-            }
+-            this.lattice.tick(() -> this.tickChildren(haveTime));
++            this.lattice.tick(() -> {
++                this.tickChildren(haveTime);
++                // Sync ECS after tickChildren so entities made accessible by chunkSource.tick()
++                // (inside tickChildren) are included. At tick 1, entities are invisible before
++                // tickChildren (onFullChunkStatusChange fires during chunkSource.tick()); calling
++                // syncFromMC here ensures the ECS has the full entity set before the explicit
++                // tick loop below stages BombDamage. At tick 2+, the ordering is the same as
++                // the prior pre-tickChildren call since tickChildren doesn't move entities
++                // (PLAYER_LOADING: no FLAG_SIMULATION, so entityTickList.forEach is a no-op).
++                // BombDamage reset to 0 here (in seedHealthOnce) before the TNT explodes below.
++                if (io.github.mainulf.lattice.LatticeServer.MOVEMENT_CARVED
++                        || io.github.mainulf.lattice.LatticeServer.AGE_CARVED
++                        || io.github.mainulf.lattice.LatticeServer.PICKUP_CARVED
++                        || io.github.mainulf.lattice.LatticeServer.HEALTH_CARVED) {
++                    lattice.syncFromMC(ow.getAllEntities());
++                }
++                // Explicit entity tick loop — runs INSIDE vanillaTick (after syncFromMC, before
++                // coordinator.tick()) so that PrimedTnt fires while BombDamage staging is still
++                // pending. PLAYER_LOADING (flags=2, no FLAG_SIMULATION) means entities are NOT
++                // in entityTickList; tickChildren's entityTickList.forEach path never touches
++                // them. Running before coordinator.tick() ensures stageBombDamage(bombItem, 57)
++                // is staged before HealthSystem reads BombDamage this tick.
++                java.util.List<net.minecraft.world.entity.Entity> toTick = new java.util.ArrayList<>();
++                for (net.minecraft.world.entity.Entity e : ow.getAllEntities()) toTick.add(e);
++                for (net.minecraft.world.entity.Entity e : toTick) {
++                    if (!e.isRemoved()) ow.tickNonPassenger(e);
++                }
++            });
+             // Apply ECS-computed values back to MC entities (positions, health, despawn signals).
+             if (io.github.mainulf.lattice.LatticeServer.MOVEMENT_CARVED
+                     || io.github.mainulf.lattice.LatticeServer.AGE_CARVED
+@@ -1027,14 +1048,12 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+                     || io.github.mainulf.lattice.LatticeServer.HEALTH_CARVED) {
+                 this.lattice.applyToMC(ow.getAllEntities());
+             }
+-            // Headless servers don't drive entity ticking via the player-range system.
+-            // Tick scenario entities explicitly (gravity+move skipped by ItemEntity patch when carved).
+-            // The PLAYER_LOADING ticket does not set FLAG_SIMULATION, so entities are not in
+-            // entityTickList; this loop ensures both vanilla and carved tick entities at the same time.
+-            java.util.List<net.minecraft.world.entity.Entity> toTick = new java.util.ArrayList<>();
+-            for (net.minecraft.world.entity.Entity e : ow.getAllEntities()) toTick.add(e);
+-            for (net.minecraft.world.entity.Entity e : toTick) {
+-                if (!e.isRemoved()) ow.tickNonPassenger(e);
++            // §3 spatial regions auto-drive: repartition by chunk ownership after applyToMC
++            // (positions committed) and before the next syncFromMC (snapshot capture uses
++            // regionFor(id), which must reflect the post-repartition routing map).
++            // NOT inside syncFromMC — that fights per-region snapshot capture ordering.
++            if (io.github.mainulf.lattice.LatticeServer.SPATIAL_REGIONS) {
++                this.lattice.repartitionBySpatialChunk();
+             }
+             long h = io.github.mainulf.lattice.VanillaStateHasher.hash(this.getAllLevels());
+             System.out.printf("[Lattice] tick=%d hash=%016x%n", this.tickCount, h);
+@@ -1155,11 +1174,10 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             level.getGameRules().set(net.minecraft.world.level.gamerules.GameRules.SPAWN_MOBS, false, this);
+             level.getGameRules().set(net.minecraft.world.level.gamerules.GameRules.SPAWN_MONSTERS, false, this);
+         }
+-        // Load the spawn chunk at FULL level (PLAYER_LOADING ticket: FLAG_LOADING only, no FLAG_SIMULATION).
+-        // Using updateChunkForced/FORCED (flags=15) gives FLAG_SIMULATION, but the simulation
+-        // tracker propagation takes 2-3 ticks so inEntityTickingRange() returns false until then.
+-        // PLAYER_LOADING loads the chunk without simulation; the explicit tickNonPassenger loop
+-        // below ensures entities are ticked regardless of simulation range status.
++        // Load the spawn chunk at FULL level (PLAYER_LOADING ticket: FLAG_LOADING only, no
++        // FLAG_SIMULATION). The explicit tickNonPassenger loop in the oracle drives entity
++        // ticking regardless of simulation range. PLAYER_LOADING synchronously ensures the
++        // chunk is at FULL generation status before entities are spawned.
+         net.minecraft.server.level.ServerLevel overworld = this.overworld();
+         net.minecraft.core.BlockPos spawnPos = this.worldData.overworldData().getRespawnData().pos();
+         net.minecraft.world.level.ChunkPos spawnChunk = net.minecraft.world.level.ChunkPos.containing(spawnPos);
