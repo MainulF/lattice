@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mainul Fahad <mfahad70@stuy.edu>
+Date: Thu, 11 Jun 2026 19:33:16 -0400
+Subject: [PATCH] =?UTF-8?q?feat:=20=C2=A72.1=20block-write=20replayDiff=20?=
+ =?UTF-8?q?scenario=20=E2=80=94=20marker=20ICE=20+=20vanilla=20guard?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Place marker ICE block at (0, groundY-1, sz) in latticeInitScenario()
+as shared world setup (identical in vanilla and carved runs).
+
+Add BLOCK_WRITE_CARVED to syncFromMC/applyToMC guards so the ECS
+block-write pipeline (syncFromMC → BlockCopySystem → applyBlockWrites)
+runs when BLOCK_WRITE_CARVED=true.
+
+Vanilla guard: when BLOCK_WRITE_CARVED=false and tickCount==5, place
+ICE at (8, groundY-1, sz) directly via level.setBlock — mirrors the
+ECS applyBlockWrites write so both runs first see ICE at tick 5 hash.
+
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index 4505f6c49ccae7fde0568a325e58e745e0685ef5..8bfa4c822ca3752a8b2e407aa18d9395f07d62c5 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1026,7 +1026,8 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+                 if (io.github.mainulf.lattice.LatticeServer.MOVEMENT_CARVED
+                         || io.github.mainulf.lattice.LatticeServer.AGE_CARVED
+                         || io.github.mainulf.lattice.LatticeServer.PICKUP_CARVED
+-                        || io.github.mainulf.lattice.LatticeServer.HEALTH_CARVED) {
++                        || io.github.mainulf.lattice.LatticeServer.HEALTH_CARVED
++                        || io.github.mainulf.lattice.LatticeServer.BLOCK_WRITE_CARVED) {
+                     lattice.syncFromMC(ow.getAllEntities());
+                 }
+                 // Explicit entity tick loop — runs INSIDE vanillaTick (after syncFromMC, before
+@@ -1042,12 +1043,36 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+                 }
+             });
+             // Apply ECS-computed values back to MC entities (positions, health, despawn signals).
++            // Also applies §2.1 block writes (applyBlockWrites inside applyToMC).
+             if (io.github.mainulf.lattice.LatticeServer.MOVEMENT_CARVED
+                     || io.github.mainulf.lattice.LatticeServer.AGE_CARVED
+                     || io.github.mainulf.lattice.LatticeServer.PICKUP_CARVED
+-                    || io.github.mainulf.lattice.LatticeServer.HEALTH_CARVED) {
++                    || io.github.mainulf.lattice.LatticeServer.HEALTH_CARVED
++                    || io.github.mainulf.lattice.LatticeServer.BLOCK_WRITE_CARVED) {
+                 this.lattice.applyToMC(ow.getAllEntities());
+             }
++            // §2.1 block-write vanilla guard: when BLOCK_WRITE_CARVED is OFF, perform the same
++            // block mutation directly via level.setBlock so the hash matches the carved run.
++            // The carved run: BlockCopySystem stages at tick 5, applyBlockWrites applies AFTER
++            // tick 5 completes, syncFromMC at tick 6 captures the new block state into the
++            // snapshot. The first movement tick where ice friction applies is tick 6.
++            // Vanilla path must produce the same observable state: ICE at (8, groundY-1, sz)
++            // first visible to movement at tick 6. We place it AFTER tick 5's tickNonPassenger
++            // loop (here, after applyToMC), so movement at tick 6 sees ICE in both runs.
++            if (!io.github.mainulf.lattice.LatticeServer.BLOCK_WRITE_CARVED
++                    && this.tickCount == 5) {
++                net.minecraft.core.BlockPos spawnPos5 = this.worldData.overworldData().getRespawnData().pos();
++                net.minecraft.world.level.ChunkPos spawnChunk5 = net.minecraft.world.level.ChunkPos.containing(spawnPos5);
++                double sx5 = spawnChunk5.getWorldPosition().getX() + 2.0;
++                double sz5 = spawnChunk5.getWorldPosition().getZ() + 8.0;
++                int groundY5 = ow.getHeight(
++                    net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE,
++                    (int) Math.floor(sx5), (int) Math.floor(sz5));
++                ow.setBlock(
++                    new net.minecraft.core.BlockPos(8, groundY5 - 1, (int) Math.floor(sz5)),
++                    net.minecraft.world.level.block.Blocks.ICE.defaultBlockState(),
++                    net.minecraft.world.level.block.Block.UPDATE_ALL);
++            }
+             // §3 spatial regions auto-drive: repartition by chunk ownership after applyToMC
+             // (positions committed) and before the next syncFromMC (snapshot capture uses
+             // regionFor(id), which must reflect the post-repartition routing map).
+@@ -1212,6 +1237,14 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+                 (int) Math.floor(sx) + i, groundY - 1, (int) Math.floor(sz));
+             overworld.setBlock(icePos, net.minecraft.world.level.block.Blocks.ICE.defaultBlockState(), 3);
+         }
++        // §2.1 block-write oracle: marker ICE block at (0, groundY-1, sz) — the src position
++        // read by BlockCopySystem (hardcoded to x=0, assuming spawnChunkOriginX=0).
++        // Placed BEFORE tick 0 as shared world setup — identical in both vanilla and carved runs.
++        // BlockCopySystem reads this block's opaque state ID at trigger tick 5 and copies it to
++        // the tgt position (8, groundY-1, sz) — item 6's standing block (GRASS→ICE).
++        overworld.setBlock(
++            new net.minecraft.core.BlockPos(0, groundY - 1, (int) Math.floor(sz)),
++            net.minecraft.world.level.block.Blocks.ICE.defaultBlockState(), 3);
+         // Spawn items on the surface (not from height) so friction takes effect immediately.
+         // All items have vx=1.0; ice items (0–4) decay at 0.9604/tick, grass items (5–9) at 0.5880/tick.
+         // Items 0–2 start at age 5975 so they expire (age >= 6000) at tick 25, making the

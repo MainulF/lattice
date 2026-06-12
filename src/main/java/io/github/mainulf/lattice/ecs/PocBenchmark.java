@@ -1,5 +1,9 @@
 package io.github.mainulf.lattice.ecs;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
@@ -40,7 +44,7 @@ import java.util.List;
  */
 public final class PocBenchmark {
 
-    static final int  ENTITIES      = 10_000;
+    static final int  ENTITIES      = Integer.parseInt(System.getProperty("lattice.pocEntities", "10000"));
     private static final int  WARMUP_TICKS  = 200;
     private static final int  MEASURE_TICKS = 500;
     private static final int  TRIALS        = 3;
@@ -74,6 +78,10 @@ public final class PocBenchmark {
         System.out.println("  Folia: no determinism claim.  MCMT: data races.  Bevy: ambiguities.");
         System.out.println("  Lattice draws both curves together. That is the whole thesis.");
         System.out.println("══════════════════════════════════════════════════════════════════════");
+        System.out.println();
+        System.out.println("CSV output:");
+        System.out.println("  " + Path.of("build/poc-singleregion.csv").toAbsolutePath());
+        System.out.println("  " + Path.of("build/poc-multiregion.csv").toAbsolutePath());
     }
 
     // ── §1.6 partition-invariance oracle ────────────────────────────────────────
@@ -148,6 +156,9 @@ public final class PocBenchmark {
         double baseline = Double.NaN;
         long   refHash  = 0L;
 
+        List<String> csvRows = new ArrayList<>();
+        csvRows.add("entities,cores,mspt_ms,compute_ms,commit_ms,speedup,hash");
+
         for (int cores : CORE_COUNTS) {
             double[] mspts     = new double[TRIALS];
             double[] computeMs = new double[TRIALS];
@@ -190,11 +201,17 @@ public final class PocBenchmark {
 
             System.out.printf("  %-8d  %-13.4f  %-12.4f  %-12.4f  %-8.2fx  %016x %s%n",
                 cores, median, compute, commit, speedup, finalHash, hashMark);
+
+            csvRows.add(String.format("%d,%d,%.6f,%.6f,%.6f,%.6f,%016x",
+                ENTITIES, cores, median, compute, commit, speedup, finalHash));
         }
         System.out.println();
         System.out.println("  Compute = entity fan-out (parallel). Commit = applyCommits (serial §1.2).");
         System.out.printf("  Serial fraction ≈ Commit / (Compute + Commit). " +
             "Amdahl ceiling ≈ 1 / serial_fraction.%n");
+
+        Path csvPath = Path.of("build/poc-singleregion.csv");
+        writeCsv(csvPath, csvRows);
     }
 
     // ── A+B multi-region benchmark ──────────────────────────────────────────────
@@ -230,6 +247,9 @@ public final class PocBenchmark {
         double baseline = Double.NaN;
         long   refHash  = 0L;
 
+        List<String> csvRows = new ArrayList<>();
+        csvRows.add("entities,coordA,schedB,axb,mspt_ms,speedup,hash");
+
         for (int[] cfg : cfgs) {
             int A = cfg[0], B = cfg[1];
             double[] mspts = new double[TRIALS];
@@ -262,11 +282,28 @@ public final class PocBenchmark {
 
             System.out.printf("  %-8d  %-8d  %-6s  %-13.4f  %-8.2fx  %016x %s%n",
                 A, B, A + "×" + B + "=" + (A * B), median, speedup, finalHash, hashMark);
+
+            csvRows.add(String.format("%d,%d,%d,%d,%.6f,%.6f,%016x",
+                ENTITIES, A, B, A * B, median, speedup, finalHash));
         }
         System.out.println();
         System.out.println("  A = coordinator parallelism (axis A, Folia model).");
         System.out.println("  B = per-region entity fan-out (axis B, Bevy model).");
         System.out.println("  A×B = total compute concurrency. Serial floor = per-region applyCommits.");
+
+        Path csvPath = Path.of("build/poc-multiregion.csv");
+        writeCsv(csvPath, csvRows);
+    }
+
+    // ── CSV helper ──────────────────────────────────────────────────────────────
+
+    private static void writeCsv(Path path, List<String> rows) {
+        try {
+            Files.createDirectories(path.getParent());
+            Files.write(path, rows);
+        } catch (IOException e) {
+            System.err.println("  WARNING: could not write CSV to " + path + ": " + e.getMessage());
+        }
     }
 
     // ── Helpers (package-private for tests) ─────────────────────────────────────

@@ -75,6 +75,31 @@ public final class LatticeServer implements AutoCloseable {
         System.getProperty("lattice.spatialRegions") != null;
 
     /**
+     * Set via {@code -Dlattice.blockWriteCarved} to enable the {@link BlockCopySystem} carve
+     * (§2.1 block-write replayDiff gate — Option B). When active, {@link BlockCopySystem} is
+     * registered on every region's scheduler; it reads a marker block's opaque state ID from the
+     * frozen block snapshot at trigger tick 5 and stages a {@link Commit#setBlock} write to the
+     * configured target position, exercising the full Commit.setBlock → applyBlockWrites →
+     * Level.setBlock round-trip against vanilla.
+     *
+     * <p>The source/target positions are hard-coded to the oracle scenario layout: source at
+     * (0, 64, 0) (the marker ICE block placed by the scenario patch) and target at (8, 64, 0)
+     * (entity-0's standing position — GRASS → ICE). After tick 5 entity 0 slides at ice
+     * friction in both runs so the hash matches vanilla.
+     *
+     * <p>MC-side wiring still needed for replayDiff (work/server half):
+     * <ol>
+     *   <li>Scenario patch: place a marker ICE block at x=0,y=64,z=0 in the oracle world.</li>
+     *   <li>Vanilla tick-5 guard: call {@code level.setBlock(8,64,0, Blocks.ICE)} at tick 5 in
+     *       the vanilla code path (so the vanilla hash also sees ICE at that position).</li>
+     *   <li>Pass {@code -Dlattice.blockWriteCarved} through {@code parallelArgs} in
+     *       {@code build.gradle.kts} (same as {@code lattice.spatialRegions}).</li>
+     * </ol>
+     */
+    public static final boolean BLOCK_WRITE_CARVED =
+        System.getProperty("lattice.blockWriteCarved") != null;
+
+    /**
      * Singleton reference, set at construction and cleared at {@link #close()}.
      * Used by {@link #stageBombDamage} which is called from the vanilla explosion patch
      * on the GlobalTickThread (inside {@code vanillaTick.run()}, before
@@ -163,6 +188,38 @@ public final class LatticeServer implements AutoCloseable {
                     HealthSystem.ACCESS, Phase.INPUT, 0);
             }
         }
+        if (BLOCK_WRITE_CARVED) {
+            // Oracle scenario layout:
+            //   src = (0, -61, 8) — marker ICE block placed by latticeInitScenario at
+            //                       (spawnChunkOriginX + 0, groundY-1, spawnChunkOriginZ + 8).
+            //                       MC 26.1 default superflat: groundY=-60, groundY-1=-61; sz=8.
+            //                       spawnChunk origin is (0,0) for flat worlds at the origin.
+            //   tgt = (8, -61, 8) — item 6's standing block (initially GRASS, → ICE after tick 5).
+            //                       After tick 5 item 6 slides at ice friction in both runs.
+            // Both positions are in chunk 0 (x=0..15, z=0..15) — chunk 1 is never loaded.
+            // Trigger tick 5 — matches the vanilla tick-5 guard in MinecraftServer.java.
+            //
+            // Registered on schedulers[0] ONLY. BlockCopySystem has ACCESS=OPAQUE and no entity
+            // types, so the scheduler runs it exactly once per tick (serial, not per-entity).
+            // Registering on all N schedulers would stage N duplicate writes to the same pos —
+            // idempotent but wasteful. One region owns the write; applyBlockWrites drains all
+            // regions, so the write is applied regardless of which region's scheduler holds it.
+            //
+            // Block snapshot dependency: src=(0,-61,8) is in chunk (0,0). All oracle entities are
+            // also in chunk (0,0), so blockSnapshots[0] always covers that chunk (entity-driven
+            // capture). The chunk-coverage constraint is a conscious simplification: empty-chunk
+            // snapshot capture is item-4 (ownership-based) work, not item-2.
+            BlockPos src = new BlockPos(0, -61, 8);
+            BlockPos tgt = new BlockPos(8, -61, 8);
+            schedulers[0].register("block-copy", new BlockCopySystem(src, tgt, 5L),
+                BlockCopySystem.ACCESS, Phase.MOVEMENT, 10);
+            // Wire the block snapshot to schedulers[0] if MOVEMENT_CARVED hasn't done it already.
+            // MOVEMENT_CARVED wires all N schedulers in its own block above; when only
+            // BLOCK_WRITE_CARVED is set, schedulers[0] has no snapshot yet.
+            if (!MOVEMENT_CARVED) {
+                schedulers[0].setBlockSource(blockSnapshots[0]);
+            }
+        }
         INSTANCE = this;
     }
 
@@ -191,14 +248,16 @@ public final class LatticeServer implements AutoCloseable {
      * Call BEFORE {@link #tick(Runnable)} so the MOVEMENT-phase snapshot sees fresh data.
      * Safe to call every tick — idempotent for existing entities.
      *
-     * <p>When {@link #MOVEMENT_CARVED} is set, each region's {@link RegionBlockSnapshot} is
-     * captured from the live {@code Level} on this (global tick) thread before ECS systems run,
-     * covering only the chunks occupied by that region's entities. Systems read block data via
-     * {@link io.github.mainulf.lattice.ecs.View#blocks()} — no ECS component pre-flattening.
-     * This is the genuine §2.1 Layer-2 cleanse with per-region snapshot ownership.
+     * <p>When {@link #MOVEMENT_CARVED} or {@link #BLOCK_WRITE_CARVED} is set, each region's
+     * {@link RegionBlockSnapshot} is captured from the live {@code Level} on this (global tick)
+     * thread before ECS systems run, covering only the chunks occupied by that region's entities.
+     * Systems read block data via {@link io.github.mainulf.lattice.ecs.View#blocks()} — no ECS
+     * component pre-flattening. This is the genuine §2.1 Layer-2 cleanse with per-region snapshot
+     * ownership. {@link BlockCopySystem} requires a captured snapshot to read the marker ICE
+     * block's state ID at its source position.
      */
     public void syncFromMC(Iterable<? extends Entity> entities) {
-        if (MOVEMENT_CARVED || PICKUP_CARVED || HEALTH_CARVED) {
+        if (MOVEMENT_CARVED || PICKUP_CARVED || HEALTH_CARVED || BLOCK_WRITE_CARVED) {
             // First pass: collect entities, partition chunk keys by region.
             List<Entity> entityList = new ArrayList<>();
             @SuppressWarnings("unchecked")

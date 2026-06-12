@@ -187,7 +187,7 @@ tasks.named<JavaExec>("runServer") {
     // Multi-region / parallelism flags: accept via -Dlattice.* on the Gradle command line.
     // Gradle sets -D args as JVM properties on the build JVM; we read them here and forward
     // to the server JVM so the syntax ./gradlew runServer -Dlattice.regions=4 works as written.
-    listOf("lattice.regions", "lattice.coordCores", "lattice.schedCores", "lattice.hashVerbose", "lattice.spatialRegions").forEach { key ->
+    listOf("lattice.regions", "lattice.coordCores", "lattice.schedCores", "lattice.hashVerbose", "lattice.spatialRegions", "lattice.blockWriteCarved").forEach { key ->
         val v = System.getProperty(key)
         if (v != null) jvmArgs("-D$key=$v")
     }
@@ -213,6 +213,7 @@ tasks.register<JavaExec>("runPocBenchmark") {
     javaLauncher.set(javaToolchains.launcherFor {
         languageVersion.set(JavaLanguageVersion.of(26))
     })
+    System.getProperty("lattice.pocEntities")?.let { jvmArgs("-Dlattice.pocEntities=$it") }
 }
 
 tasks.register<JavaExec>("runWorldgenBenchmark") {
@@ -307,7 +308,7 @@ tasks.register("replayDiff") {
         // Usage: ./gradlew replayDiff -Dlattice.regions=4 -Dlattice.schedCores=4
         // Vanilla always runs without parallelism flags (it is the 1-core reference).
         val parallelArgs = buildList {
-            listOf("lattice.regions", "lattice.coordCores", "lattice.schedCores", "lattice.spatialRegions").forEach { key ->
+            listOf("lattice.regions", "lattice.coordCores", "lattice.schedCores", "lattice.spatialRegions", "lattice.blockWriteCarved").forEach { key ->
                 System.getProperty(key)?.let { add("-D$key=$it") }
             }
         }

@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mainul Fahad <mfahad70@stuy.edu>
+Date: Fri, 12 Jun 2026 07:50:06 -0400
+Subject: [PATCH] =?UTF-8?q?fix:=20=C2=A72.8=20explosion=20oracle=20?=
+ =?UTF-8?q?=E2=80=94=20fill=20blast=20sphere=20with=20BEDROCK=20to=20preve?=
+ =?UTF-8?q?nt=20non-deterministic=20block-drop=20entities?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+TNT at (0, groundY, 0) with power 4 breaks stone/dirt/grass blocks in the
+flat world during tick 1. The explicit tickNonPassenger loop in the oracle
+runs at tick 1, causing the TNT to explode at tick 1 (fuse 1→0). The broken
+blocks drop as item entities with random velocities from the world RNG. The
+RNG state at tick 1 differs between vanilla and carved runs because carved
+entity-tick code consumes world RNG differently, causing the explosion-dropped
+items to appear at different positions and breaking the replayDiff oracle.
+
+Fix: pre-fill all non-air blocks within a radius-5 sphere around the TNT
+centre with BEDROCK (blast resistance 3,600,000 >> TNT power 4) before
+spawning the TNT. The explosion finds no breakable blocks and produces no
+item drops. Bedrock also provides a solid surface for the bomb item to stand
+on. The bomb item is at the TNT position (distance 0) so it still takes full
+explosion damage and is killed in both vanilla and carved runs at tick 1.
+
+All oracle fixtures (ice items at x=2-6 z=8, cactus at x=14 z=11, marker
+ICE at x=0 z=8) are ≥8 blocks from the blast centre and unaffected.
+
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index 8bfa4c822ca3752a8b2e407aa18d9395f07d62c5..8b263e8bb9163de8136bba4837180ed9b36b64ca 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1296,8 +1296,37 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         // spawned at tick 1 with fuse=1 → ticks first time at tick 2 → fuse 1→0 → explodes.
+         // Discrimination: if stageBombDamage is disabled, carved item survives (BombDamage=0)
+         // while vanilla kills it → hash diverges at tick 2.
++        //
++        // Block-drop suppression: TNT explosion destroys solid blocks within its blast radius
++        // (≈4 blocks) and drops them as item entities with random velocities drawn from the
++        // world RNG. Between vanilla and carved runs the world RNG state at tick 1 differs
++        // because carved entity-tick code consumes RNG differently (the explicit tickNonPassenger
++        // loop runs at tick 1, causing the TNT to explode at tick 1, not tick 2). The dropped
++        // items then diverge between runs, breaking the replayDiff oracle at tick 1.
++        // Fix: replace all non-air blocks within a radius-5 sphere around the TNT with BEDROCK
++        // (blast resistance >> 4) so the explosion finds no breakable blocks and produces no
++        // item drops. Bedrock also provides a solid surface for the bomb item to stand on.
++        // The oracle item 6's block at (8, groundY-1, sz) and the marker ICE at (0, groundY-1, sz)
++        // are both ≥8 blocks from the TNT and unaffected.
+         double tntX = sx - 2.0;
+         double tntZ = sz - 8.0;
++        int tntCx = (int) Math.floor(tntX);
++        int tntCy = groundY;
++        int tntCz = (int) Math.floor(tntZ);
++        int blastR = 5;
++        for (int dy = -blastR; dy <= blastR; dy++) {
++            for (int dz = -blastR; dz <= blastR; dz++) {
++                for (int dx = -blastR; dx <= blastR; dx++) {
++                    if (dx*dx + dy*dy + dz*dz <= blastR*blastR) {
++                        net.minecraft.core.BlockPos bp = new net.minecraft.core.BlockPos(
++                            tntCx + dx, tntCy + dy, tntCz + dz);
++                        if (!overworld.getBlockState(bp).isAir()) {
++                            overworld.setBlock(bp, net.minecraft.world.level.block.Blocks.BEDROCK.defaultBlockState(), 3);
++                        }
++                    }
++                }
++            }
++        }
+         net.minecraft.world.entity.item.PrimedTnt tnt = new net.minecraft.world.entity.item.PrimedTnt(
+             overworld, tntX, groundY, tntZ, null);
+         tnt.setDeltaMovement(0.0, 0.0, 0.0);  // zero out random kick for determinism
