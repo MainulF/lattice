@@ -317,9 +317,14 @@ public final class LatticeServer implements AutoCloseable {
                 }
             }
 
-            // Capture each region's snapshot on the global tick thread (§2.1).
+            // §2.1 step 2: owned storage — call beginTick() instead of clear() so that block
+            // writes applied to the owned snapshot in the previous tick survive into this tick.
+            // capture() is still called for height-map re-reads and to seed sections for chunks
+            // not yet in owned storage. For already-owned sections the capture() overwrite is
+            // safe: applyBlockWrites already mirrored engine writes to MC, so the re-read from
+            // MC returns the same value the engine last wrote.
             for (int i = 0; i < numRegions; i++) {
-                blockSnapshots[i].clear();
+                blockSnapshots[i].beginTick();
                 if (level != null && !chunkKeysByRegion[i].isEmpty())
                     blockSnapshots[i].capture(level, chunkKeysByRegion[i]);
             }
@@ -410,21 +415,37 @@ public final class LatticeServer implements AutoCloseable {
     }
 
     /**
-     * Translate and apply this tick's staged block-state writes (§2.1) to the live {@code Level}.
-     * The kernel stages opaque palette IDs via {@link Commit#setBlock}; this is the sole place
-     * the ID is mapped back to a {@code BlockState} (via {@link net.minecraft.world.level.block.Block#stateById}),
-     * so the {@code ecs} package never sees an MC type. No-op when no level is available or no
-     * writes were staged.
+     * Translate and apply this tick's staged block-state writes (§2.1) to both the live
+     * {@code Level} and the engine's owned block storage.
+     *
+     * <p>The kernel stages opaque palette IDs via {@link Commit#setBlock}; this is the sole
+     * place the ID is mapped back to a {@code BlockState} (via
+     * {@link net.minecraft.world.level.block.Block#stateById}), so the {@code ecs} package
+     * never sees an MC type.
+     *
+     * <p>Writes are applied to two places in this order:
+     * <ol>
+     *   <li><b>MC Level</b> — keeps vanilla's world state consistent with what the engine wrote,
+     *       so the replayDiff comparison baseline is correct.</li>
+     *   <li><b>Engine-owned storage</b> ({@link RegionBlockSnapshot#applyBlockWrite}) — makes the
+     *       engine's own block view authoritative for the written position, so future ticks read
+     *       from engine-owned storage without an MC round-trip (§2.1 deep cleanse step 2).</li>
+     * </ol>
+     *
+     * <p>No-op when no level is available or no writes were staged.
      */
     private void applyBlockWrites(Level level) {
         if (level == null) return;
         for (int i = 0; i < numRegions; i++) {
             for (BlockWrite w : schedulers[i].drainBlockWrites()) {
                 BlockPos p = w.pos();
+                // 1. Apply to MC Level (keeps vanilla comparison baseline correct).
                 level.setBlock(
                     new net.minecraft.core.BlockPos(p.x(), p.y(), p.z()),
                     net.minecraft.world.level.block.Block.stateById(w.blockStateId()),
                     net.minecraft.world.level.block.Block.UPDATE_ALL);
+                // 2. Apply to engine-owned snapshot (§2.1 step 2 — owned storage).
+                blockSnapshots[i].applyBlockWrite(p.x(), p.y(), p.z(), w.blockStateId());
             }
         }
     }

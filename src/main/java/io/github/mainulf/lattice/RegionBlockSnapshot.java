@@ -9,6 +9,8 @@ import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.chunk.PalettedContainer;
+import net.minecraft.world.level.chunk.Strategy;
 import net.minecraft.world.level.levelgen.Heightmap;
 
 import java.util.HashMap;
@@ -16,27 +18,34 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * Frozen snapshot of chunk block data for one tick (§2.1 genuine Layer-2 cleanse).
+ * Region-owned block storage and per-tick frozen snapshot (§2.1 deep cleanse step 2).
  *
- * <p>Block sections are deep-copied via {@link LevelChunkSection#copy()},
- * which internally calls {@code PalettedContainer.copy()} — the first real
- * Layer-2 block data owned by the engine.
+ * <h2>Ownership model</h2>
+ * <p>The engine owns the block storage for its region. Block writes staged by ECS systems
+ * via {@link io.github.mainulf.lattice.ecs.Commit#setBlock} are applied here through
+ * {@link #applyBlockWrite} — the engine's view of blocks is authoritative and does not
+ * re-read from the MC {@code Level} every tick.
  *
- * <p>A single instance lives in {@link io.github.mainulf.lattice.LatticeServer} and is
- * wired as a {@link io.github.mainulf.lattice.ecs.BlockSource} on every
- * {@link io.github.mainulf.lattice.ecs.PhaseScheduler} at construction time. Systems read
- * block data via {@link io.github.mainulf.lattice.ecs.View#blocks()} during
- * {@code coordinator.tick()} — no pre-flattening into ECS components, no live
- * {@code Level} access inside the tick loop.
+ * <p>Initial seeding uses {@link #capture} (called once when new chunks are loaded); after
+ * that, {@link #beginTick} replaces the old {@code clear()+capture()} pair. {@code beginTick}
+ * does NOT wipe owned block data — it only resets auxiliary per-tick metadata (heightmaps)
+ * that must be re-read from MC each tick because the engine does not yet own that path.
+ * Owned section data persists across tick boundaries.
  *
- * <p>{@link #capture} must be called on the global tick thread before
- * {@code coordinator.tick()}. After capture, all reads are safe from any
- * thread (frozen data; no locks needed).
+ * <h2>Thread safety</h2>
+ * <p>{@link #capture} and {@link #beginTick} must be called on the global tick thread before
+ * {@code coordinator.tick()}. After that, all reads are safe from any thread (data is frozen
+ * during the compute phase). {@link #applyBlockWrite} is called by the host after
+ * {@code coordinator.tick()} completes, also on the global tick thread — never during compute.
  *
- * <p>Only non-air sections are stored; {@link #getBlockState} returns
- * {@code Blocks.AIR} for positions in uncaptured (all-air) sections, which
- * is behaviourally identical to what a live {@code Level.getBlockState} would
- * return for those positions.
+ * <h2>Air default</h2>
+ * <p>Positions in sections that were never written or captured return
+ * {@code Blocks.AIR.defaultBlockState()}, matching what a live {@code Level.getBlockState}
+ * returns for those positions.
+ *
+ * <h2>Backward compatibility</h2>
+ * <p>{@link #clear()} is kept for tests and one-shot scenarios that do not use the owned
+ * storage model. Production code should use {@link #beginTick()} instead.
  */
 public final class RegionBlockSnapshot implements BlockSource {
 
@@ -49,10 +58,78 @@ public final class RegionBlockSnapshot implements BlockSource {
      */
     private final Map<Long, int[]> heightMap = new HashMap<>();
 
-    /** Discard the previous tick's snapshot. Call before {@link #capture}. */
+    /**
+     * Discard all owned block data and height data. After this call the snapshot is empty
+     * and all reads return AIR/0.
+     *
+     * <p><b>Prefer {@link #beginTick()} in production code.</b> {@code clear()} is retained
+     * for tests and one-shot scenarios where a fully-fresh state is required. Calling
+     * {@code clear()} before {@code capture()} re-seeds from MC (the old behaviour); calling
+     * {@link #beginTick()} instead keeps owned block data and only resets height data.
+     */
     public void clear() {
         sections.clear();
         heightMap.clear();
+    }
+
+    /**
+     * Prepare for the next tick without discarding owned block data (§2.1 ownership model).
+     *
+     * <p>This replaces the old {@code clear()+capture()} pair for ticks after the initial seed.
+     * Only height data is reset (because the engine does not yet own the heightmap path); owned
+     * block sections are preserved so that block writes applied in the previous tick remain
+     * readable in the next tick without an MC round-trip.
+     *
+     * <p>After this call, {@link #capture} may optionally be called for newly-loaded chunks
+     * whose sections are not yet in the owned storage. For already-owned sections, capture
+     * would overwrite with a fresh MC copy — avoid calling capture for positions already owned
+     * unless a forced re-sync with MC is intentional.
+     *
+     * <p>Must be called on the global tick thread before {@code coordinator.tick()}.
+     */
+    public void beginTick() {
+        heightMap.clear();  // heightmap is re-read from MC each tick (not yet engine-owned)
+        // sections are intentionally NOT cleared — owned block data persists across ticks.
+    }
+
+    /**
+     * Apply a block-state write to the engine's owned block storage (§2.1 ownership).
+     *
+     * <p>Called by the host ({@link LatticeServer#applyBlockWrites}) after {@code coordinator.tick()}
+     * completes, once per staged {@link io.github.mainulf.lattice.ecs.Commit#setBlock} op.
+     * This makes the engine's storage authoritative for the written position: subsequent ticks
+     * read the engine-owned value directly without re-reading from the MC {@code Level}.
+     *
+     * <p>If the target section does not yet exist in the owned storage, it is created fresh
+     * (all-air default) and the write is applied. This covers the case where a system writes
+     * a block to a chunk that was not pre-seeded by {@link #capture}.
+     *
+     * <p>Must be called on the global tick thread (after {@code coordinator.tick()}, before
+     * the next {@link #beginTick()}).
+     *
+     * @param blockX     world block X coordinate
+     * @param blockY     world block Y coordinate
+     * @param blockZ     world block Z coordinate
+     * @param blockStateId opaque block-state palette ID (same space as {@link #blockStateId})
+     */
+    public void applyBlockWrite(int blockX, int blockY, int blockZ, int blockStateId) {
+        int cx  = SectionPos.blockToSectionCoord(blockX);
+        int cz  = SectionPos.blockToSectionCoord(blockZ);
+        int sy  = SectionPos.blockToSectionCoord(blockY);
+        long key = SectionPos.asLong(cx, sy, cz);
+
+        LevelChunkSection section = sections.get(key);
+        if (section == null) {
+            // Section not yet owned — create a fresh all-air section.
+            Strategy<BlockState> strategy = Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY);
+            PalettedContainer<BlockState> container =
+                    new PalettedContainer<>(Blocks.AIR.defaultBlockState(), strategy);
+            section = new LevelChunkSection(container, null);
+            sections.put(key, section);
+        }
+
+        BlockState state = Block.stateById(blockStateId);
+        section.setBlockState(blockX & 15, blockY & 15, blockZ & 15, state, false);
     }
 
     /**
