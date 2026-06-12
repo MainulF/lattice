@@ -4,6 +4,99 @@ Lightweight ADR log. Append a dated entry for every pinned choice.
 
 ---
 
+## 2026-06-12 — §2.1 region-owned chunk storage: applyBlockWrite + beginTick (step 2)
+
+**Context:** After step 1 (per-region snapshot arrays, item-4 step 1), each `RegionBlockSnapshot`
+was still a pure re-capture from the live MC `Level` every tick: `clear()` discarded the previous
+tick's data, `capture()` re-read `LevelChunkSection.copy()` from the server. Block writes staged
+via `Commit.setBlock` were applied to the MC `Level` by `applyBlockWrites` but never fed back into
+the engine's own snapshot — so the engine's view of a block it just wrote was only consistent with
+MC on the next tick's `capture()`, not because the engine owned the data. The goal of §2.1 is for
+block writes staged through `Commit.setBlock` to apply to region-owned storage, and for the
+engine's view of blocks to be served from storage it owns.
+
+**Decision:** Introduce `applyBlockWrite` and `beginTick` on `RegionBlockSnapshot`; wire both
+into `LatticeServer`; change `syncFromMC` to call `beginTick()` instead of `clear()`.
+
+### What this IS
+
+- **`RegionBlockSnapshot.applyBlockWrite(bx, by, bz, blockStateId)`** — writes a block-state
+  into the engine's owned `sections` map using the same `SectionPos.blockToSectionCoord`
+  arithmetic as `getBlockState`/`blockStateId`. If the target section does not yet exist in the
+  owned map, a fresh all-air `PalettedContainer`-backed `LevelChunkSection` is created (using
+  `Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY)`). After this call the engine's
+  snapshot is authoritative for that position — no MC round-trip needed to read it back.
+
+- **`RegionBlockSnapshot.beginTick()`** — the per-tick-boundary method that replaces
+  `clear()+capture()`. Clears only the `heightMap` (not yet engine-owned); the `sections` map
+  is intentionally **not** cleared so that block writes applied in the previous tick survive into
+  the next tick. Production code should call `beginTick()` rather than `clear()`.
+
+- **`LatticeServer.applyBlockWrites` (updated)** — after writing to the MC `Level` (to keep the
+  vanilla comparison baseline correct for `replayDiff`), now also calls
+  `blockSnapshots[i].applyBlockWrite(...)` for every staged write. The engine's storage therefore
+  tracks every block it writes without waiting for the next `capture()`.
+
+- **`LatticeServer.syncFromMC` (updated)** — calls `blockSnapshots[i].beginTick()` instead of
+  `blockSnapshots[i].clear()` before `capture()`. The owned section data survives the tick
+  boundary; `capture()` is still called immediately after for height-maps and new-chunk seeding
+  (see below).
+
+- **Oracle test (`RegionBlockSnapshotOwnershipTest`, 5 cases)** — written first per 4b.0 method,
+  failing to compile on HEAD for the right reason. Asserts: write is immediately readable; write
+  survives `beginTick()`; unwritten positions stay AIR after `beginTick()`; MC-captured data also
+  survives `beginTick()` without re-capture; section-key arithmetic is consistent at negative
+  world-Y (`blockY = -61`).
+
+### What this IS NOT (honest scope)
+
+- **Not full MC-decoupling.** `capture()` is still called every tick. It re-reads height-maps
+  (the engine does not yet own the heightmap path) and seeds sections for newly loaded chunks
+  not yet in the owned storage. The `clear()+capture()` → `beginTick()+capture()` change is
+  the smallest honest slice: owned section data persists, but the per-tick MC read is not yet
+  eliminated.
+
+- **Re-capture is idempotent for written sections** (not a correctness hazard). For sections
+  already in the owned map, `capture()` overwrites with a fresh MC copy — but since
+  `applyBlockWrites` already called `level.setBlock(...)` for every engine-written block, the
+  MC `Level` contains the same data the engine owns. The re-read returns identical values.
+  Eliminating the re-capture for already-owned sections (true full decoupling) requires owning
+  the height-map path and is deferred.
+
+- **`clear()` is kept for backward compatibility.** Existing unit tests that do a full-reset
+  before seeding a custom section continue to work. New production code uses `beginTick()`.
+
+- **No patch changes.** The `work/server/` patch set is unchanged. All MC-side wiring
+  (`applyBlockWrites → level.setBlock`) was already in place from step 1.
+
+### Invariants established
+
+- **`applyBlockWrite` section-key arithmetic must match `getBlockState`:** both use
+  `SectionPos.blockToSectionCoord(blockY)` and `SectionPos.asLong(cx, sy, cz)`. Any divergence
+  would cause a write at position P to be invisible to the read at position P.
+- **`beginTick()` must NOT clear `sections`** — clearing them would discard owned block writes
+  and revert the engine to the re-capture-only model after one tick.
+- **`applyBlockWrites` must write to BOTH MC Level and owned snapshot** (in that order) — MC
+  first keeps the `replayDiff` comparison baseline correct; snapshot second keeps the engine
+  authoritative. Swapping the order is harmless; omitting either half breaks either gate
+  correctness or the ownership model.
+- **`ecs/` boundary is clean:** `applyBlockWrite` and `beginTick` are on `RegionBlockSnapshot`
+  (root package, MC-aware). `BlockSource` (in `ecs/`, MC-free) is unchanged. Unit tests that
+  run without an MC bootstrap are unaffected.
+
+### Files changed
+
+| File | Change |
+|---|---|
+| `RegionBlockSnapshot.java` | New: `applyBlockWrite(bx,by,bz,stateId)` + `beginTick()`; updated class-level javadoc; added `PalettedContainer`/`Strategy` imports |
+| `LatticeServer.java` | `applyBlockWrites`: also calls `snapshot.applyBlockWrite` per write; `syncFromMC`: calls `beginTick()` instead of `clear()` |
+| `test/RegionBlockSnapshotOwnershipTest.java` | New: 5 oracle tests (written first, compiled-fail on HEAD) |
+
+**Gate:** all 165 tests GREEN; all five `replayDiff` gates PASS 30/30 (plain; spatialRegions;
+blockWriteCarved; regions=4/schedCores=4; spatialRegions+regions=4/schedCores=4).
+
+---
+
 ## 2026-06-05 — §2.1 per-region block snapshot ownership
 
 **Context:** `LatticeServer` held one shared `RegionBlockSnapshot` wired to all region schedulers.
