@@ -28,6 +28,15 @@ tasks.test {
         "--add-modules", "jdk.incubator.vector",
         "--enable-native-access=ALL-UNNAMED"
     )
+    // Forward lattice.* system properties from the Gradle JVM to the test JVM so that
+    // flag-conditional tests (e.g. MOVEMENT_CARVED oracle) are exercisable via
+    // ./gradlew test -Dlattice.movementCarved=true without editing the build file.
+    listOf("lattice.movementCarved", "lattice.ageCarved", "lattice.pickupCarved",
+            "lattice.fireCarved", "lattice.healthCarved", "lattice.spatialRegions",
+            "lattice.blockWriteCarved", "lattice.regions").forEach { key ->
+        val v = System.getProperty(key)
+        if (v != null) jvmArgs("-D$key=$v")
+    }
 }
 
 // Make VectorNoiseKernel.java compile with the incubating Vector API module.

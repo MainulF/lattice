@@ -264,6 +264,99 @@ class LatticeServerTest {
         }
     }
 
+    // ── §2.3 entity SoA authority flip ───────────────────────────────────────
+
+    /**
+     * Oracle test for the §2.3 authority flip: once Position/Velocity are seeded into ECS,
+     * subsequent calls to {@code seedPositionOnce}/{@code seedVelocityOnce} must be no-ops —
+     * stale MC values must not overwrite engine-owned components.
+     *
+     * <p>This tests the guarded path used by {@link LatticeServer#syncFromMC} when
+     * {@code MOVEMENT_CARVED} is set. The mechanism is the same seed-once pattern used by
+     * {@code seedAgeOnce}, {@code seedPickupDelayOnce}, etc.
+     *
+     * <p>Fail-first (HEAD): before the mechanism, Position/Velocity have no seed-once guard
+     * (syncFromMC calls {@code syncEntity} which always overwrites via {@code spawn}).
+     * This oracle test does not call {@code syncEntity}; it directly calls
+     * {@code seedPositionOnce}/{@code seedVelocityOnce} which are the new guarded methods.
+     * On HEAD these methods do not exist, so the test fails to compile.
+     * After the mechanism, they exist and return without writing when the component is present.
+     *
+     * <p>MC-free: uses package-private {@code seedPositionOnce}/{@code seedVelocityOnce} and
+     * direct store access. No MC bootstrap required.
+     */
+    @Test
+    void soaAuthority_seedPositionOnce_isNoOpForExistingComponent() {
+        try (LatticeServer server = new LatticeServer(1)) {
+            // Seed entity 1 with initial position (simulates first syncFromMC).
+            server.syncEntity(1L, 0.0, 100.0, 0.0,  0.0, -0.04, 0.0);
+            assertEquals(100.0, server.store().get(1L, Position.class).y(), 1e-9,
+                "initial seed must set y=100");
+
+            // Simulate ECS having moved the entity (committed a new Position after tick 1).
+            server.store().set(1L, new Position(0.0, 99.5, 0.0));
+            assertEquals(99.5, server.store().get(1L, Position.class).y(), 1e-9,
+                "ECS position after tick 1 must be 99.5");
+
+            // Simulate syncFromMC on tick 2: MC provides the stale pre-tick-1 value (y=100).
+            // seedPositionOnce must be a no-op — ECS already has Position for this entity.
+            server.seedPositionOnce(1L, 0.0, 100.0, 0.0);
+
+            assertEquals(99.5, server.store().get(1L, Position.class).y(), 1e-9,
+                "seedPositionOnce must be a no-op when Position already exists in ECS " +
+                "(§2.3 authority flip: engine owns Position after first sync)");
+        }
+    }
+
+    /**
+     * Mirror of {@code soaAuthority_seedPositionOnce_isNoOpForExistingComponent} for Velocity.
+     * Verifies the seed-once guard is applied consistently to both components.
+     */
+    @Test
+    void soaAuthority_seedVelocityOnce_isNoOpForExistingComponent() {
+        try (LatticeServer server = new LatticeServer(1)) {
+            // Seed entity 1 with initial velocity (simulates first syncFromMC).
+            server.syncEntity(1L, 0.0, 100.0, 0.0,  0.0, -0.04, 0.0);
+            assertEquals(-0.04, server.store().get(1L, Velocity.class).dy(), 1e-9,
+                "initial seed must set dy=-0.04");
+
+            // Simulate ECS updating velocity after tick 1 (gravity applied again).
+            server.store().set(1L, new Velocity(0.0, -0.08, 0.0));
+            assertEquals(-0.08, server.store().get(1L, Velocity.class).dy(), 1e-9,
+                "ECS velocity after tick 1 must be dy=-0.08");
+
+            // Simulate syncFromMC on tick 2: MC provides the stale pre-tick-1 value.
+            server.seedVelocityOnce(1L, 0.0, -0.04, 0.0);
+
+            assertEquals(-0.08, server.store().get(1L, Velocity.class).dy(), 1e-9,
+                "seedVelocityOnce must be a no-op when Velocity already exists in ECS " +
+                "(§2.3 authority flip: engine owns Velocity after first sync)");
+        }
+    }
+
+    /**
+     * Positive case: {@code seedPositionOnce} and {@code seedVelocityOnce} DO set the
+     * component when the entity has never been seen before (first syncFromMC for a new entity).
+     */
+    @Test
+    void soaAuthority_seedOnce_seedsFreshEntity() {
+        try (LatticeServer server = new LatticeServer(1)) {
+            // Entity 5 has never been seeded — store has no record of it.
+            assertNull(server.store().get(5L, Position.class),
+                "fresh entity must not have Position before first seed");
+
+            // First call to seedPositionOnce must register and set the component.
+            server.store().spawn(5L);  // register entity (simulates syncFromMC pre-step)
+            server.seedPositionOnce(5L, 3.0, 50.0, 7.0);
+            server.seedVelocityOnce(5L, 0.1, -0.04, 0.2);
+
+            assertEquals(50.0, server.store().get(5L, Position.class).y(), 1e-9,
+                "seedPositionOnce must set y=50 for a fresh entity");
+            assertEquals(-0.04, server.store().get(5L, Velocity.class).dy(), 1e-9,
+                "seedVelocityOnce must set dy=-0.04 for a fresh entity");
+        }
+    }
+
     // ── Critical-path item 3: chunk-ownership spatial regions ──────────────────
 
     /**

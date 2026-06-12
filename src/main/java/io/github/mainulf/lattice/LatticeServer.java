@@ -122,6 +122,11 @@ public final class LatticeServer implements AutoCloseable {
     // between-tick sync (syncFromMC / applyToMC) and is only valid after a repartition.
     private final HashMap<Long, Integer> entityRegionIndex = new HashMap<>();
 
+    // §2.3 B3: cache Level.getMinY() so applyToMC does not call it via item.level() every tick.
+    // Seeded on first sync (first entity seen in syncFromMC). MIN_Y is a world constant for a
+    // given dimension; no drift concern. Initialised to Integer.MIN_VALUE as sentinel.
+    private int cachedMinY = Integer.MIN_VALUE;
+
     // §2.1 block snapshots: one per region, each capturing only that region's entities' chunks.
     // Per-region ownership means each snapshot's chunk set is exactly the set of chunks
     // occupied by that region's entities — no spurious inter-region chunk reads.
@@ -294,9 +299,15 @@ public final class LatticeServer implements AutoCloseable {
             Set<Long>[] chunkKeysByRegion = new Set[numRegions];
             for (int i = 0; i < numRegions; i++) chunkKeysByRegion[i] = new HashSet<>();
             Level level = levelHint;
+            if (level != null && cachedMinY == Integer.MIN_VALUE) {
+                cachedMinY = level.getMinY();
+            }
             for (Entity e : entities) {
                 entityList.add(e);
-                if (level == null) level = e.level();
+                if (level == null) {
+                    level = e.level();
+                    if (cachedMinY == Integer.MIN_VALUE) cachedMinY = level.getMinY();
+                }
                 int ri = regionFor(e.getId());
                 chunkKeysByRegion[ri].add(ChunkPos.pack(
                         SectionPos.blockToSectionCoord(Mth.floor(e.getX())),
@@ -330,9 +341,18 @@ public final class LatticeServer implements AutoCloseable {
             }
 
             // Second pass: sync positions/velocities and seed per-entity components.
+            // §2.3 authority flip: once an entity is known to ECS, Position and Velocity are
+            // engine-owned. Only seed them on first encounter; subsequent MC reads are ignored
+            // so stale MC values cannot reset what ECS computed. Mirrors the seedAgeOnce/
+            // seedPickupDelayOnce/etc. pattern. The entity is still registered (spawn with no
+            // components) so that other per-entity calls below have a valid store entry.
             for (Entity e : entityList) {
                 Vec3 v = e.getDeltaMovement();
-                syncEntity(e.getId(), e.getX(), e.getY(), e.getZ(), v.x, v.y, v.z);
+                long id = e.getId();
+                // Register entity in the store (no-op if already exists).
+                stores[regionFor(id)].spawn(id);
+                seedPositionOnce(id, e.getX(), e.getY(), e.getZ());
+                seedVelocityOnce(id, v.x, v.y, v.z);
                 syncFluidStatus(e);
                 seedAgeOnce(e);
                 seedPickupDelayOnce(e);
@@ -342,6 +362,7 @@ public final class LatticeServer implements AutoCloseable {
             }
         } else {
             for (Entity e : entities) {
+                if (cachedMinY == Integer.MIN_VALUE) cachedMinY = e.level().getMinY();
                 Vec3 v = e.getDeltaMovement();
                 syncEntity(e.getId(), e.getX(), e.getY(), e.getZ(), v.x, v.y, v.z);
                 seedAgeOnce(e);
@@ -395,7 +416,9 @@ public final class LatticeServer implements AutoCloseable {
                     // prevents vanilla from discarding first; ECS position is authoritative here
                     // (MovementSystem already ran). Uses pos.y() not e.getY() so the value is
                     // consistent with what applyToMC wrote via setPos above.
-                    if (!item.isRemoved() && pos != null && pos.y() < item.level().getMinY() - 64) {
+                    // cachedMinY is seeded by syncFromMC on the first entity seen; safe to use
+                    // here because applyToMC always follows syncFromMC in the server loop.
+                    if (!item.isRemoved() && pos != null && pos.y() < cachedMinY - 64) {
                         item.discard();
                         stores[ri].kill(id);
                     }
@@ -596,10 +619,43 @@ public final class LatticeServer implements AutoCloseable {
      * Extracted from {@link #syncFromMC} so tests can drive the routing path
      * without requiring real MC {@code Entity} instances.
      *
+     * <p>Always seeds/updates Position and Velocity, even for entities already in the store.
+     * Use for initial spawn, repartition, and test routing. The §2.3 authority flip (seed-once
+     * for existing entities) lives in the {@link #syncFromMC} path; see
+     * {@link #seedPositionOnce} and {@link #seedVelocityOnce}.
+     *
      * <p>Package-private for unit tests; called by {@link #syncFromMC}.
      */
     void syncEntity(long id, double x, double y, double z, double dx, double dy, double dz) {
         stores[regionFor(id)].spawn(id, new Position(x, y, z), new Velocity(dx, dy, dz));
+    }
+
+    /**
+     * §2.3 seed-once for Position and Velocity — called from {@link #syncFromMC} when
+     * {@link #MOVEMENT_CARVED} is set. Once an entity is in the store, ECS owns Position
+     * and Velocity; this call is a no-op for existing entities.
+     *
+     * <p>Package-private so the oracle test can exercise the guarded path without a real MC
+     * entity.
+     */
+    void seedPositionOnce(long id, double x, double y, double z) {
+        int ri = regionFor(id);
+        if (!stores[ri].has(id, Position.class)) {
+            stores[ri].set(id, new Position(x, y, z));
+        }
+    }
+
+    /**
+     * §2.3 seed-once for Velocity — called from {@link #syncFromMC} when
+     * {@link #MOVEMENT_CARVED} is set. Parallel to {@link #seedPositionOnce}.
+     *
+     * <p>Package-private for the oracle test.
+     */
+    void seedVelocityOnce(long id, double dx, double dy, double dz) {
+        int ri = regionFor(id);
+        if (!stores[ri].has(id, Velocity.class)) {
+            stores[ri].set(id, new Velocity(dx, dy, dz));
+        }
     }
 
     /** Package-private test accessor — returns the current routing-region index for an entity. */
