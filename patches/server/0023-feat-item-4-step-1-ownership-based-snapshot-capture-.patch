@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mainul Fahad <mfahad70@stuy.edu>
+Date: Fri, 12 Jun 2026 08:05:46 -0400
+Subject: [PATCH] =?UTF-8?q?feat:=20item-4=20step=201=20=E2=80=94=20ownersh?=
+ =?UTF-8?q?ip-based=20snapshot=20capture=20via=20loaded=20chunk=20keys?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Add ChunkMap.latticeVisibleChunkKeys() to expose the private visibleChunkMap
+keySet. Update MinecraftServer syncFromMC call to pass all loaded chunk keys
+when SPATIAL_REGIONS is active, so LatticeServer can route each chunk to its
+owning region's snapshot set (not just entity-occupied chunks).
+
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index 8b263e8bb9163de8136bba4837180ed9b36b64ca..5c1d7f9fc65e31f62e9d724d72ba4116d6584068 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1028,7 +1028,14 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+                         || io.github.mainulf.lattice.LatticeServer.PICKUP_CARVED
+                         || io.github.mainulf.lattice.LatticeServer.HEALTH_CARVED
+                         || io.github.mainulf.lattice.LatticeServer.BLOCK_WRITE_CARVED) {
+-                    lattice.syncFromMC(ow.getAllEntities());
++                    // Item-4: pass all loaded chunk keys so syncFromMC includes every chunk a
++                    // region owns in its snapshot, not just entity-occupied chunks.
++                    // latticeVisibleChunkKeys() is a Lattice patch accessor on ChunkMap that
++                    // copies the private visibleChunkMap keySet — O(loaded-chunks), negligible.
++                    Iterable<Long> loadedChunkKeys = io.github.mainulf.lattice.LatticeServer.SPATIAL_REGIONS
++                        ? ow.getChunkSource().chunkMap.latticeVisibleChunkKeys()
++                        : null;
++                    lattice.syncFromMC(ow.getAllEntities(), ow, loadedChunkKeys);
+                 }
+                 // Explicit entity tick loop — runs INSIDE vanillaTick (after syncFromMC, before
+                 // coordinator.tick()) so that PrimedTnt fires while BombDamage staging is still
+diff --git a/net/minecraft/server/level/ChunkMap.java b/net/minecraft/server/level/ChunkMap.java
+index 57331674cd056c43ae0b2f92818b9eccafcac1a6..c4d737b664ad2fc665f0e481f58166bbf7f05b86 100644
+--- a/net/minecraft/server/level/ChunkMap.java
++++ b/net/minecraft/server/level/ChunkMap.java
+@@ -1297,6 +1297,22 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+         }
+     }
+ 
++    /**
++     * Returns the packed chunk keys ({@code ChunkPos.pack(x, z)}) of all currently visible
++     * (loaded) chunks. Called by {@link io.github.mainulf.lattice.LatticeServer#syncFromMC}
++     * when {@code SPATIAL_REGIONS} is active to ensure every owned chunk is included in the
++     * corresponding region's block snapshot, even if no entity currently occupies that chunk.
++     * This is the item-4 ownership-based snapshot capture path.
++     */
++    public it.unimi.dsi.fastutil.longs.LongSet latticeVisibleChunkKeys() {
++        it.unimi.dsi.fastutil.longs.LongOpenHashSet keys =
++            new it.unimi.dsi.fastutil.longs.LongOpenHashSet(this.visibleChunkMap.size());
++        for (long key : this.visibleChunkMap.keySet()) {
++            keys.add(key);
++        }
++        return keys;
++    }
++
+     private class DistanceManager extends net.minecraft.server.level.DistanceManager {
+         protected DistanceManager(final TicketStorage ticketStorage, final Executor executor, final Executor mainThreadExecutor) {
+             Objects.requireNonNull(ChunkMap.this);

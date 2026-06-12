@@ -120,7 +120,8 @@ val patchedMcSourceSet = sourceSets.create("patchedMc") {
     java.srcDir("work/server")
     java.include(
         "net/minecraft/server/MinecraftServer.java",
-        "net/minecraft/world/entity/item/ItemEntity.java"
+        "net/minecraft/world/entity/item/ItemEntity.java",
+        "net/minecraft/server/level/ChunkMap.java"
         // Add more files here as we patch them (one per line, comma-separated).
     )
     compileClasspath += sourceSets.main.get().compileClasspath + sourceSets.main.get().output

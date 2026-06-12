@@ -1,0 +1,22 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mainul Fahad <mfahad70@stuy.edu>
+Date: Fri, 12 Jun 2026 08:12:11 -0400
+Subject: [PATCH] fix: use unqualified FullChunkStatus in
+ latticeVisibleChunkKeys (compile fix)
+
+net.minecraft.server.level.FullChunkStatus is already in scope in ChunkMap;
+use unqualified name to fix 'cannot find symbol' build error.
+
+diff --git a/net/minecraft/server/level/ChunkMap.java b/net/minecraft/server/level/ChunkMap.java
+index 10a306ee24d4d89427518d65ec9bb029c0aa2b34..ea273f9850985af5d77c2e5be8ddb51fa1c2603f 100644
+--- a/net/minecraft/server/level/ChunkMap.java
++++ b/net/minecraft/server/level/ChunkMap.java
+@@ -1313,7 +1313,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+                 this.visibleChunkMap.long2ObjectEntrySet()) {
+             ChunkHolder holder = entry.getValue();
+             if (net.minecraft.server.level.ChunkLevel.fullStatus(holder.getTicketLevel())
+-                    .isOrAfter(net.minecraft.world.level.chunk.status.FullChunkStatus.FULL)) {
++                    .isOrAfter(FullChunkStatus.FULL)) {
+                 keys.add(entry.getLongKey());
+             }
+         }

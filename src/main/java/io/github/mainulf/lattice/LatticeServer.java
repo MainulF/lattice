@@ -255,15 +255,45 @@ public final class LatticeServer implements AutoCloseable {
      * component pre-flattening. This is the genuine §2.1 Layer-2 cleanse with per-region snapshot
      * ownership. {@link BlockCopySystem} requires a captured snapshot to read the marker ICE
      * block's state ID at its source position.
+     *
+     * <p>Backward-compatible single-arg form: chunk coverage is entity-occupied chunks only.
+     * Prefer {@link #syncFromMC(Iterable, Level, Iterable)} when a loaded-chunk key set is
+     * available so that ownership-based snapshot capture (item-4) includes ALL loaded chunks a
+     * region owns, not just entity-occupied ones.
      */
     public void syncFromMC(Iterable<? extends Entity> entities) {
+        syncFromMC(entities, null, null);
+    }
+
+    /**
+     * Sync current MC entity positions/velocities into the ECS stores, with full ownership-based
+     * snapshot capture when {@link #SPATIAL_REGIONS} is active (item-4 step 1).
+     *
+     * <p>When {@code allLoadedChunkKeys} is non-null, each packed chunk key in the iterable is
+     * routed via {@link #regionForChunk} to include that chunk in the owning region's snapshot.
+     * This ensures a region's snapshot covers every loaded chunk it owns, not just the entity-
+     * occupied subset. The caller (the MC patch) is responsible for supplying the loaded chunk
+     * key set from {@code serverLevel.getChunkSource().chunkMap.latticeVisibleChunkKeys()}.
+     *
+     * <p>When {@code allLoadedChunkKeys} is null or {@link #SPATIAL_REGIONS} is not set,
+     * behaviour is identical to {@link #syncFromMC(Iterable)}: coverage is entity-occupied only.
+     *
+     * @param entities            MC entities to sync into ECS
+     * @param levelHint           Level to use for snapshot capture when entity list is empty;
+     *                            may be null (no snapshot capture if no entities and no hint)
+     * @param allLoadedChunkKeys  packed chunk keys of all loaded chunks (for ownership-based
+     *                            capture); may be null (disables item-4 coverage extension)
+     */
+    public void syncFromMC(Iterable<? extends Entity> entities,
+                           Level levelHint,
+                           Iterable<Long> allLoadedChunkKeys) {
         if (MOVEMENT_CARVED || PICKUP_CARVED || HEALTH_CARVED || BLOCK_WRITE_CARVED) {
             // First pass: collect entities, partition chunk keys by region.
             List<Entity> entityList = new ArrayList<>();
             @SuppressWarnings("unchecked")
             Set<Long>[] chunkKeysByRegion = new Set[numRegions];
             for (int i = 0; i < numRegions; i++) chunkKeysByRegion[i] = new HashSet<>();
-            Level level = null;
+            Level level = levelHint;
             for (Entity e : entities) {
                 entityList.add(e);
                 if (level == null) level = e.level();
@@ -272,8 +302,22 @@ public final class LatticeServer implements AutoCloseable {
                         SectionPos.blockToSectionCoord(Mth.floor(e.getX())),
                         SectionPos.blockToSectionCoord(Mth.floor(e.getZ()))));
             }
+
+            // Item-4: ownership-based snapshot capture — when SPATIAL_REGIONS is on and the
+            // caller provides the full loaded-chunk key set, route every key to its owning
+            // region. This ensures a region's snapshot covers every chunk it owns, not just the
+            // subset occupied by entities this tick. The MC iteration happens in the patch, so
+            // LatticeServer stays MC-type-free for this path.
+            if (SPATIAL_REGIONS && allLoadedChunkKeys != null) {
+                for (long key : allLoadedChunkKeys) {
+                    int cx = ChunkPos.getX(key);
+                    int cz = ChunkPos.getZ(key);
+                    int ri = regionForChunk(cx, cz);
+                    chunkKeysByRegion[ri].add(key);
+                }
+            }
+
             // Capture each region's snapshot on the global tick thread (§2.1).
-            // Each snapshot covers only the chunks occupied by that region's entities.
             for (int i = 0; i < numRegions; i++) {
                 blockSnapshots[i].clear();
                 if (level != null && !chunkKeysByRegion[i].isEmpty())

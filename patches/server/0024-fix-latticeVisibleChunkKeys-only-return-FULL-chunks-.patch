@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mainul Fahad <mfahad70@stuy.edu>
+Date: Fri, 12 Jun 2026 08:11:18 -0400
+Subject: [PATCH] =?UTF-8?q?fix:=20latticeVisibleChunkKeys=20=E2=80=94=20on?=
+ =?UTF-8?q?ly=20return=20FULL+=20chunks=20to=20avoid=20deadlock?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Iterating all visibleChunkMap entries caused Level.getChunk() in
+RegionBlockSnapshot.capture() to trigger async chunk generation for
+chunks not yet at FULL status, deadlocking on the main thread.
+Filter to ChunkLevel.fullStatus >= FULL before returning keys.
+
+diff --git a/net/minecraft/server/level/ChunkMap.java b/net/minecraft/server/level/ChunkMap.java
+index c4d737b664ad2fc665f0e481f58166bbf7f05b86..10a306ee24d4d89427518d65ec9bb029c0aa2b34 100644
+--- a/net/minecraft/server/level/ChunkMap.java
++++ b/net/minecraft/server/level/ChunkMap.java
+@@ -1299,16 +1299,23 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+ 
+     /**
+      * Returns the packed chunk keys ({@code ChunkPos.pack(x, z)}) of all currently visible
+-     * (loaded) chunks. Called by {@link io.github.mainulf.lattice.LatticeServer#syncFromMC}
+-     * when {@code SPATIAL_REGIONS} is active to ensure every owned chunk is included in the
+-     * corresponding region's block snapshot, even if no entity currently occupies that chunk.
+-     * This is the item-4 ownership-based snapshot capture path.
++     * chunks that are at least at {@link net.minecraft.world.level.chunk.status.FullChunkStatus#FULL}
++     * status. Called by {@link io.github.mainulf.lattice.LatticeServer#syncFromMC} when
++     * {@code SPATIAL_REGIONS} is active to ensure every owned, fully-loaded chunk is included
++     * in the corresponding region's block snapshot, even if no entity currently occupies it.
++     * Only FULL+ chunks are returned: chunks at lower status are still being generated and
++     * cannot be read safely on the main thread without triggering async generation work.
+      */
+     public it.unimi.dsi.fastutil.longs.LongSet latticeVisibleChunkKeys() {
+         it.unimi.dsi.fastutil.longs.LongOpenHashSet keys =
+-            new it.unimi.dsi.fastutil.longs.LongOpenHashSet(this.visibleChunkMap.size());
+-        for (long key : this.visibleChunkMap.keySet()) {
+-            keys.add(key);
++            new it.unimi.dsi.fastutil.longs.LongOpenHashSet();
++        for (it.unimi.dsi.fastutil.longs.Long2ObjectMap.Entry<ChunkHolder> entry :
++                this.visibleChunkMap.long2ObjectEntrySet()) {
++            ChunkHolder holder = entry.getValue();
++            if (net.minecraft.server.level.ChunkLevel.fullStatus(holder.getTicketLevel())
++                    .isOrAfter(net.minecraft.world.level.chunk.status.FullChunkStatus.FULL)) {
++                keys.add(entry.getLongKey());
++            }
+         }
+         return keys;
+     }

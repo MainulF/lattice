@@ -1,73 +1,66 @@
-# HANDOFF — session 48 (2026-06-10)
+# HANDOFF — session 50 (2026-06-12)
 
-**State:** 155 tests green (BUILD SUCCESSFUL). Source changed this session; tests were run. Committed on `feat/block-writes-spatial-regions`.
+**State: COMMITTED and GREEN.** 160 tests, all 5 replayDiff gates PASS.
+Branch `feat/block-writes-spatial-regions`. Item-4 step 1 (ownership-based snapshot capture) complete.
 
-## Completed this session — §3 spatial regions auto-drive (critical-path item 3, final wiring)
+## What was done this session
 
-Wired `repartitionBySpatialChunk()` into the server tick loop, completing item 3 end-to-end.
+**Item-4 step 1: ownership-based snapshot capture** — complete, committed.
 
-**Files changed:**
-- `LatticeServer.java` — new `SPATIAL_REGIONS` static flag (`-Dlattice.spatialRegions`). Gates auto-drive. Mirrors the existing carved-flag pattern.
-- `work/server/net/minecraft/server/MinecraftServer.java` → `patches/0020` — calls `this.lattice.repartitionBySpatialChunk()` after `applyToMC` and before the next `syncFromMC`. Correct ordering: positions committed, snapshots not yet captured. NOT inside `syncFromMC` (fights per-region snapshot capture ordering — this was a documented invariant).
-- `build.gradle.kts` — `lattice.spatialRegions` added to pass-through keys in both `runServer` and `replayDiff` `parallelArgs`. Users can now run: `./gradlew replayDiff -Dlattice.spatialRegions=true`.
-- `LatticeServerTest.java` — new test `spatialAutoDriver_loopMaintainsChunkOwnership`: exercises the full auto-drive loop (syncEntity → repartitionBySpatialChunk → syncEntity → repartitionBySpatialChunk), verifies entity migrates to owning region after chunk crossing, and position survives migration intact.
-- `README.md` — item 3 marked complete, 155 tests, spatial gate documented, honest-status updated to ~35%.
+Three-part change:
+1. **`patches/server/0023`** — `ChunkMap.latticeVisibleChunkKeys()` (FULL+ chunk keys accessor)
+   + `MinecraftServer.java` call site updated to pass `loadedChunkKeys` to `syncFromMC`.
+2. **`patches/server/0024`** — Bug fix: filter to FULL+ chunks only (avoid deadlock from
+   `Level.getChunk()` triggering async generation for sub-FULL chunks).
+3. **`patches/server/0025`** — Compile fix: use unqualified `FullChunkStatus` (already in scope
+   in `net.minecraft.server.level`).
+4. **`src/main/java/io/github/mainulf/lattice/LatticeServer.java`** — `syncFromMC` overloaded:
+   - `syncFromMC(Iterable<Entity>)` — backward-compatible single-arg form, delegates to 3-arg.
+   - `syncFromMC(Iterable<Entity>, Level, Iterable<Long>)` — new form; when `SPATIAL_REGIONS`
+     is set and `allLoadedChunkKeys` is non-null, routes each key via `regionForChunk` into the
+     correct region's snapshot set before `capture()` runs.
+5. **`build.gradle.kts`** — Added `ChunkMap.java` to `patchedMcSourceSet` includes so the
+   patched `latticeVisibleChunkKeys()` method is compiled and shadows the MC jar at runtime.
 
-**Patches 0017–0019** were already committed to `work/server` in a prior session but their patch files hadn't been regenerated in the main repo. This session's `rebuildPatches` generated all four (0017–0020) and they were staged and committed.
+**Gate results (all PASS 30/30):**
+- `./gradlew replayDiff` — PASS
+- `./gradlew replayDiff -Dlattice.spatialRegions=true` — PASS
+- `./gradlew replayDiff -Dlattice.blockWriteCarved=true` — PASS
+- `./gradlew replayDiff -Dlattice.regions=4 -Dlattice.schedCores=4` — PASS
+- `./gradlew replayDiff -Dlattice.spatialRegions=true -Dlattice.regions=4 -Dlattice.schedCores=4` — PASS
 
-### Spatial gate limitation (documented in commit message)
+## Architecture note (for next sessions)
 
-The replayDiff oracle only loads chunk (0,0) — all oracle items are in the spawn chunk (chunk 1 is not loaded, per the long-standing invariant). With `regionForChunk(0,0)` returning one fixed region, ALL entities land in that region after repartition. The spatial gate proves auto-drive doesn't corrupt state but does **NOT** exercise cross-region entity routing. A cross-region spatial gate needs entities in multiple loaded chunks, which requires a new oracle scenario that loads chunk 1 — conflicting with the invariant.
+The `syncFromMC(entities, levelHint, allLoadedChunkKeys)` overload keeps `LatticeServer`
+MC-type-free for the key-routing logic — the patch side iterates `chunkMap.latticeVisibleChunkKeys()`
+and passes the result as `Iterable<Long>`. The only MC import added to LatticeServer is the already-
+present `Level` (for `levelHint`). No `ServerLevel`, `ChunkMap`, or server-level types in src/.
 
----
+The FULL+ filter in `latticeVisibleChunkKeys()` is critical: chunks in visibleChunkMap but below
+FULL status are still being generated, and calling `Level.getChunk()` on them from the main thread
+triggers async generation work that deadlocks the tick loop (watchdog triggers at 60 s).
+
+## Patches now: 0001–0025
+
+Patches 0023–0025 are the item-4 step 1 additions. 0001–0022 are unchanged.
 
 ## Critical invariants (unchanged — do not break)
 
-- `repartitionBySpatialChunk()` runs AFTER `applyToMC`, BEFORE next `syncFromMC`. Never inside `syncFromMC`.
-- `SPATIAL_REGIONS` requires at least one carved system to be active (otherwise no entities are in ECS).
-- Block writes apply **after the whole tick**, never observed by same-tick block reads (frozen `RegionBlockSnapshot`). Order: `(systemPriority, systemId, pos)`, last-wins per position.
-- `BlockWrite` is the only public drained type; `CommitBuffer`/`BlockSetOp` stay package-private (`ecs`).
-- `vy = onGround ? -0.0 : vy * FRICTION_Y` — signed zero, IEEE-754.
-- `actualDy = ny - pos.y()` (not `vy`) in `LiveMovementSystem` movSq.
-- All oracle items stay within chunk 0 (x=0..15). Chunk 1 not loaded in carved mode.
-- Oracle entities invisible to `getAllEntities()` at tick 1; accessible from tick 2.
-- `blockSnapshots[i]` wired to `schedulers[i]` once at construction; `syncFromMC` routes each entity's chunk to `blockSnapshots[regionFor(entityId)]`.
-- `BlockSource` stays in `ecs` (MC-free). Never put `BlockState` through `View`.
+- `BlockSource` stays MC-free in `ecs/`. No MC types in `ecs/` package.
 - `vanillaTick.run()` before `coordinator.tick()`, always on the calling thread.
+- `repartitionBySpatialChunk()` AFTER `applyToMC`, BEFORE next `syncFromMC`.
+- All oracle fixtures stay in chunk 0 (x=0..15).
+- NEVER edit `VanillaStateHasher.java` to make a gate pass.
+- `blockSnapshots[i]` wired to `schedulers[i]` once at construction (clear+capture cycles in-place).
 
----
+## Next steps
 
-## Next steps — choose one
+1. PoC data collection: `./gradlew runBenchmark` — capture `build/poc-singleregion.csv` and
+   `build/poc-multiregion.csv`. PocBenchmark already runs DeterminismHarness + MSPT curves at
+   cores 1/2/4/8 per HANDOFF-48 cached recon (80% ready, just needs a run with current tree).
+2. Deep §2 cleanse: region-owned chunk storage, entity SoA, Level dissolution — the 10–20 session pole.
+3. Mod loader wiring: 5–10 sessions.
 
-**FIRST: do NOT rerun tests unless you changed source — `git diff --stat HEAD src/` first.** 155 is the green count.
+## Remaining effort estimate
 
-### Option A — Ownership-based snapshot capture (first genuine item-4 step)
-
-Currently `syncFromMC` captures per-region block snapshots by routing entity chunks through `regionFor(entityId)`. When `SPATIAL_REGIONS` is active, this is equivalent to ownership-based capture for entity-occupied chunks. The gap: **empty owned chunks are not captured** (a region that owns a chunk with no entities gets no snapshot for it).
-
-To implement:
-1. In `MinecraftServer.java`, when `SPATIAL_REGIONS` is set: iterate loaded chunks via `overworld.getChunkSource()` (find the correct API — `ServerChunkCache` has `chunkMap` or `forEachLoadedChunk`), compute `regionForChunk(cx,cz)` for each, build `chunkKeysByRegion` from loaded chunks instead of (or in addition to) entity chunks.
-2. The ECS-side `RegionBlockSnapshot` doesn't need to change — it already takes a `Set<Long>` of chunk keys.
-3. This is a pure wiring change in `MinecraftServer.java`, not a kernel change.
-4. **Discriminating test**: write a test where a block-writing system writes to an empty chunk — this requires ownership-based capture to find the current block state there. (Hard to unit-test without MC bootstrap; replayDiff is the gate.)
-
-### Option B — Block-write carve + replayDiff (finishes item 2 end-to-end)
-
-Add a carved scenario that exercises `Commit.setBlock` → `applyBlockWrites` → `Level.setBlock` round-trip against vanilla. The scenario needs a vanilla block mutation to shadow:
-- Synthetic approach: add a `BlockCopySystem` that reads a marker ICE block's ID from snapshot and copies it under entity 0 at tick 5, replacing GRASS → ICE. Vanilla guard does the same direct `level.setBlock` at tick 5. After tick 5, entity 0 slides at ice friction in both runs → hash matches.
-- Requires: `BLOCK_WRITE_CARVED` flag, `BlockCopySystem` class, scenario patch (marker ICE block, vanilla tick-5 guard).
-
-### Option C — Phase 7 PoC scaling (deferred)
-
-Run `PocBenchmark` / `PocArenaTest` at 10k entities, verify MSPT-vs-core curves. Pure src/, no server work.
-
----
-
-## How long until "done"?
-
-From README's own estimates:
-- Item 4 (deeper §2 host cleanse): 10–20 sessions
-- Item 5 (Phase 7 PoC): 2–3 sessions
-- Item 6 (mod loader): unknown, likely 5–10 sessions
-
-**Total: ~20–35 sessions remaining.** We're at ~35% of the way to a functional mod loader.
+PoC curves: 1–2 sessions · deep cleanse: 10–20 · mod loader: 5–10. **~16–32 sessions to "done".**
