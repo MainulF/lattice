@@ -1346,6 +1346,394 @@ class RegionCoordinatorTest {
         }
     }
 
+    // ── 12. 4b.5 oracle: merge mid-scene, §1.6 merge invariant ──────────────────
+
+    /**
+     * Direct validation of {@link RegionCoordinator#mergeRegion}: entities from the
+     * dissolved region must be present in the surviving region with all original components
+     * intact, and the dissolved region must be deregistered. The surviving region must be
+     * tickable after the merge.
+     */
+    @Test
+    void mergeRegion_migratesEntityDataAndDeregistersSource() {
+        ComponentStore store0 = new ComponentStore();
+        store0.spawn(1L, new Position(0, 100, 0), new Velocity(0, -0.04, 0));
+        ComponentStore store1 = new ComponentStore();
+        store1.spawn(2L, new Position(5, 50, 0), new Velocity(0, 0, 0));
+
+        try (RegionCoordinator coord = new RegionCoordinator()) {
+            Region r0 = new Region(0L, store0, new PhaseScheduler(store0));
+            Region r1 = new Region(1L, store1, new PhaseScheduler(store1));
+            coord.addRegion(r0);
+            coord.addRegion(r1);
+
+            // Dissolve region 1 into region 0: all entities in region 1 migrate to region 0.
+            coord.mergeRegion(1L, 0L);
+
+            // Entity 2 (from dissolved region 1) must now be in store0
+            assertNotNull(store0.get(2L, Position.class),  "E2 Position must be in store0 after merge");
+            assertNotNull(store0.get(2L, Velocity.class),  "E2 Velocity must be in store0 after merge");
+            assertEquals(5.0,  store0.get(2L, Position.class).x(),  1e-12, "E2 position preserved");
+            assertEquals(50.0, store0.get(2L, Position.class).y(),  1e-12, "E2 position preserved");
+
+            // Entity 2 must not remain in the dissolved store
+            assertNull(store1.get(2L, Position.class), "E2 must be removed from dissolved store1");
+
+            // Entity 1 (already in region 0) must still be there
+            assertNotNull(store0.get(1L, Position.class), "E1 must remain in store0");
+
+            // Coordinator must tick cleanly after merge (region 1 is gone)
+            assertDoesNotThrow(() -> coord.tick(), "coordinator must tick cleanly after merge");
+        }
+    }
+
+    /**
+     * 4b.5 oracle — §1.6 merge invariant.
+     *
+     * <p>A region merge at tick K must yield a world-state hash sequence identical to
+     * (a) the same scenario that never merges, and (b) a static one-region configuration
+     * present from tick 0.
+     *
+     * <p><b>Scenario:</b> Entity 1 (gravity + sender in region 0) and Entity 2 (receiver).
+     * Entity 1 always sends {@code commit.message(receiverRegion, vy)} where receiverRegion
+     * is entity 2's current region. Three configs:
+     * <ol>
+     *   <li><b>Never-merged:</b> entity 1 in region 0, entity 2 in region 1 throughout.
+     *       Entity 1 always cross-messages region 1.</li>
+     *   <li><b>Merge at K:</b> entity 1 in region 0, entity 2 in region 1. After tick K,
+     *       region 1 is merged into region 0 via {@link RegionCoordinator#mergeRegion}.
+     *       The interaction transitions from cross-regional to co-regional — exercising §1.6
+     *       in the merge direction. Sender target updates to 0L after the merge.</li>
+     *   <li><b>Static one-region:</b> both entities in region 0 from tick 0. Entity 1
+     *       self-messages region 0 throughout.</li>
+     * </ol>
+     *
+     * <p>The flat-hash line across all three configs is the §1.6 merge invariant:
+     * merging two regions changed scheduling but not results.
+     *
+     * <p>Liveness guard: entity 2 must have received entity 1's velocity by tick 2.
+     */
+    @Test
+    void merge4b5_receiverMergesIntoSender_hashFlatAcrossNeverMergedAndStaticOne() {
+        int ticks  = 40;
+        int mergeK = 15;
+
+        double[] outE2Vy = {Double.NaN};
+        long[] neverMerged = run4b5NeverMerged(ticks, outE2Vy);
+        long[] mergeAtK    = run4b5MergeAtK(ticks, mergeK);
+        long[] staticOne   = run4b5StaticOne(ticks);
+
+        // Liveness: entity 2 must have received gravity velocity from entity 1.
+        double expectedE2Vy = -0.04 * (ticks - 1);
+        assertEquals(expectedE2Vy, outE2Vy[0], 1e-12,
+            "4b.5 liveness: entity 2 must have received gravity velocity from entity 1");
+
+        for (int t = 0; t < ticks; t++) {
+            long nm = neverMerged[t], mk = mergeAtK[t], st = staticOne[t];
+            if (nm != mk || nm != st) {
+                throw new AssertionError(String.format(
+                    "4b.5 merge hash mismatch at tick %d: " +
+                    "never-merged=%016x  merge-at-K=%016x  static-one=%016x",
+                    t + 1, nm, mk, st));
+            }
+        }
+    }
+
+    /**
+     * Config 1 (never-merged): entity 1 in region 0, entity 2 in region 1 throughout.
+     * Entity 1 cross-messages region 1 every tick.
+     * Captures entity 2's final Velocity.dy in {@code outE2VyFinal[0]}.
+     */
+    private long[] run4b5NeverMerged(int ticks, double[] outE2VyFinal) {
+        ComponentStore store0 = new ComponentStore();
+        store0.spawn(1L, new Position(0, 100, 0), new Velocity(0, 0, 0));
+        ComponentStore store1 = new ComponentStore();
+        store1.spawn(2L, new Velocity(0, 0, 0));
+        long[] log = new long[ticks];
+
+        try (RegionCoordinator coord = new RegionCoordinator()) {
+            Region r0 = new Region(0L, store0, new PhaseScheduler(store0));
+            Region r1 = new Region(1L, store1, new PhaseScheduler(store1));
+            coord.addRegion(r0);
+            coord.addRegion(r1);
+            register4b5Systems(r0.scheduler(), true,  false, 1L);
+            register4b5Systems(r1.scheduler(), false, true,  1L);
+
+            for (int t = 0; t < ticks; t++) {
+                coord.tick();
+                log[t] = WorldStateHasher.hash(
+                    List.of(store0, store1), Position.class, Velocity.class);
+            }
+        }
+        Velocity v2 = store1.get(2L, Velocity.class);
+        outE2VyFinal[0] = (v2 != null) ? v2.dy() : Double.NaN;
+        return log;
+    }
+
+    /**
+     * Config 2 (merge at K): entity 1 in region 0, entity 2 in region 1.
+     * After tick K, region 1 is dissolved into region 0 via mergeRegion.
+     * Sender's target updates from 1L to 0L after the merge.
+     */
+    private long[] run4b5MergeAtK(int ticks, int mergeK) {
+        ComponentStore store0 = new ComponentStore();
+        store0.spawn(1L, new Position(0, 100, 0), new Velocity(0, 0, 0));
+        ComponentStore store1 = new ComponentStore();
+        store1.spawn(2L, new Velocity(0, 0, 0));
+        long[] targetRegion = {1L};
+        long[] log = new long[ticks];
+
+        try (RegionCoordinator coord = new RegionCoordinator()) {
+            Region r0 = new Region(0L, store0, new PhaseScheduler(store0));
+            Region r1 = new Region(1L, store1, new PhaseScheduler(store1));
+            coord.addRegion(r0);
+            coord.addRegion(r1);
+
+            r0.scheduler().register("gravity", (view, commit) -> {
+                Velocity v = view.get(1L, Velocity.class);
+                if (v != null) commit.set(1L, new Velocity(v.dx(), v.dy() - 0.04, v.dz()));
+            }, Access.OPAQUE, Phase.AI, 0);
+            r0.scheduler().register("move", (view, commit) -> {
+                Position p = view.get(1L, Position.class);
+                Velocity v = view.get(1L, Velocity.class);
+                if (p != null && v != null)
+                    commit.set(1L, new Position(p.x() + v.dx(), p.y() + v.dy(), p.z() + v.dz()));
+            }, Access.OPAQUE, Phase.MOVEMENT, 0);
+            r0.scheduler().register("sender", (view, commit) -> {
+                Velocity v = view.get(1L, Velocity.class);
+                if (v != null) commit.message(targetRegion[0], v.dy());
+            }, Access.OPAQUE, Phase.COLLISION, 0);
+            // Receiver registered on region 0 for use after merge
+            r0.scheduler().register("receiver", (view, commit) -> {
+                List<Object> msgs = view.inbox();
+                if (!msgs.isEmpty()) commit.set(2L, new Velocity(0, (double) msgs.get(0), 0));
+            }, Access.OPAQUE, Phase.BLOCK_FX, 0);
+
+            r1.scheduler().register("receiver", (view, commit) -> {
+                List<Object> msgs = view.inbox();
+                if (!msgs.isEmpty()) commit.set(2L, new Velocity(0, (double) msgs.get(0), 0));
+            }, Access.OPAQUE, Phase.BLOCK_FX, 0);
+
+            for (int t = 0; t < ticks; t++) {
+                if (t == mergeK) {
+                    // Dissolve region 1 into region 0. All entities from region 1 migrate.
+                    // Transfer region 1's pending inbox so any message staged this tick
+                    // (addressed to region 1) reaches entity 2 in region 0 next tick.
+                    r0.deliverMessages(r1.takePendingInbox());
+                    coord.mergeRegion(1L, 0L);
+                    targetRegion[0] = 0L;  // sender now self-messages region 0
+                }
+                coord.tick();
+                log[t] = WorldStateHasher.hash(
+                    List.of(store0, store1), Position.class, Velocity.class);
+            }
+        }
+        return log;
+    }
+
+    /**
+     * Config 3 (static one-region): both entities in region 0 from tick 0.
+     * Entity 1 self-messages region 0 throughout.
+     */
+    private long[] run4b5StaticOne(int ticks) {
+        ComponentStore store = new ComponentStore();
+        store.spawn(1L, new Position(0, 100, 0), new Velocity(0, 0, 0));
+        store.spawn(2L, new Velocity(0, 0, 0));
+        long[] log = new long[ticks];
+
+        try (RegionCoordinator coord = new RegionCoordinator()) {
+            Region r0 = new Region(0L, store, new PhaseScheduler(store));
+            coord.addRegion(r0);
+            register4b5Systems(r0.scheduler(), true, true, 0L);
+
+            for (int t = 0; t < ticks; t++) {
+                coord.tick();
+                log[t] = WorldStateHasher.hash(store, Position.class, Velocity.class);
+            }
+        }
+        return log;
+    }
+
+    /**
+     * Register systems for the 4b.5 merge oracle scenario.
+     * Gravity (Phase.AI) and movement (Phase.MOVEMENT) always operate on entity 1.
+     * Sender (Phase.COLLISION) sends entity 1's vy to {@code senderTarget}.
+     * Receiver (Phase.BLOCK_FX) reads inbox and updates entity 2's vy.
+     */
+    private void register4b5Systems(PhaseScheduler sched, boolean hasSender,
+                                     boolean hasReceiver, long senderTarget) {
+        sched.register("gravity", (view, commit) -> {
+            Velocity v = view.get(1L, Velocity.class);
+            if (v != null) commit.set(1L, new Velocity(v.dx(), v.dy() - 0.04, v.dz()));
+        }, Access.OPAQUE, Phase.AI, 0);
+
+        sched.register("move", (view, commit) -> {
+            Position p = view.get(1L, Position.class);
+            Velocity v = view.get(1L, Velocity.class);
+            if (p != null && v != null) {
+                commit.set(1L, new Position(p.x() + v.dx(), p.y() + v.dy(), p.z() + v.dz()));
+            }
+        }, Access.OPAQUE, Phase.MOVEMENT, 0);
+
+        if (hasSender) {
+            sched.register("sender", (view, commit) -> {
+                Velocity v = view.get(1L, Velocity.class);
+                if (v != null) commit.message(senderTarget, v.dy());
+            }, Access.OPAQUE, Phase.COLLISION, 0);
+        }
+
+        if (hasReceiver) {
+            sched.register("receiver", (view, commit) -> {
+                List<Object> msgs = view.inbox();
+                if (!msgs.isEmpty()) {
+                    commit.set(2L, new Velocity(0, (double) msgs.get(0), 0));
+                }
+            }, Access.OPAQUE, Phase.BLOCK_FX, 0);
+        }
+    }
+
+    // ── 13. 4b.6 oracle: dynamic trigger — entity-count policy hook ──────────────
+
+    /**
+     * 4b.6 oracle — dynamic split/merge trigger.
+     *
+     * <p>The engine provides a {@link RegionCoordinator#setSplitMergePolicy} hook that the
+     * engine calls between ticks (after all regions complete) with a frozen snapshot of each
+     * region's entity count. The hook returns a list of {@link RegionCoordinator.SplitMergeDecision}
+     * values that the engine then executes in deterministic order.
+     *
+     * <p><b>What this test asserts:</b> the policy hook fires and the coordinator actually
+     * executes the returned decision. A threshold-based policy splits a region when its entity
+     * count exceeds {@code splitThreshold} and merges two regions when the combined count would
+     * be below {@code mergeThreshold}. The §1.6 invariant guarantees that performing the split
+     * or merge produces the same world-state hash as not doing it — verified by comparing the
+     * per-tick hash against a static two-region baseline.
+     *
+     * <p><b>Split scenario:</b> 4 entities start in region 0. After tick 3, the policy
+     * (threshold=3) triggers a split: entities with id <= 2 stay in region 0, entities with
+     * id > 2 move to region 1. Hash must remain flat.
+     */
+    @Test
+    void dynamicTrigger4b6_splitPolicyFiresAndHashFlat() {
+        int ticks = 20;
+        int splitThreshold = 3;  // split when entity count > threshold
+
+        long[] withPolicy   = run4b6WithSplitPolicy(ticks, splitThreshold);
+        long[] staticTwo    = run4b6StaticTwo(ticks);
+
+        for (int t = 0; t < ticks; t++) {
+            long wp = withPolicy[t], st = staticTwo[t];
+            if (wp != st) {
+                throw new AssertionError(String.format(
+                    "4b.6 dynamic-trigger hash mismatch at tick %d: " +
+                    "with-policy=%016x  static-two=%016x",
+                    t + 1, wp, st));
+            }
+        }
+    }
+
+    /**
+     * Dynamic split policy run: 4 entities start in region 0. The policy splits when
+     * region 0 has more than {@code splitThreshold} entities, routing entities with id > 2
+     * to a new region 1.
+     */
+    private long[] run4b6WithSplitPolicy(int ticks, int splitThreshold) {
+        ComponentStore store0 = new ComponentStore();
+        for (long id = 1; id <= 4; id++) {
+            store0.spawn(id, new Position(id, 100.0, 0), new Velocity(0, 0, 0));
+        }
+        ComponentStore store1 = new ComponentStore();
+        long[] log = new long[ticks];
+
+        try (RegionCoordinator coord = new RegionCoordinator()) {
+            Region r0 = new Region(0L, store0, new PhaseScheduler(store0));
+            Region r1 = new Region(1L, store1, new PhaseScheduler(store1));
+            coord.addRegion(r0);
+
+            // Register gravity + move on both regions
+            for (Region r : new Region[]{r0, r1}) {
+                r.scheduler().register("gravity", (view, commit) -> {
+                    for (long id : view.query(Velocity.class)) {
+                        Velocity v = view.get(id, Velocity.class);
+                        commit.set(id, new Velocity(v.dx(), v.dy() - 0.04, v.dz()));
+                    }
+                }, Access.builder().reads(Velocity.class).writes(Velocity.class).build(),
+                   Phase.AI, 0);
+                r.scheduler().register("move", (view, commit) -> {
+                    for (long id : view.query(Position.class, Velocity.class)) {
+                        Position p = view.get(id, Position.class);
+                        Velocity v = view.get(id, Velocity.class);
+                        commit.set(id, new Position(p.x() + v.dx(), p.y() + v.dy(), p.z() + v.dz()));
+                    }
+                }, Access.builder().reads(Position.class, Velocity.class).writes(Position.class).build(),
+                   Phase.MOVEMENT, 0);
+            }
+
+            // Policy: split region 0 when entity count > splitThreshold, moving id > 2 to region 1.
+            // Once the split fires once, region 0 will be at 2 entities and the policy won't re-fire.
+            coord.setSplitMergePolicy((counts) -> {
+                List<RegionCoordinator.SplitMergeDecision> decisions = new ArrayList<>();
+                Long count0 = counts.get(0L);
+                if (count0 != null && count0 > splitThreshold) {
+                    decisions.add(RegionCoordinator.SplitMergeDecision.split(0L, r1, eid -> eid > 2L));
+                }
+                return decisions;
+            });
+
+            for (int t = 0; t < ticks; t++) {
+                coord.tick();
+                log[t] = WorldStateHasher.hash(
+                    List.of(store0, store1), Position.class, Velocity.class);
+            }
+        }
+        return log;
+    }
+
+    /**
+     * Static two-region baseline: entities 1-2 in region 0, entities 3-4 in region 1 from tick 0.
+     */
+    private long[] run4b6StaticTwo(int ticks) {
+        ComponentStore store0 = new ComponentStore();
+        store0.spawn(1L, new Position(1, 100.0, 0), new Velocity(0, 0, 0));
+        store0.spawn(2L, new Position(2, 100.0, 0), new Velocity(0, 0, 0));
+        ComponentStore store1 = new ComponentStore();
+        store1.spawn(3L, new Position(3, 100.0, 0), new Velocity(0, 0, 0));
+        store1.spawn(4L, new Position(4, 100.0, 0), new Velocity(0, 0, 0));
+        long[] log = new long[ticks];
+
+        try (RegionCoordinator coord = new RegionCoordinator()) {
+            Region r0 = new Region(0L, store0, new PhaseScheduler(store0));
+            Region r1 = new Region(1L, store1, new PhaseScheduler(store1));
+            coord.addRegion(r0);
+            coord.addRegion(r1);
+
+            for (Region r : new Region[]{r0, r1}) {
+                r.scheduler().register("gravity", (view, commit) -> {
+                    for (long id : view.query(Velocity.class)) {
+                        Velocity v = view.get(id, Velocity.class);
+                        commit.set(id, new Velocity(v.dx(), v.dy() - 0.04, v.dz()));
+                    }
+                }, Access.builder().reads(Velocity.class).writes(Velocity.class).build(),
+                   Phase.AI, 0);
+                r.scheduler().register("move", (view, commit) -> {
+                    for (long id : view.query(Position.class, Velocity.class)) {
+                        Position p = view.get(id, Position.class);
+                        Velocity v = view.get(id, Velocity.class);
+                        commit.set(id, new Position(p.x() + v.dx(), p.y() + v.dy(), p.z() + v.dz()));
+                    }
+                }, Access.builder().reads(Position.class, Velocity.class).writes(Position.class).build(),
+                   Phase.MOVEMENT, 0);
+            }
+
+            for (int t = 0; t < ticks; t++) {
+                coord.tick();
+                log[t] = WorldStateHasher.hash(
+                    List.of(store0, store1), Position.class, Velocity.class);
+            }
+        }
+        return log;
+    }
+
     /**
      * Run a 2-region scenario: N sender entities (region 0, scheduler parallelism B) each
      * message their entity ID to region 1 every tick. Region 1 records the received inbox

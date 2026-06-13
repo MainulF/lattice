@@ -114,6 +114,121 @@ public final class RegionCoordinator implements AutoCloseable {
     }
 
     /**
+     * Merge region {@code dissolvedId} into region {@code survivingId}: move all entities
+     * from the dissolved region to the surviving region, then deregister the dissolved region.
+     *
+     * <p>Must be called between ticks (not during {@link #tick()}). Component data is
+     * migrated atomically at the call site using the same {@link ComponentStore#allComponentsOf}
+     * path as {@link #splitRegion}, so per-entity tick-count continuity is preserved without
+     * any additional sync (both regions already co-tick at the same tick count).
+     *
+     * <p>The caller is responsible for pending-inbox migration: if the dissolved region has
+     * inbox-consuming entities, call {@code survivingRegion.deliverMessages(dissolvedRegion.takePendingInbox())}
+     * before calling this method so messages already staged for the dissolved region's inbox
+     * follow the entities to the surviving region.
+     *
+     * @param dissolvedId  id of the region to dissolve; will be deregistered after migration
+     * @param survivingId  id of the region that absorbs the dissolved region's entities
+     * @throws IllegalArgumentException if either id is unknown, or if they are the same id
+     */
+    public void mergeRegion(long dissolvedId, long survivingId) {
+        if (dissolvedId == survivingId) {
+            throw new IllegalArgumentException(
+                "Cannot merge a region into itself: id=" + dissolvedId);
+        }
+        Region dissolved = regions.get(dissolvedId);
+        if (dissolved == null) {
+            throw new IllegalArgumentException("Unknown dissolved region id: " + dissolvedId);
+        }
+        Region surviving = regions.get(survivingId);
+        if (surviving == null) {
+            throw new IllegalArgumentException("Unknown surviving region id: " + survivingId);
+        }
+        // Migrate all entities from the dissolved region to the surviving region.
+        // entityIds() returns a copy, so killing during iteration is safe.
+        for (long eid : dissolved.store().entityIds()) {
+            List<Component> comps = dissolved.store().allComponentsOf(eid);
+            surviving.store().spawn(eid, comps.toArray(new Component[0]));
+            dissolved.store().kill(eid);
+        }
+        regions.remove(dissolvedId);
+    }
+
+    /**
+     * A decision returned by the {@link SplitMergePolicy} after inspecting each region's
+     * entity count. The coordinator executes decisions in the order returned by the policy;
+     * the policy must ensure decisions are self-consistent (e.g., no two decisions reference
+     * the same region id).
+     *
+     * <p>Use the factory methods {@link #split} and {@link #merge} to construct decisions.
+     */
+    public sealed interface SplitMergeDecision
+            permits SplitMergeDecision.Split, SplitMergeDecision.Merge {
+
+        /**
+         * Split {@code srcRegionId}: entities matching {@code movesToNew} migrate to
+         * {@code newRegion}. {@code newRegion} must be pre-configured with systems.
+         * Delegates to {@link RegionCoordinator#splitRegion}.
+         */
+        record Split(long srcRegionId, Region newRegion, LongPredicate movesToNew)
+                implements SplitMergeDecision {}
+
+        /**
+         * Merge {@code dissolvedId} into {@code survivingId}.
+         * Delegates to {@link RegionCoordinator#mergeRegion}.
+         */
+        record Merge(long dissolvedId, long survivingId)
+                implements SplitMergeDecision {}
+
+        /** Factory for a split decision. */
+        static SplitMergeDecision split(long srcRegionId, Region newRegion,
+                                        LongPredicate movesToNew) {
+            return new Split(srcRegionId, newRegion, movesToNew);
+        }
+
+        /** Factory for a merge decision. */
+        static SplitMergeDecision merge(long dissolvedId, long survivingId) {
+            return new Merge(dissolvedId, survivingId);
+        }
+    }
+
+    /**
+     * A policy function consulted by the coordinator at the end of every tick (after
+     * message routing), before the next tick begins. The policy receives a snapshot of
+     * each region's entity count (a {@link Map} from region id to count), and returns a
+     * list of {@link SplitMergeDecision}s to execute. An empty list means no topology change.
+     *
+     * <p>This is the mod-facing hook: the engine calls the policy; the policy is provided
+     * by the caller (a mod, or a test). The mechanism (migrate entities, sync tick counts)
+     * is the engine's responsibility; the trigger criterion is the policy's responsibility.
+     * Keeping mechanism and policy separate means the engine can guarantee §1.6 regardless
+     * of what threshold the policy uses.
+     *
+     * <p>The policy is called on the coordinator thread (serial, post-barrier). It must not
+     * call back into the coordinator during its execution. It must not retain a reference to
+     * the count map between calls (the map is rebuilt each tick).
+     */
+    @FunctionalInterface
+    public interface SplitMergePolicy {
+        /** @param entityCountByRegion snapshot of entity counts per region id (unmodifiable) */
+        List<SplitMergeDecision> decide(Map<Long, Long> entityCountByRegion);
+    }
+
+    /** The currently installed split/merge policy. Null means no dynamic topology changes. */
+    private SplitMergePolicy splitMergePolicy = null;
+
+    /**
+     * Install a {@link SplitMergePolicy} for dynamic topology management. The policy is
+     * consulted once per tick after message routing. Pass {@code null} to disable.
+     *
+     * <p>The policy runs on the calling thread of {@link #tick()} (the GlobalTickThread in
+     * production). It must be fast (no I/O, no blocking).
+     */
+    public void setSplitMergePolicy(SplitMergePolicy policy) {
+        this.splitMergePolicy = policy;
+    }
+
+    /**
      * Re-partition entities across regions based on their spatial {@link Position} component.
      *
      * <p>For each entity that carries a {@link Position} component, the assigner is applied to
@@ -250,6 +365,26 @@ public final class RegionCoordinator implements AutoCloseable {
             // exist yet during split/merge; Phase 4b will handle the gap window).
         }
         // Entity-addressed messages (step 6) are in pendingEntityMessages; delivered next tick.
+
+        // 7. If a split/merge policy is installed, consult it and execute its decisions.
+        //    Called after routing (post-barrier, post-drain) so the policy sees the world
+        //    state as of the end of this tick. Decisions execute in policy-returned order
+        //    on the calling thread (serial, deterministic).
+        if (splitMergePolicy != null) {
+            Map<Long, Long> countSnapshot = buildEntityCountSnapshot();
+            List<SplitMergeDecision> decisions = splitMergePolicy.decide(
+                Collections.unmodifiableMap(countSnapshot));
+            if (decisions != null) {
+                for (SplitMergeDecision decision : decisions) {
+                    switch (decision) {
+                        case SplitMergeDecision.Split s ->
+                            splitRegion(s.srcRegionId(), s.newRegion(), s.movesToNew());
+                        case SplitMergeDecision.Merge m ->
+                            mergeRegion(m.dissolvedId(), m.survivingId());
+                    }
+                }
+            }
+        }
     }
 
     @Override
@@ -259,6 +394,14 @@ public final class RegionCoordinator implements AutoCloseable {
     }
 
     // ── helpers ───────────────────────────────────────────────────────────────
+
+    private Map<Long, Long> buildEntityCountSnapshot() {
+        Map<Long, Long> counts = new LinkedHashMap<>();
+        for (Map.Entry<Long, Region> entry : regions.entrySet()) {
+            counts.put(entry.getKey(), (long) entry.getValue().store().entityIds().length);
+        }
+        return counts;
+    }
 
     private Map<Long, Long> buildEntityToRegion() {
         Map<Long, Long> map = new HashMap<>();
