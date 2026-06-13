@@ -1734,6 +1734,181 @@ class RegionCoordinatorTest {
         return log;
     }
 
+    // ── 14. 4b.7 oracle: policy-driven merge, inbox in-flight, §1.6 gap ────────
+
+    /**
+     * 4b.7 oracle — policy-driven merge must migrate the dissolved region's pending inbox.
+     *
+     * <p><b>The gap being tested:</b> In {@code tick()} step 7, a policy-triggered merge
+     * calls {@code mergeRegion} via the {@link SplitMergeDecision.Merge} dispatch. Without
+     * inbox migration in that dispatch, a region-addressed message delivered to the dissolved
+     * region's inbox in step 5 (routing) is silently lost — the inbox-consuming entity that
+     * migrated to the surviving region never sees it. This produces a §1.6 divergence at
+     * tick K+1 (the tick after the merge fires).
+     *
+     * <p><b>Scenario:</b> Entity 1 (sender, always in region 0) sends a region-addressed
+     * message to region 1 every tick. Entity 2 (receiver, starts in region 1) reads inbox
+     * and updates its {@code Velocity.dy} to the received value. A merge policy fires at
+     * tick K (when region 1 has >= 1 entity), dissolving region 1 into region 0. Entity 2
+     * migrates with the merge. The message staged in tick K (delivered to region 1's inbox
+     * in step 5, before step 7 fires the merge) must survive — entity 2 must receive it
+     * in region 0 at tick K+1.
+     *
+     * <p><b>Two configs:</b>
+     * <ol>
+     *   <li><b>Never-merged:</b> entity 1 in region 0, entity 2 in region 1 throughout.
+     *       Baseline — entity 2 receives every message.</li>
+     *   <li><b>Policy-merge at K:</b> same setup; policy fires at tick K and merges region
+     *       1 into region 0. Without inbox migration, entity 2 misses the message staged
+     *       this tick → hash diverges at tick K+1.</li>
+     * </ol>
+     *
+     * <p>Liveness: entity 2's Velocity.dy must equal {@code -0.04 * (ticks-1)} in the
+     * never-merged config (all messages received).
+     */
+    @Test
+    void policyMerge4b7_inboxMigratedOnPolicyDrivenMerge_hashFlat() {
+        int ticks  = 30;
+        int mergeK = 10;  // policy fires after tick 10 (entity 1 has received 10 messages)
+
+        double[] outE2Vy = {Double.NaN};
+        long[] neverMerged  = run4b7NeverMerged(ticks, outE2Vy);
+        long[] policyMerge  = run4b7PolicyMerge(ticks, mergeK);
+
+        // Liveness: entity 2 must have received all messages in the never-merged baseline.
+        double expectedE2Vy = -0.04 * (ticks - 1);
+        assertEquals(expectedE2Vy, outE2Vy[0], 1e-12,
+            "4b.7 liveness: entity 2 must have received gravity velocity by tick " + ticks);
+
+        for (int t = 0; t < ticks; t++) {
+            long nm = neverMerged[t], pm = policyMerge[t];
+            if (nm != pm) {
+                throw new AssertionError(String.format(
+                    "4b.7 policy-merge inbox gap at tick %d: " +
+                    "never-merged=%016x  policy-merge=%016x",
+                    t + 1, nm, pm));
+            }
+        }
+    }
+
+    /**
+     * Config 1 (never-merged): entity 1 in region 0, entity 2 in region 1 throughout.
+     * Entity 1 cross-messages region 1 every tick. Entity 2 records the received value.
+     */
+    private long[] run4b7NeverMerged(int ticks, double[] outE2VyFinal) {
+        ComponentStore store0 = new ComponentStore();
+        store0.spawn(1L, new Position(0, 100, 0), new Velocity(0, 0, 0));
+        ComponentStore store1 = new ComponentStore();
+        store1.spawn(2L, new Velocity(0, 0, 0));
+        long[] log = new long[ticks];
+
+        try (RegionCoordinator coord = new RegionCoordinator()) {
+            Region r0 = new Region(0L, store0, new PhaseScheduler(store0));
+            Region r1 = new Region(1L, store1, new PhaseScheduler(store1));
+            coord.addRegion(r0);
+            coord.addRegion(r1);
+            register4b5Systems(r0.scheduler(), true,  false, 1L);
+            register4b5Systems(r1.scheduler(), false, true,  1L);
+
+            for (int t = 0; t < ticks; t++) {
+                coord.tick();
+                log[t] = WorldStateHasher.hash(
+                    List.of(store0, store1), Position.class, Velocity.class);
+            }
+        }
+        Velocity v2 = store1.get(2L, Velocity.class);
+        outE2VyFinal[0] = (v2 != null) ? v2.dy() : Double.NaN;
+        return log;
+    }
+
+    /**
+     * Config 2 (policy-merge at K): entity 1 in region 0, entity 2 in region 1.
+     * A merge policy fires once after tick K (the first tick where region 1 has >= 1 entity),
+     * dissolving region 1 into region 0. Entity 2 migrates with the merge. The sender's
+     * target transitions from 1L to 0L (self-message) after the merge fires.
+     *
+     * <p>The critical tick is K: entity 1's gravity+sender runs in tick K, staging a
+     * region-addressed message to region 1's inbox (step 5 of tick()). Then the policy
+     * fires in step 7, calling mergeRegion. Without inbox migration, that message is lost
+     * and entity 2 records a stale value at tick K+1 → hash diverges.
+     *
+     * <p>{@code mergeK} controls after which tick (0-indexed) the merge is allowed to fire.
+     * The policy uses a {@code merged[]} guard so it fires exactly once.
+     */
+    private long[] run4b7PolicyMerge(int ticks, int mergeK) {
+        ComponentStore store0 = new ComponentStore();
+        store0.spawn(1L, new Position(0, 100, 0), new Velocity(0, 0, 0));
+        ComponentStore store1 = new ComponentStore();
+        store1.spawn(2L, new Velocity(0, 0, 0));
+        long[] targetRegion = {1L};
+        boolean[] merged = {false};
+        int[] mergedAtTick = {Integer.MAX_VALUE};
+        long[] log = new long[ticks];
+
+        try (RegionCoordinator coord = new RegionCoordinator()) {
+            Region r0 = new Region(0L, store0, new PhaseScheduler(store0));
+            Region r1 = new Region(1L, store1, new PhaseScheduler(store1));
+            coord.addRegion(r0);
+            coord.addRegion(r1);
+
+            // Entity 1: gravity + move (region 0 throughout) + sender (targets targetRegion)
+            r0.scheduler().register("gravity", (view, commit) -> {
+                Velocity v = view.get(1L, Velocity.class);
+                if (v != null) commit.set(1L, new Velocity(v.dx(), v.dy() - 0.04, v.dz()));
+            }, Access.OPAQUE, Phase.AI, 0);
+            r0.scheduler().register("move", (view, commit) -> {
+                Position p = view.get(1L, Position.class);
+                Velocity v = view.get(1L, Velocity.class);
+                if (p != null && v != null)
+                    commit.set(1L, new Position(p.x() + v.dx(), p.y() + v.dy(), p.z() + v.dz()));
+            }, Access.OPAQUE, Phase.MOVEMENT, 0);
+            r0.scheduler().register("sender", (view, commit) -> {
+                Velocity v = view.get(1L, Velocity.class);
+                if (v != null) commit.message(targetRegion[0], v.dy());
+            }, Access.OPAQUE, Phase.COLLISION, 0);
+            // Receiver registered on region 0 for use after the merge
+            r0.scheduler().register("receiver", (view, commit) -> {
+                List<Object> msgs = view.inbox();
+                if (!msgs.isEmpty()) commit.set(2L, new Velocity(0, (double) msgs.get(0), 0));
+            }, Access.OPAQUE, Phase.BLOCK_FX, 0);
+
+            // Entity 2: receiver on region 1 (pre-merge)
+            r1.scheduler().register("receiver", (view, commit) -> {
+                List<Object> msgs = view.inbox();
+                if (!msgs.isEmpty()) commit.set(2L, new Velocity(0, (double) msgs.get(0), 0));
+            }, Access.OPAQUE, Phase.BLOCK_FX, 0);
+
+            // Policy: merge region 1 into region 0 once, after tick mergeK completes.
+            // The policy fires in step 7 of tick mergeK. A region-addressed message to
+            // region 1 was already staged (step 5) — it must be migrated to region 0's inbox.
+            // mergedAtTick records which tick index the merge actually fires so the outer
+            // loop can switch targetRegion at the right time.
+            int[] tickIndex = {0};
+            coord.setSplitMergePolicy((counts) -> {
+                if (!merged[0] && tickIndex[0] >= mergeK && counts.containsKey(1L)) {
+                    merged[0] = true;
+                    mergedAtTick[0] = tickIndex[0];
+                    return List.of(RegionCoordinator.SplitMergeDecision.merge(1L, 0L));
+                }
+                return List.of();
+            });
+
+            for (int t = 0; t < ticks; t++) {
+                tickIndex[0] = t;
+                coord.tick();
+                // Switch sender target to region 0 (self-message) once the merge has fired.
+                // The merge fires at end of tick mergedAtTick (step 7), so from tick
+                // mergedAtTick+1 onward region 1 is gone and entity 1 must self-message
+                // region 0. Setting targetRegion here (after coord.tick() returns) means
+                // the new value is visible to the sender on the NEXT coord.tick() call.
+                if (merged[0] && t >= mergedAtTick[0]) targetRegion[0] = 0L;
+                log[t] = WorldStateHasher.hash(
+                    List.of(store0, store1), Position.class, Velocity.class);
+            }
+        }
+        return log;
+    }
+
     /**
      * Run a 2-region scenario: N sender entities (region 0, scheduler parallelism B) each
      * message their entity ID to region 1 every tick. Region 1 records the received inbox

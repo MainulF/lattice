@@ -379,8 +379,24 @@ public final class RegionCoordinator implements AutoCloseable {
                     switch (decision) {
                         case SplitMergeDecision.Split s ->
                             splitRegion(s.srcRegionId(), s.newRegion(), s.movesToNew());
-                        case SplitMergeDecision.Merge m ->
+                        case SplitMergeDecision.Merge m -> {
+                            // The policy-driven merge is the engine acting as caller.
+                            // Migrate the dissolved region's pending inbox to the surviving
+                            // region BEFORE mergeRegion deregisters it — this is the §1.6
+                            // inbox-migration invariant. Without this, a region-addressed
+                            // message delivered to the dissolved region's inbox in step 5
+                            // (routing, same tick) would be silently lost after the merge,
+                            // because the pendingInbox lives on the Region object that is
+                            // about to be deregistered. mergeRegion's own contract (like
+                            // splitRegion's) leaves inbox migration to the caller; when the
+                            // ENGINE is the caller via the policy path, it must do it here.
+                            Region dissolved = regions.get(m.dissolvedId());
+                            Region surviving = regions.get(m.survivingId());
+                            if (dissolved != null && surviving != null) {
+                                surviving.deliverMessages(dissolved.takePendingInbox());
+                            }
                             mergeRegion(m.dissolvedId(), m.survivingId());
+                        }
                     }
                 }
             }
