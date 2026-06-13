@@ -4,8 +4,8 @@
 
 | File | Schema | Description |
 |------|--------|-------------|
-| `poc-singleregion.csv` | `entities, cores, mspt_ms, compute_ms, commit_ms, speedup, hash` | Intra-region parallelism (scheduler axis B). 10 000 entities, 1 → 8 cores. |
-| `poc-multiregion.csv` | `entities, coordA, schedB, axb, mspt_ms, speedup, hash` | Inter-region parallelism (axis A × B). 10 000 entities, various (coordA, schedB) pairings; `axb = coordA × schedB` is the effective total core count. |
+| `poc-singleregion.csv` | `entities, cores, mspt_ms, compute_ms, commit_ms, speedup, hash` | Intra-region parallelism (scheduler axis B). 10 000 entities, 8 data points: cores 1, 2, 3, 4, 6, 8, 12, 16. |
+| `poc-multiregion.csv` | `entities, coordA, schedB, axb, mspt_ms, speedup, hash` | Inter-region parallelism (axis A × B). 10 000 entities, 13 data points; various (coordA, schedB) pairings; `axb = coordA × schedB` is the effective total core count, swept 1 → 16. |
 
 Both CSVs share a `hash` column: the 64-bit FNV world-state hash after 30 ticks.
 
@@ -13,7 +13,7 @@ Both CSVs share a `hash` column: the 64-bit FNV world-state hash after 30 ticks.
 
 | File | What it shows |
 |------|---------------|
-| `mspt-vs-cores.png` | MSPT vs. core count for both axes — the speedup curve. Peak: **1.43× single-region**, **3.50× multi-region**. |
+| `mspt-vs-cores.png` | MSPT vs. core count for both axes — the speedup curve. Peak: **1.62× single-region**, **3.58× multi-region** (8 / 13 data points; 1 → 16 effective cores). |
 | `hash-vs-cores.png` | World-state hash vs. core count — must be a flat horizontal line. Every point carries the same value `af101c41295ec22d`. |
 | `poc-summary.png` | Combined two-panel figure: MSPT (top) + hash (bottom). This is the thesis chart. |
 
