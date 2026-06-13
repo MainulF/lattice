@@ -60,8 +60,13 @@ is a mod-facing hook.
   merge triggered by the policy while *region-addressed* messages are staged for the dissolved
   region's inbox would lose them and violate §1.6. This path has **no oracle yet**. Entity-addressed
   messages are safe (they re-resolve next tick via `buildEntityToRegion()` to the entity's new
-  region); only the region-addressed `pendingInbox` is at risk. **This is the immediate next
-  increment** — close the gap in step 7 + add a policy-driven-merge-with-message-in-flight oracle.
+  region); only the region-addressed `pendingInbox` is at risk. **[CLOSED 2026-06-13, commit
+  81798e2.]** Step 7's Merge dispatch now does `surviving.deliverMessages(dissolved.takePendingInbox())`
+  before `mergeRegion` deregisters the dissolved region; `mergeRegion`'s direct-call contract is
+  unchanged (the engine fulfils the caller's responsibility only on the policy path where it IS the
+  caller). Oracle `policyMerge4b7_inboxMigratedOnPolicyDrivenMerge_hashFlat` (failed-first
+  `f3255ed3…` vs `2c0cf42f…` at tick K+1) is now green. The `Split` dispatch needs no migration —
+  `splitRegion` creates a fresh region with an empty inbox.
 
 - **No production policy is wired into `LatticeServer`.** The hook exists; no threshold is installed
   on the live path. All replayDiff gates run with a null policy, so step 7 is a no-op there.
