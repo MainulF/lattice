@@ -97,6 +97,85 @@ blockWriteCarved; regions=4/schedCores=4; spatialRegions+regions=4/schedCores=4)
 
 ---
 
+## 2026-06-12 — §2.3 entity SoA authority flip: Position + Velocity seed-once under MOVEMENT_CARVED
+
+**Context:** `LatticeServer.syncFromMC` is called once per tick before `coordinator.tick()`. In
+the MOVEMENT_CARVED path it called `syncEntity(id, x, y, z, dx, dy, dz)` for every entity every
+tick. `syncEntity` delegates to `ComponentStore.spawn(id, new Position(...), new Velocity(...))`,
+which calls `setRaw` unconditionally — overwriting whatever `LiveMovementSystem` had committed on
+the previous tick. The engine's own committed positions were silently discarded every tick, so
+"ECS-computed position" was effectively a scratch computation reset each frame. ECS authority over
+Position and Velocity was claimed in design but not enforced in code.
+
+**Decision:** Add `seedPositionOnce(id, x, y, z)` and `seedVelocityOnce(id, dx, dy, dz)` — both
+package-private, both guarded by `!stores[ri].has(id, ComponentClass.class)` before calling
+`stores[ri].set(...)`. Replace the `syncEntity(...)` call in the MOVEMENT_CARVED second-pass of
+`syncFromMC` with: `stores[regionFor(id)].spawn(id)` (entity registration, no-op if exists) + 
+`seedPositionOnce` + `seedVelocityOnce`. The `syncEntity` method itself is left unconditional —
+it is the raw spawn/routing path used by tests and the repartition path.
+
+### What this IS
+
+- **Authority flip for Position and Velocity.** After the first sync (first `syncFromMC` for a
+  new entity), ECS owns both components. Subsequent `syncFromMC` calls for the same entity are
+  no-ops for Position and Velocity. `LiveMovementSystem`'s committed values survive across ticks.
+
+- **Same pattern as all other seedOnce methods** (`seedAgeOnce`, `seedPickupDelayOnce`,
+  `seedFireTicksOnce`, `seedHealthOnce`). The design was already established; this slice applies
+  it to the two movement components.
+
+- **B3 fold-in (Level dissolution audit):** Added `int cachedMinY` field to `LatticeServer`,
+  seeded from `level.getMinY()` on first entity seen in `syncFromMC`. Replaced
+  `item.level().getMinY()` in `applyToMC` void-kill check with `cachedMinY`. One less live Level
+  call per item per tick on the hot path. `MIN_Y` is a world constant for a given dimension; no
+  drift risk.
+
+- **`build.gradle.kts` test JVM property forwarding:** `tasks.test` now forwards all
+  `lattice.*` system properties to the test JVM, so flag-conditional oracle tests are exercisable
+  via `./gradlew test -Dlattice.movementCarved=true` without editing the build file.
+
+- **Oracle tests (3 new, 168 total):** written first per 4b.0 method.
+  - `soaAuthority_seedPositionOnce_isNoOpForExistingComponent` — primary discriminant
+  - `soaAuthority_seedVelocityOnce_isNoOpForExistingComponent` — Velocity mirror
+  - `soaAuthority_seedOnce_seedsFreshEntity` — positive case (first seed still writes)
+
+### What this IS NOT (honest scope)
+
+- **Not columnar SoA.** MC entity fields still exist and `applyToMC` still writes `setPos` /
+  `setDeltaMovement` to them every tick. The entity object in the MC heap is not yet gone. This
+  slice only prevents MC values from overriding what the engine computed — it does not eliminate
+  the MC field as the storage medium.
+
+- **Not a full §2.3 carve.** A real SoA carve would eliminate the MC entity fields from the MC
+  server (via patch) and route all reads/writes through the ECS columns. That is deferred to the
+  deep §2 cleanse (item 4 / item 5 of the roadmap).
+
+### Invariants established
+
+- **`seedPositionOnce`/`seedVelocityOnce` MUST use `has()` guard, never unconditional `set`.**
+  Removing the guard silently reverts to the pre-flip model — the oracle tests catch this.
+- **`syncEntity` stays unconditional.** It is the raw spawn/routing path used by repartition and
+  tests. The guard lives only in the `syncFromMC` path. Putting it in `syncEntity` would break
+  the repartition test (`syncEntity_routesToCorrectStoreAfterRepartition`), which expects a
+  post-repartition call to update an existing entity's position.
+- **`cachedMinY` seeded before `applyToMC` is called.** `syncFromMC` always runs before
+  `applyToMC` in the server loop (`syncFromMC` → `tick()` → `applyToMC`). Seeding in
+  `syncFromMC` ensures `cachedMinY != Integer.MIN_VALUE` by the time `applyToMC` needs it.
+
+### Files changed
+
+| File | Change |
+|---|---|
+| `LatticeServer.java` | New: `seedPositionOnce`, `seedVelocityOnce`, `cachedMinY` field; `syncFromMC` MOVEMENT_CARVED second-pass uses seed-once path; `applyToMC` uses `cachedMinY`; `syncEntity` javadoc clarified |
+| `LatticeServerTest.java` | New: 3 oracle tests (`soaAuthority_*`) |
+| `build.gradle.kts` | `tasks.test`: forward `lattice.*` properties to test JVM |
+
+**Gate:** 168 tests GREEN; all six `replayDiff` gates PASS 30/30 (plain; movementCarved;
+blockWriteCarved; spatialRegions; regions=4/schedCores=4;
+spatialRegions+regions=4/schedCores=4).
+
+---
+
 ## 2026-06-05 — §2.1 per-region block snapshot ownership
 
 **Context:** `LatticeServer` held one shared `RegionBlockSnapshot` wired to all region schedulers.
