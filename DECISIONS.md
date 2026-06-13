@@ -4,6 +4,98 @@ Lightweight ADR log. Append a dated entry for every pinned choice.
 
 ---
 
+## 2026-06-13 — Dynamic split/merge: mergeRegion + SplitMergePolicy hook (oracle-first slice)
+
+**Context:** Static spatial region assignment (`regionForChunk` + `repartitionBySpatialChunk`)
+and a manual `splitRegion` already existed. The remaining "Next steps" item #1 was *dynamic*
+split/merge: region topology changing at runtime as entity distribution shifts. Per §1.6 — the
+single hardest invariant — a split or merge between tick N and N+1 must change scheduling but
+produce bit-identical world state to never having changed topology. Per DECISIONS.md
+(2026-06-02, mechanism-vs-policy), the split/merge *mechanism* is engine; the *trigger criterion*
+is a mod-facing hook.
+
+**Decision:** Add `mergeRegion`, a sealed `SplitMergeDecision` (Split | Merge), a
+`SplitMergePolicy` functional hook, and end-of-tick policy invocation. Oracle-first (4b.0).
+
+### What this IS
+
+- **`mergeRegion(dissolvedId, survivingId)`** — migrates every entity from the dissolved
+  region's store to the surviving store via the same `allComponentsOf`+`spawn` path
+  `splitRegion` uses, kills each from the dissolved store, then deregisters the dissolved
+  region. No new entity-migration mechanism; mirrors the established repartition path.
+
+- **`SplitMergeDecision`** (sealed interface, `Split`/`Merge` records + `split`/`merge`
+  factories) — the engine pattern-matches on it in `tick()` to dispatch to `splitRegion` /
+  `mergeRegion`.
+
+- **`SplitMergePolicy`** (`@FunctionalInterface`, `decide(Map<regionId,count>) -> List<decision>`)
+  + **`setSplitMergePolicy`** — the mod-facing hook. Engine owns the mechanism; the policy owns
+  the threshold/trigger. Keeping them separate is what lets the engine guarantee §1.6 regardless
+  of the policy's criterion.
+
+- **`tick()` step 7** — after message routing (step 6), if a policy is installed: build an
+  unmodifiable `Map<regionId, entityCount>` snapshot, call the policy, execute returned decisions
+  in policy-returned order on the calling thread (serial, deterministic). Decisions see the
+  world state as of the end of the tick that just completed.
+
+- **Oracles (3, written first, failed-first for the right reason):**
+  - `merge4b5_receiverMergesIntoSender_hashFlatAcrossNeverMergedAndStaticOne` — §1.6 merge
+    invariant: per-tick hash bit-identical across never-merged / merge-at-K=15 / static-one
+    over 40 ticks, **with a cross-region message in flight** (`commit.message`) and a liveness
+    assertion (`expectedE2Vy = -0.04*(ticks-1)`). Failed-first at tick 16 with a hash mismatch
+    because the initial `mergeRegion` did not `kill()` migrated entities from the dissolved store
+    (WorldStateHasher double-counted them); fixed by the in-loop kill.
+  - `mergeRegion_migratesEntityDataAndDeregistersSource` — migration correctness + dissolved-store
+    deregistration.
+  - `dynamicTrigger4b6_splitPolicyFiresAndHashFlat` — policy-driven split is hash-flat vs a static
+    two-region baseline.
+
+### What this IS NOT (honest scope)
+
+- **The policy-driven merge path does NOT migrate the dissolved region's pending inbox.**
+  `mergeRegion`'s javadoc declares pending-inbox migration the caller's responsibility (mirroring
+  `splitRegion`). In the §1.6 oracle the *test harness* does this manually
+  (`r0.deliverMessages(r1.takePendingInbox())` before the merge), which is why merge4b5 is green.
+  But in the **policy-driven path (step 7) the engine is the caller and does not do it** — so a
+  merge triggered by the policy while *region-addressed* messages are staged for the dissolved
+  region's inbox would lose them and violate §1.6. This path has **no oracle yet**. Entity-addressed
+  messages are safe (they re-resolve next tick via `buildEntityToRegion()` to the entity's new
+  region); only the region-addressed `pendingInbox` is at risk. **This is the immediate next
+  increment** — close the gap in step 7 + add a policy-driven-merge-with-message-in-flight oracle.
+
+- **No production policy is wired into `LatticeServer`.** The hook exists; no threshold is installed
+  on the live path. All replayDiff gates run with a null policy, so step 7 is a no-op there.
+
+- **Not the full Folia split/merge invariant** (ticking-region growth limits, perimeter buffer,
+  no-begin-ticking-adjacent, forced eventual merge of adjacent regions). This slice is the
+  migrate-and-rehash mechanism + the §1.6 result-invariance proof, not the scheduling-safety
+  geometry.
+
+### Invariants established
+
+- **`mergeRegion` MUST `kill()` migrated entities from the dissolved store.** Omitting it leaves
+  them double-counted by `WorldStateHasher` → §1.6 divergence. The merge4b5 oracle catches this.
+- **Production path stays a null-policy no-op.** `tick()` step 7 is skipped when no policy is
+  installed; this is what keeps the 6 replayDiff gates unaffected by construction.
+- **`ecs/` stays MC-free** — `RegionCoordinator` changes use only `Map`/`List`/`LinkedHashMap`/
+  sealed interface/records/`LongPredicate`. No MC types.
+- **Decisions execute in policy-returned order on the calling thread** — never reordered by thread
+  arrival; the policy is responsible for self-consistent decisions (no two referencing the same
+  region id).
+
+### Files changed
+
+| File | Change |
+|---|---|
+| `ecs/RegionCoordinator.java` | New: `mergeRegion`, `SplitMergeDecision` (sealed), `SplitMergePolicy`, `setSplitMergePolicy`, `buildEntityCountSnapshot`; `tick()` step 7 policy invocation |
+| `ecs/RegionCoordinatorTest.java` | New sections 12–13: 3 oracle tests + 4b.5/4b.6 helpers |
+
+**Gate:** 171 tests GREEN (168 + 3); all 6 replayDiff gates PASS 30/30 (agent-run), with
+`replayDiff -Dlattice.spatialRegions=true -Dlattice.regions=4 -Dlattice.schedCores=4` PASS 30/30
+independently re-verified by lead. Committed `7783d76`.
+
+---
+
 ## 2026-06-12 — §2.1 region-owned chunk storage: applyBlockWrite + beginTick (step 2)
 
 **Context:** After step 1 (per-region snapshot arrays, item-4 step 1), each `RegionBlockSnapshot`
