@@ -1909,6 +1909,159 @@ class RegionCoordinatorTest {
         return log;
     }
 
+    // ── 15. 4b.8 oracle: merge-then-resplit live gate scenario ──────────────────
+
+    /**
+     * 4b.8 oracle — policy-driven merge followed by re-split, §1.6 flat-hash invariant.
+     *
+     * <p>This mirrors the live {@code -Dlattice.dynamicSplitMerge} gate at unit level.
+     * Uses independent gravity+move systems on all entities (no cross-region messaging) so
+     * that §1.6 holds trivially for the per-entity computations — only the topology changes.
+     * This isolates the correctness property: entity data must survive a merge+resplit intact.
+     *
+     * <p><b>Scenario:</b> 4 entities across 2 regions, each running independent gravity+move.
+     * Start: region 0 has entities 1,3; region 1 has entities 2,4. Policy sequence:
+     * <ol>
+     *   <li>After tick 5: merge region 1 into region 0 (all 4 entities in region 0).</li>
+     *   <li>After tick 10: re-split region 0; even-id entities (2,4) move back to region 1.</li>
+     * </ol>
+     *
+     * <p>Baseline: static 2-region setup with no topology change (same system on both regions).
+     * Per-tick world-state hash must be flat across both configs because the computation is
+     * purely per-entity and region boundaries cannot change per-entity results.
+     *
+     * <p>Discriminator: removing the inbox migration in the policy-driven Merge dispatch makes
+     * {@code policyMerge4b7_inboxMigratedOnPolicyDrivenMerge_hashFlat} go RED (see that test).
+     * This 4b.8 test catches a different failure mode: entity DATA loss during merge (i.e.,
+     * if {@code mergeRegion} forgot to call {@code kill()} on the dissolved store, the
+     * {@link WorldStateHasher} would see the same entity in two stores and double-count it).
+     */
+    @Test
+    void mergeResplit4b8_policyDrivenMergeThenResplit_hashFlat() {
+        int ticks     = 30;
+        int mergeAtT  = 5;
+        int splitAtT  = 10;
+
+        long[] withPolicy = run4b8WithPolicy(ticks, mergeAtT, splitAtT);
+        long[] staticBase = run4b8StaticBase(ticks);
+
+        for (int t = 0; t < ticks; t++) {
+            long wp = withPolicy[t], sb = staticBase[t];
+            if (wp != sb) {
+                throw new AssertionError(String.format(
+                    "4b.8 merge-resplit hash mismatch at tick %d: " +
+                    "with-policy=%016x  static-base=%016x",
+                    t + 1, wp, sb));
+            }
+        }
+    }
+
+    /** Policy run: start 2-region, merge after tick mergeAtT, re-split after tick splitAtT. */
+    private long[] run4b8WithPolicy(int ticks, int mergeAtT, int splitAtT) {
+        ComponentStore store0 = new ComponentStore();
+        store0.spawn(1L, new Position(1, 100, 0), new Velocity(0, 0, 0));
+        store0.spawn(3L, new Position(3, 100, 0), new Velocity(0, 0, 0));
+        ComponentStore store1 = new ComponentStore();
+        store1.spawn(2L, new Position(2, 100, 0), new Velocity(0, 0, 0));
+        store1.spawn(4L, new Position(4, 100, 0), new Velocity(0, 0, 0));
+        long[] log = new long[ticks];
+        boolean[] mergeDone = {false};
+        boolean[] splitDone = {false};
+        int[]     tick      = {0};
+
+        try (RegionCoordinator coord = new RegionCoordinator()) {
+            Region r0 = new Region(0L, store0, new PhaseScheduler(store0));
+            Region r1 = new Region(1L, store1, new PhaseScheduler(store1));
+            coord.addRegion(r0);
+            coord.addRegion(r1);
+
+            // Register gravity + move on BOTH regions so entities keep computing
+            // correctly regardless of which region they're in after a topology change.
+            for (Region r : new Region[]{r0, r1}) {
+                r.scheduler().register("gravity", (view, commit) -> {
+                    for (long id : view.query(Velocity.class)) {
+                        Velocity v = view.get(id, Velocity.class);
+                        commit.set(id, new Velocity(v.dx(), v.dy() - 0.04, v.dz()));
+                    }
+                }, Access.builder().reads(Velocity.class).writes(Velocity.class).build(),
+                   Phase.AI, 0);
+                r.scheduler().register("move", (view, commit) -> {
+                    for (long id : view.query(Position.class, Velocity.class)) {
+                        Position p = view.get(id, Position.class);
+                        Velocity v = view.get(id, Velocity.class);
+                        commit.set(id, new Position(p.x() + v.dx(), p.y() + v.dy(), p.z() + v.dz()));
+                    }
+                }, Access.builder().reads(Position.class, Velocity.class).writes(Position.class).build(),
+                   Phase.MOVEMENT, 0);
+            }
+
+            coord.setSplitMergePolicy((counts) -> {
+                if (!mergeDone[0] && tick[0] >= mergeAtT && counts.containsKey(1L)) {
+                    mergeDone[0] = true;
+                    return List.of(RegionCoordinator.SplitMergeDecision.merge(1L, 0L));
+                }
+                if (mergeDone[0] && !splitDone[0] && tick[0] >= splitAtT
+                        && !counts.containsKey(1L)) {
+                    splitDone[0] = true;
+                    return List.of(RegionCoordinator.SplitMergeDecision.split(
+                        0L, r1, eid -> eid % 2 == 0));  // even-id entities back to region 1
+                }
+                return List.of();
+            });
+
+            for (int t = 0; t < ticks; t++) {
+                tick[0] = t;
+                coord.tick();
+                log[t] = WorldStateHasher.hash(
+                    List.of(store0, store1), Position.class, Velocity.class);
+            }
+        }
+        return log;
+    }
+
+    /** Static 2-region baseline: no topology change, same gravity+move systems on both. */
+    private long[] run4b8StaticBase(int ticks) {
+        ComponentStore store0 = new ComponentStore();
+        store0.spawn(1L, new Position(1, 100, 0), new Velocity(0, 0, 0));
+        store0.spawn(3L, new Position(3, 100, 0), new Velocity(0, 0, 0));
+        ComponentStore store1 = new ComponentStore();
+        store1.spawn(2L, new Position(2, 100, 0), new Velocity(0, 0, 0));
+        store1.spawn(4L, new Position(4, 100, 0), new Velocity(0, 0, 0));
+        long[] log = new long[ticks];
+
+        try (RegionCoordinator coord = new RegionCoordinator()) {
+            Region r0 = new Region(0L, store0, new PhaseScheduler(store0));
+            Region r1 = new Region(1L, store1, new PhaseScheduler(store1));
+            coord.addRegion(r0);
+            coord.addRegion(r1);
+
+            for (Region r : new Region[]{r0, r1}) {
+                r.scheduler().register("gravity", (view, commit) -> {
+                    for (long id : view.query(Velocity.class)) {
+                        Velocity v = view.get(id, Velocity.class);
+                        commit.set(id, new Velocity(v.dx(), v.dy() - 0.04, v.dz()));
+                    }
+                }, Access.builder().reads(Velocity.class).writes(Velocity.class).build(),
+                   Phase.AI, 0);
+                r.scheduler().register("move", (view, commit) -> {
+                    for (long id : view.query(Position.class, Velocity.class)) {
+                        Position p = view.get(id, Position.class);
+                        Velocity v = view.get(id, Velocity.class);
+                        commit.set(id, new Position(p.x() + v.dx(), p.y() + v.dy(), p.z() + v.dz()));
+                    }
+                }, Access.builder().reads(Position.class, Velocity.class).writes(Position.class).build(),
+                   Phase.MOVEMENT, 0);
+            }
+
+            for (int t = 0; t < ticks; t++) {
+                coord.tick();
+                log[t] = WorldStateHasher.hash(
+                    List.of(store0, store1), Position.class, Velocity.class);
+            }
+        }
+        return log;
+    }
+
     /**
      * Run a 2-region scenario: N sender entities (region 0, scheduler parallelism B) each
      * message their entity ID to region 1 every tick. Region 1 records the received inbox

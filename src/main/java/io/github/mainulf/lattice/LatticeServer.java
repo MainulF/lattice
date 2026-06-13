@@ -100,6 +100,22 @@ public final class LatticeServer implements AutoCloseable {
         System.getProperty("lattice.blockWriteCarved") != null;
 
     /**
+     * Set via {@code -Dlattice.dynamicSplitMerge} to install a deterministic
+     * {@link RegionCoordinator.SplitMergePolicy} that exercises a mid-replay split and merge.
+     * Requires {@code numRegions >= 2}. When set, after tick 10 odd-id entities migrate from
+     * region 0 to region 1 (split); after tick 20 they merge back into region 0.
+     *
+     * <p>This is the live-oracle gate for §1.6 dynamic topology: the per-tick
+     * {@link VanillaStateHasher} hash must be bit-identical to the vanilla run across the
+     * entire 30-tick window, including the two topology transitions.
+     *
+     * <p>Production path is unchanged when this flag is absent — {@link RegionCoordinator}
+     * step 7 remains a no-op (null policy).
+     */
+    public static final boolean DYNAMIC_SPLIT_MERGE =
+        System.getProperty("lattice.dynamicSplitMerge") != null;
+
+    /**
      * Singleton reference, set at construction and cleared at {@link #close()}.
      * Used by {@link #stageBombDamage} which is called from the vanilla explosion patch
      * on the GlobalTickThread (inside {@code vanillaTick.run()}, before
@@ -126,6 +142,16 @@ public final class LatticeServer implements AutoCloseable {
     // Seeded on first sync (first entity seen in syncFromMC). MIN_Y is a world constant for a
     // given dimension; no drift concern. Initialised to Integer.MIN_VALUE as sentinel.
     private int cachedMinY = Integer.MIN_VALUE;
+
+    // Dynamic split/merge policy state (used only when DYNAMIC_SPLIT_MERGE is set).
+    // All fields are only written/read on the GlobalTickThread (the thread that calls tick()),
+    // so no synchronisation is needed.
+    private boolean dynamicSplitFired  = false;
+    private boolean dynamicMergeFired  = false;
+    private int     dynamicPolicyTick  = 0;   // incremented in tick() before coordinator.tick()
+    // Flag set when the coordinator's region topology changed this tick; triggers an
+    // entityRegionIndex rebuild at the end of tick() so syncFromMC routes correctly next tick.
+    private boolean indexRebuildNeeded = false;
 
     // §2.1 block snapshots: one per region, each capturing only that region's entities' chunks.
     // Per-region ownership means each snapshot's chunk set is exactly the set of chunks
@@ -225,6 +251,48 @@ public final class LatticeServer implements AutoCloseable {
                 schedulers[0].setBlockSource(blockSnapshots[0]);
             }
         }
+        // Dynamic split/merge policy (§1.6 live gate). Installed only when the flag is set
+        // AND numRegions >= 2 so there are at least two pre-existing regions to work with.
+        //
+        // Sequence (starting from the initial 2-region state, entities split id%2):
+        //   - Merge at tick 10: dissolve region 1 into region 0. All entities consolidate
+        //     into region 0. Region 1 is deregistered from the coordinator but stores[1]
+        //     and regions[1] still exist (they are fixed arrays). After the merge the
+        //     indexRebuildNeeded flag triggers a store-scan in tick() so syncFromMC routes
+        //     all entities to stores[0] next tick.
+        //   - Re-split at tick 20: split region 0, moving odd-id entities back to region 1.
+        //     regions[1] is re-registered by splitRegion. After the re-split the index rebuild
+        //     routes odd-id entities to stores[1] again.
+        //
+        // The policy is a pure function of the count snapshot and two boolean flags:
+        // deterministic regardless of thread arrival order. The flags are only written from
+        // the policy lambda, which runs on the GlobalTickThread inside coordinator.tick().
+        if (DYNAMIC_SPLIT_MERGE && numRegions >= 2) {
+            coordinator.setSplitMergePolicy((counts) -> {
+                // Merge: fire once after tick 10. Dissolve region 1 into region 0.
+                // The condition counts.containsKey(1L) is true while region 1 is registered.
+                if (!dynamicMergeFired && dynamicPolicyTick >= 10
+                        && counts.containsKey(1L) && counts.containsKey(0L)) {
+                    dynamicMergeFired = true;
+                    indexRebuildNeeded = true;
+                    return java.util.List.of(
+                        RegionCoordinator.SplitMergeDecision.merge(1L, 0L));
+                }
+                // Re-split: fire once after tick 20 (and after the merge has fired).
+                // Region 1 is absent from counts after the merge; re-register it via splitRegion.
+                if (dynamicMergeFired && !dynamicSplitFired && dynamicPolicyTick >= 20
+                        && !counts.containsKey(1L)) {
+                    dynamicSplitFired = true;
+                    indexRebuildNeeded = true;
+                    // regions[1] was deregistered by the merge but the object still exists
+                    // (fixed-size array). splitRegion re-registers it and syncs tick counts.
+                    // Odd-id entities move from region 0 back to region 1.
+                    return java.util.List.of(
+                        RegionCoordinator.SplitMergeDecision.split(0L, regions[1], eid -> eid % 2 != 0));
+                }
+                return java.util.List.of();
+            });
+        }
         INSTANCE = this;
     }
 
@@ -241,8 +309,17 @@ public final class LatticeServer implements AutoCloseable {
      * its own scheduler pool for intra-region fan-out (axis B).
      */
     public void tick(Runnable vanillaTick) {
+        if (DYNAMIC_SPLIT_MERGE) dynamicPolicyTick++;
         vanillaTick.run();   // global step — always on the calling thread
         coordinator.tick();  // regional ECS — possibly parallel (axis A)
+        // When the policy fired a split or merge this tick, rebuild the entity→region
+        // routing index so syncFromMC correctly routes entities in the next tick.
+        // The rebuild scans stores[0..numRegions-1]; after a merge, stores[dissolved] is
+        // empty (entities were killed during migration), so the scan is correct.
+        if (indexRebuildNeeded) {
+            rebuildEntityRegionIndex();
+            indexRebuildNeeded = false;
+        }
     }
 
     // ── MC ↔ ECS sync ────────────────────────────────────────────────────────
@@ -827,5 +904,24 @@ public final class LatticeServer implements AutoCloseable {
     private int defaultRegionFor(long entityId) {
         int r = (int)(entityId % numRegions);
         return r < 0 ? r + numRegions : r;
+    }
+
+    /**
+     * Rebuild the entity→region routing index from the current contents of all fixed stores.
+     * Called after a policy-driven split or merge so that {@link #syncFromMC} routes entities
+     * to the correct store in the next tick.
+     *
+     * <p>Scans {@code stores[0..numRegions-1]}. After a merge the dissolved store is empty
+     * (entities were killed during migration), so the scan correctly places all entities in
+     * the surviving store. After a split the new store has the migrated entities; their entries
+     * in the surviving store were killed, so the scan correctly separates them.
+     */
+    private void rebuildEntityRegionIndex() {
+        entityRegionIndex.clear();
+        for (int i = 0; i < numRegions; i++) {
+            for (long eid : stores[i].entityIds()) {
+                entityRegionIndex.put(eid, i);
+            }
+        }
     }
 }

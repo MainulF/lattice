@@ -33,7 +33,7 @@ tasks.test {
     // ./gradlew test -Dlattice.movementCarved=true without editing the build file.
     listOf("lattice.movementCarved", "lattice.ageCarved", "lattice.pickupCarved",
             "lattice.fireCarved", "lattice.healthCarved", "lattice.spatialRegions",
-            "lattice.blockWriteCarved", "lattice.regions").forEach { key ->
+            "lattice.blockWriteCarved", "lattice.regions", "lattice.dynamicSplitMerge").forEach { key ->
         val v = System.getProperty(key)
         if (v != null) jvmArgs("-D$key=$v")
     }
@@ -197,7 +197,7 @@ tasks.named<JavaExec>("runServer") {
     // Multi-region / parallelism flags: accept via -Dlattice.* on the Gradle command line.
     // Gradle sets -D args as JVM properties on the build JVM; we read them here and forward
     // to the server JVM so the syntax ./gradlew runServer -Dlattice.regions=4 works as written.
-    listOf("lattice.regions", "lattice.coordCores", "lattice.schedCores", "lattice.hashVerbose", "lattice.spatialRegions", "lattice.blockWriteCarved").forEach { key ->
+    listOf("lattice.regions", "lattice.coordCores", "lattice.schedCores", "lattice.hashVerbose", "lattice.spatialRegions", "lattice.blockWriteCarved", "lattice.dynamicSplitMerge").forEach { key ->
         val v = System.getProperty(key)
         if (v != null) jvmArgs("-D$key=$v")
     }
@@ -318,7 +318,7 @@ tasks.register("replayDiff") {
         // Usage: ./gradlew replayDiff -Dlattice.regions=4 -Dlattice.schedCores=4
         // Vanilla always runs without parallelism flags (it is the 1-core reference).
         val parallelArgs = buildList {
-            listOf("lattice.regions", "lattice.coordCores", "lattice.schedCores", "lattice.spatialRegions", "lattice.blockWriteCarved").forEach { key ->
+            listOf("lattice.regions", "lattice.coordCores", "lattice.schedCores", "lattice.spatialRegions", "lattice.blockWriteCarved", "lattice.dynamicSplitMerge").forEach { key ->
                 System.getProperty(key)?.let { add("-D$key=$it") }
             }
         }
