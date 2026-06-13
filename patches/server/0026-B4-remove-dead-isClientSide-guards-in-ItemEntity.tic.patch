@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mainul Fahad <mfahad70@stuy.edu>
+Date: Fri, 12 Jun 2026 23:34:44 -0400
+Subject: [PATCH] B4: remove dead isClientSide() guards in ItemEntity.tick()
+ outside MOVEMENT_CARVED
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+On a dedicated server isClientSide() is always false. The two guards
+outside the MOVEMENT_CARVED block (needsSync update and AGE_CARVED age
+discard) are dead branches with live level() calls. Replaced with
+straight-line code. B1 (mergeWithNeighbours) and B2 (GameRules) are NOT
+touched — they are deferred pending their own oracle tests.
+
+Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>
+
+diff --git a/net/minecraft/world/entity/item/ItemEntity.java b/net/minecraft/world/entity/item/ItemEntity.java
+index a1b691f608bdc8ca25082c78700364c59c8d0bd6..71579497e58b288f270977e826217320a309bbe1 100644
+--- a/net/minecraft/world/entity/item/ItemEntity.java
++++ b/net/minecraft/world/entity/item/ItemEntity.java
+@@ -185,15 +185,14 @@ public class ItemEntity extends Entity implements TraceableEntity {
+             }
+ 
+             this.needsSync = this.needsSync | this.updateFluidInteraction();
+-            if (!this.level().isClientSide()) {
+-                double value = this.getDeltaMovement().subtract(oldMovement).lengthSqr();
+-                if (value > 0.01) {
+-                    this.needsSync = true;
+-                }
++            // B4: isClientSide() is always false on a dedicated server — dead branch removed.
++            double value = this.getDeltaMovement().subtract(oldMovement).lengthSqr();
++            if (value > 0.01) {
++                this.needsSync = true;
+             }
+ 
+-            if (!io.github.mainulf.lattice.LatticeServer.AGE_CARVED
+-                    && !this.level().isClientSide() && this.age >= 6000) {
++            // B4: isClientSide() always false on dedicated server; guard removed.
++            if (!io.github.mainulf.lattice.LatticeServer.AGE_CARVED && this.age >= 6000) {
+                 this.discard();
+             }
+         }
