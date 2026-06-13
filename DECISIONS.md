@@ -4,6 +4,88 @@ Lightweight ADR log. Append a dated entry for every pinned choice.
 
 ---
 
+## 2026-06-13 — Live dynamic split/merge gate: production SplitMergePolicy behind `-Dlattice.dynamicSplitMerge`
+
+**Context:** The dynamic split/merge *mechanism* (`mergeRegion` + `SplitMergePolicy`
+hook + policy-driven inbox migration) landed earlier today (commits `7783d76`, `81798e2`)
+but was only **unit-gated** — no production policy was wired into `LatticeServer` and no
+live `replayDiff` gate exercised a mid-replay topology change. HANDOFF "Next steps" #1.
+"DeterminismHarness is the gate at every milestone" demanded a live oracle for the §1.6
+topology-change path, not just unit tests. (Orchestrated: a `split-merge` agent on Sonnet;
+lead re-verified all gates + reviewed the diff against §1.6 before committing.)
+
+**Decision:** Add a `DYNAMIC_SPLIT_MERGE` flag that installs a deterministic production
+`SplitMergePolicy`, and add the live gate. Oracle-first.
+
+### What this IS
+
+- **`LatticeServer.DYNAMIC_SPLIT_MERGE`** (`-Dlattice.dynamicSplitMerge`) — when set AND
+  `numRegions >= 2`, installs a policy in the constructor: **merge** region 1 into region 0
+  after tick 10, then **re-split** odd-id entities back into region 1 after tick 20. The
+  policy is a pure function of `(dynamicPolicyTick, dynamicMergeFired, dynamicSplitFired,
+  counts)` — all GlobalTickThread-only state — so decisions are thread-arrival-independent.
+- **`rebuildEntityRegionIndex()`** — called from `tick()` after `coordinator.tick()` when a
+  policy-driven topology change fired this tick (`indexRebuildNeeded`). Scans
+  `stores[0..numRegions-1]` and rebuilds `entityRegionIndex` so `syncFromMC` routes entities
+  to the correct store next tick. Identical to the rebuild in `repartitionByPosition`; safe
+  after a merge (dissolved store empty — entities `kill()`ed during migration) and after a
+  split (migrated entities absent from the surviving store). `regionFor(id) =
+  entityRegionIndex.getOrDefault(id, id % numRegions)`, so the rebuild is load-bearing.
+- **`build.gradle.kts`** — `lattice.dynamicSplitMerge` forwarded in `test`, `runServer`, and
+  `replayDiff` parallelArgs.
+- **4b.8 oracle** (`RegionCoordinatorTest` §15,
+  `mergeResplit4b8_policyDrivenMergeThenResplit_hashFlat`) — unit-level mirror of the live
+  gate: merge+resplit hash-flat vs a static 2-region baseline over 30 ticks (independent
+  gravity+move, no cross-region messaging). Catches entity **data loss / double-count**
+  (missing `kill()`), distinct from the 4b.7 oracle which catches **inbox loss**.
+
+### What this IS NOT (honest scope)
+
+- **`numRegions=2` only.** The production policy assumes exactly two pre-existing regions
+  (merge 1→0, then re-split). Running with `regions=4 -Dlattice.dynamicSplitMerge=true` is a
+  no-op (the `containsKey(0L)/(1L)` guards hold but the merge-then-resplit shape is
+  meaningless with 4 regions). Known limitation, not a bug — a fuller policy is future work.
+- **Still entityId-predicate split, not chunk-based.** The carved oracle keeps all entities
+  in chunk 0 (single loaded chunk), so a chunk-based policy could not exercise the path; the
+  live policy creates a synthetic second region via an `eid % 2` predicate. This is the §1.6
+  result-invariance proof under a real mid-replay topology change, **not** the full Folia
+  scheduling-safety geometry (growth limits, perimeter buffer, no-begin-adjacent).
+- **Production server still defaults to a null policy.** The flag is opt-in; absent it,
+  `tick()` step 7 is skipped and the 6 pre-existing gates are unaffected by construction.
+
+### Invariants established
+
+- **`rebuildEntityRegionIndex()` MUST run after any policy-driven topology change, before the
+  next `syncFromMC`.** The `indexRebuildNeeded` flag in `tick()` is the mechanism; without it
+  `syncFromMC` would route by stale `id % numRegions` and diverge.
+- **Production path stays a null-policy no-op unless the flag is set** (carries forward the
+  earlier ADR's invariant).
+- **`DYNAMIC_SPLIT_MERGE` policy state is GlobalTickThread-only** — no synchronisation; the
+  policy lambda runs serially in `coordinator.tick()` step 7 on the calling thread.
+
+### Gate (lead re-verified, not agent-trusted)
+
+| Command | Result |
+|---|---|
+| `./gradlew test` | 173 tests GREEN (172 + 4b.8) |
+| `./gradlew replayDiff -Dlattice.dynamicSplitMerge=true -Dlattice.regions=2` | PASS 30/30 (new) |
+| `./gradlew replayDiff` | PASS 30/30 (no-op confirmed) |
+| `./gradlew replayDiff -Dlattice.regions=4 -Dlattice.schedCores=4` | PASS 30/30 (parallel no-op) |
+
+**Discriminator:** removing `mergeRegion`'s `dissolved.store().kill(eid)` turns the new gate
+**RED at tick 11** (one tick after the merge at tick 10) and GREEN when restored — the live
+gate is sensitive to exactly the invariant it claims to protect. Committed `71b959f`.
+
+### Files changed
+
+| File | Change |
+|---|---|
+| `LatticeServer.java` | `DYNAMIC_SPLIT_MERGE` flag; policy install in constructor; `dynamicPolicyTick`/`*Fired`/`indexRebuildNeeded` fields; `tick()` rebuild hook; `rebuildEntityRegionIndex()` |
+| `build.gradle.kts` | forward `lattice.dynamicSplitMerge` (test / runServer / replayDiff) |
+| `RegionCoordinatorTest.java` | §15: 4b.8 merge+resplit oracle |
+
+---
+
 ## 2026-06-13 — Dynamic split/merge: mergeRegion + SplitMergePolicy hook (oracle-first slice)
 
 **Context:** Static spatial region assignment (`regionForChunk` + `repartitionBySpatialChunk`)
