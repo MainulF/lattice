@@ -1,121 +1,105 @@
-# HANDOFF — session 54 (2026-07-11)
+# HANDOFF — session 55 (2026-07-12)
 
-**State: COMMITTED and GREEN.** 177 tests, all nine replayDiff gates PASS 30/30.
-Branch `feat/block-writes-spatial-regions`. Picked up an uncommitted, mid-flight B1 scaffold
-from session start (flag + oracle-first red test, no mechanism), redirected the design after an
-advisor review found the originally-planned shape structurally couldn't pass both gates, and
-landed the real mechanism this session.
+**State: COMMITTED and GREEN.** 177 tests, all eleven replayDiff gates PASS 30/30.
+Branch `feat/block-writes-spatial-regions`. Continued autonomously from session 54's stated next
+step ("fuller split/merge policy + multi-chunk oracle") under the user's standing instruction to
+work until the entire project is done, checking in at natural milestones.
 
 ## What landed
 
-### PocBenchmark sweep config reproducible via flags
+### Multi-chunk oracle (increment a of "fuller split/merge policy + multi-chunk oracle")
 
-`CORE_COUNTS`/`REGIONS`/multi-region `(coordA,schedB)` pairs now parse from
-`-Dlattice.pocCoreCounts`/`-Dlattice.pocRegions`/`-Dlattice.pocMultiRegionConfigs` (fallback =
-the original hardcoded values, so no-flags behaviour is unchanged). The session-53 wider sweep
-required editing `PocBenchmark.java` and recompiling; now it's a command line. Smoke-tested with
-a reduced sweep — see DECISIONS.md.
+Full writeup: DECISIONS.md, 2026-07-12 entry. Summary:
 
-### B1 MergeSystem — global same-tick resolver (not the cross-region message bus HANDOFF #53 envisioned)
+- The single-loaded-chunk constraint (every oracle fixture confined to chunk 0, a CLAUDE.md
+  invariant) is lifted via `-Dlattice.multiChunkScenario`: loads a second chunk at
+  `(spawnChunk.x(), spawnChunk.z()+1)` using the same synchronous ticket+FULL-wait pattern the
+  spawn chunk already uses, verifies FULL status via `latticeVisibleChunkKeys()` (logged, not
+  assumed), and spawns a moving ICE-friction item in it.
+- **Advisor review before implementing** flagged that bumping the `PLAYER_LOADING` ticket radius
+  (the naive approach) loads an interior chunk FULL but an outer ring sub-FULL — silently dropped
+  by the existing item-4 FULL-filter — so the fix replicates the working single-chunk pattern per
+  additional chunk instead.
+- The second chunk is the *north* neighbour, not east — checked via an offline `regionForChunk`
+  hash calc so that at `numRegions=4` (the standard multi-region gate) it lands in a **different**
+  region (2) than the spawn chunk (0), making the regions=4 gate a genuine cross-chunk-region
+  proof, not a same-region coincidence.
+- **Scoped deliberately**: this increment proves multi-chunk loading + block-snapshot capture
+  generalizes, using the *existing* static `regionForChunk` hash partition — no new
+  `SplitMergePolicy` yet. Per advisor: build that as a separate, second commit on top of this one
+  so a chunk-loading surprise doesn't block a clean checkpoint.
+- `src/` (engine code) untouched — 177 tests unaffected. Only `work/server` (patch 0029),
+  `build.gradle.kts`, and `CLAUDE.md`'s invariant changed.
 
-Full writeup: DECISIONS.md, 2026-07-11 entry. Summary:
-
-- Session started mid-flight: `MERGE_CARVED` flag, build.gradle.kts forwarding, a live
-  `mergeScenario` spawn in `work/server`, and an intentionally-red unit oracle (`merge4b9`, an
-  intra-region-only stub) were already uncommitted from a prior session — no mechanism existed.
-- **Advisor review before implementing found the planned "MergeCandidate message bus" shape
-  cannot work at all**: vanilla `mergeWithNeighbours()` merges same-tick; the live gate is
-  single-region and needs same-tick parity; the unit 4b.9 oracle needs cross-regional to match
-  co-regional (§1.6); but cross-region communication is one-tick-latency by design (2026-06-02
-  entity-message decision) — a per-region system cannot be same-tick in both cases at once.
-- **Fix: `RegionCoordinator.MergeResolver`**, a new hook structurally identical to
-  `SplitMergePolicy` — global, non-region-scoped, consulted once per tick with direct access to
-  every region's store. §1.6 holds by construction (not by matching latencies), because the
-  resolver isn't partitioned in the first place.
-- **`MergeSystem`** (the concrete resolver) faithfully ports vanilla's
-  `mergeWithNeighbours`/`tryToMerge`/`areMergable`, including a `MergeCadence` component that
-  reproduces vanilla's exact merge *timing* (`tickCount % rate` gate, rate 2 on a crossed block
-  boundary else 40) — empirically load-bearing, confirmed by discriminator (see DECISIONS.md).
-- Vanilla's real equal-count tie-break ("other" always absorbs "this") was reverse-engineered
-  empirically (`-Dlattice.hashVerbose=true` against pure vanilla), not assumed from source
-  reading alone — DECISIONS.md has the exact trace.
-- A first draft modeled vanilla's `merge(to, from, 64)` partial-fill cap; a new unit test written
-  to exercise it failed (`expected 64, got 60`), which is what revealed the cap is unreachable in
-  practice (the `areMergable` gate upstream already forces full-or-nothing). Dead code removed,
-  test converted to assert the real boundary (combined > max → no merge at all).
-- **Second advisor-review finding, same session:** the initial merge-range check used the
-  `inflate(0.5,0.0,0.5)` amount directly as a centre-distance threshold (`|dx|,|dz|<=0.5,
-  |dy|<=0.0`) instead of vanilla's actual strict AABB overlap against the *neighbour's own* box.
-  For two `EntityType.ITEM` boxes (0.25×0.25), the real threshold is `|dx|,|dz| < 0.75`, `|dy| <
-  0.25`. Widened the merge scenario to 0.6 blocks apart (discriminates the gap — confirmed RED
-  before the fix, GREEN after) and corrected `MergeSystem`'s constants. See DECISIONS.md addendum.
-
-## Gate results (full matrix — all PASS 30/30, lead re-verified)
+## Gate results (full matrix — all PASS 30/30)
 
 | Command | Result |
 |---|---|
-| `./gradlew test` | 177 tests GREEN (173 + 4 new/rewritten merge oracles) |
-| `./gradlew replayDiff -Dlattice.mergeScenario=true -Dlattice.mergeCarved=true` | PASS 30/30 (new) |
-| `./gradlew replayDiff -Dlattice.mergeScenario=true -Dlattice.mergeCarved=true -Dlattice.regions=4 -Dlattice.schedCores=4` | PASS 30/30 (new — live §1.6 proof) |
+| `./gradlew test` | 177 tests GREEN (unchanged) |
+| `./gradlew replayDiff -Dlattice.multiChunkScenario=true -Dlattice.spatialRegions=true` | PASS 30/30 (new) |
+| `./gradlew replayDiff -Dlattice.multiChunkScenario=true -Dlattice.spatialRegions=true -Dlattice.regions=4 -Dlattice.schedCores=4` | PASS 30/30 (new — cross-chunk-region proof) |
 | `./gradlew replayDiff` | PASS 30/30 |
+| `./gradlew replayDiff -Dlattice.mergeScenario=true -Dlattice.mergeCarved=true` | PASS 30/30 |
+| `./gradlew replayDiff -Dlattice.mergeScenario=true -Dlattice.mergeCarved=true -Dlattice.regions=4 -Dlattice.schedCores=4` | PASS 30/30 |
 | `./gradlew replayDiff -Dlattice.dynamicSplitMerge=true -Dlattice.regions=2` | PASS 30/30 |
 | `./gradlew replayDiff -Dlattice.regions=4 -Dlattice.schedCores=4` | PASS 30/30 |
 | `./gradlew replayDiff -Dlattice.spatialRegions=true` | PASS 30/30 |
 | `./gradlew replayDiff -Dlattice.blockWriteCarved=true` | PASS 30/30 |
 | `./gradlew replayDiff -Dlattice.spatialRegions=true -Dlattice.regions=4 -Dlattice.schedCores=4` | PASS 30/30 |
 
-Discriminator: forcing `MergeCadence`'s scan-eligibility check to always return `true` turns the
-merge gate RED at tick 1 (merges one tick early); restoring the real `tickCount % rate` gate
-turns it GREEN.
+Both multi-chunk logs show `[Lattice] multi-chunk scenario: second chunk [0, 1] FULL=true` and
+matching `spawned=14 visible=13` — the FULL-load path ran for real, not vacuously skipped.
 
 ## Critical invariants (do not break)
 
-Carried forward from session 53 (all still hold) **plus new ones from this session:**
+Carried forward from session 54 (all still hold) **plus new ones from this session:**
 
-- **`RegionCoordinator.MergeResolver` must stay genuinely global — never give an implementation
-  only one region's store.** That would silently reintroduce the same-tick-vs-next-tick
-  contradiction the whole redesign exists to avoid. See DECISIONS.md Context section for the
-  full argument if this needs re-deriving.
-- **`MergeCadence` gating is load-bearing, not cosmetic** — empirically confirmed by discriminator
-  (see above). Do not remove or bypass it as a "simplification."
-- **Merge range is `|dx|,|dz| < 0.75`, `|dy| < 0.25` (strict), not the raw `0.5`/`0.0` inflate
-  amount.** It's a strict AABB overlap against the neighbour's own box, not a centre distance —
-  see `MergeSystem.MERGE_RANGE_XZ`/`MERGE_RANGE_Y`. Don't "simplify" back to the inflate amount.
-- **`MergeDissolved` is a marker, not a direct `ComponentStore.kill()`.** `MergeSystem` runs
-  outside any commit protocol and could kill directly, but must not: `LatticeServer.applyToMC`
-  needs the marker present to know which MC entity to discard.
-- **No partial merge exists in `mergeWithNeighbours`.** Don't reintroduce delta-capping logic —
-  the `areMergable` gate already forces full-or-nothing; a partial-fill branch is dead code (this
-  was discovered, not assumed — see `merge4b11`'s history in DECISIONS.md).
+- **Oracle items must stay within a chunk actually loaded to `FullChunkStatus.FULL`** — chunk 0 by
+  default, plus chunk (0,1) under `-Dlattice.multiChunkScenario`. Verify FULL via
+  `latticeVisibleChunkKeys()`; a ticket alone (especially a wider radius) does not guarantee it —
+  see CLAUDE.md and the DECISIONS.md entry for why.
+- **Don't bump `PLAYER_LOADING` ticket radius to load more chunks.** Replicate the two-step
+  (ticket + synchronous `getChunk(...,FULL,true)`) per additional chunk instead — a wider radius
+  loads an outer ring at sub-FULL status that silently fails capture.
+- (still in force, sess. 54) `RegionCoordinator.MergeResolver` must stay genuinely global;
+  `MergeCadence` gating is load-bearing; merge range is `|dx|,|dz|<0.75,|dy|<0.25` strict AABB, not
+  the raw inflate amount; `MergeDissolved` is a marker not a direct `kill()`; no partial merge
+  exists in `mergeWithNeighbours`.
 - (still in force, sess. 53) `rebuildEntityRegionIndex()` after any policy-driven topology change;
   `DYNAMIC_SPLIT_MERGE` production path stays a null-policy no-op when absent; live policy assumes
   `numRegions=2`; PoC sweep hash must stay flat (`af101c41295ec22d`); `mergeRegion` MUST `kill()`
   migrated entities from the dissolved store; `ecs/` stays MC-free.
 - (still in force, earlier) `vanillaTick.run()` before `coordinator.tick()`;
-  `repartitionBySpatialChunk()` after `applyToMC`, before next `syncFromMC`; all oracle fixtures
-  in chunk 0 (x=0..15); `seedPositionOnce`/`seedVelocityOnce` use `has()` guard; `syncEntity` stays
-  unconditional; NEVER edit `VanillaStateHasher.java` to pass a gate.
+  `repartitionBySpatialChunk()` after `applyToMC`, before next `syncFromMC`;
+  `seedPositionOnce`/`seedVelocityOnce` use `has()` guard; `syncEntity` stays unconditional; NEVER
+  edit `VanillaStateHasher.java` to pass a gate.
 
 ## Remaining scope (honest)
 
-- **`MergeSystem` honest-scope gaps:** doesn't model `ItemEntity.target` (thrower identity — two
-  items thrown by different players would incorrectly merge); "other" is scanned in entity-id
-  order, not vanilla's live spatial-index order (validated for the two-item live oracle only — a
-  3+-candidate tick is unproven bit-identical to vanilla).
+- **Fuller split/merge policy (increment b)** — a genuinely chunk-density-driven
+  `SplitMergePolicy` (trigger off observed region entity counts crossing high/low thresholds,
+  replacing the current scripted tick-10/tick-20 demo), gated live at both 1 and N regions.
+  `SplitMergePolicy.decide` only receives per-region entity counts (no store/position access), so
+  the *trigger* can be genuinely density-driven but the *split partition* (which entities move)
+  is still constrained to whatever `LongPredicate movesToNew` can express without position lookup
+  — likely still id-based, documented honestly as a scope gap rather than silently glossed over.
+  A unit test (fabricated count maps in `RegionCoordinatorTest`) covers the decision logic cheaply;
+  the live oracle's job is only to prove a *firing* policy (log the decisions so the proof isn't
+  vacuous) stays hash-flat across region counts. ~1 session.
+- **`MergeSystem` honest-scope gaps** (unchanged from session 54): no `ItemEntity.target`
+  modeling; "other" scanned in entity-id order not vanilla's spatial-index order.
 - **B2 — GameRules freeze:** deferred until `HealthSystem` needs `MOB_GRIEFING`. 1 session.
-- **Fuller split/merge policy + multi-chunk oracle** — lift the single-loaded-chunk constraint so
-  a chunk-density-driven policy can be gated. 1–2 sessions.
 - **Deep §2 cleanse:** dissolve `Level`, real entity SoA columns from MC, `PalettedContainer` per
-  region fully owned (no MC chunk-read fallback). Hard: 10–20 sessions.
+  region fully owned. Hard: 10–20 sessions.
 
 ## Next steps
 
-1. **Fuller split/merge policy + multi-chunk oracle** — 1–2 sessions.
+1. **Fuller split/merge policy (increment b)** — ~1 session, see above.
 2. **Deep §2 cleanse** — Level dissolution, real SoA columns. Hard: 10–20 sessions.
 3. **Mod loader** — discovery, classloading, packaging. Meaningful only after Layer 2 exists.
 
 ## Remaining effort estimate
 
-Fuller policy+oracle: 1–2 · deep cleanse: 10–20 · mod loader: 5–10.
-**~16–32 sessions to "done."** (B1 MergeSystem, previously estimated 2–3 sessions, and
-PocBenchmark flags, previously estimated <1 session, both closed this session.)
+Split-merge policy (b): ~1 · deep cleanse: 10–20 · mod loader: 5–10.
+**~16–31 sessions to "done."** (Multi-chunk oracle increment (a), previously bundled into a
+1–2 session estimate, is closed; increment (b) is the now-isolated remainder.)

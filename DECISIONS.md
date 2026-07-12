@@ -4,6 +4,83 @@ Lightweight ADR log. Append a dated entry for every pinned choice.
 
 ---
 
+## 2026-07-12 — Multi-chunk oracle: lift the single-loaded-chunk constraint (increment a)
+
+**Context:** HANDOFF's next-priority item is "fuller split/merge policy + multi-chunk oracle —
+lift the single-loaded-chunk constraint so a chunk-density-driven policy can be gated." Every
+existing oracle fixture was confined to chunk 0 (the spawn chunk, loaded via a `PLAYER_LOADING`
+ticket at radius 0 + a synchronous `getChunk(...,FULL,true)` wait); that was a hard CLAUDE.md
+invariant. A real chunk-density-driven `SplitMergePolicy` needs entities spread across multiple
+*genuinely* loaded chunks to have any density to react to — the existing `DYNAMIC_SPLIT_MERGE`
+policy is scripted by tick number and entity-id parity precisely because no second chunk existed
+to key off of.
+
+Advisor review before implementing flagged the real risk: bumping the `PLAYER_LOADING` ticket
+radius loads an interior chunk at FULL but an outer ring at sub-FULL status, and the existing
+item-4 FULL-filter invariant (patch 0024, `latticeVisibleChunkKeys()` only returns
+`isOrAfter(FullChunkStatus.FULL)` chunks) means an oracle entity placed in a sub-FULL chunk would
+silently fail to be captured — a carve/vanilla divergence disguised as a chunk-loading bug, not a
+snapshot-capture bug. Recommendation: don't bump radius — replicate the existing two-step
+(ticket + synchronous `getChunk(FULL,true)`) for each additional chunk, and log/verify FULL status
+explicitly rather than assuming the ticket alone guarantees it.
+
+Also flagged: build the increment in two commits, not one. (a) multi-chunk loading + snapshot
+capture, proven against the *existing* static hash partition (`regionForChunk`) with no policy
+change — this is where the real risk lives. (b) the density-driven policy itself, on top of (a).
+This entry is (a) only.
+
+**Decision:** `-Dlattice.multiChunkScenario` (new flag, forwarded to both vanilla and carved
+replayDiff runs alongside `lattice.mergeScenario`) loads a second chunk at `(spawnChunk.x(),
+spawnChunk.z()+1)` — deliberately the *north* neighbour, not east — using the identical
+ticket-then-synchronous-FULL-wait pattern the spawn chunk already uses, then places an ICE block
++ a moving STONE item in it (same ice-friction discriminator pattern as items 0–4). FULL status is
+checked directly via `latticeVisibleChunkKeys().contains(pack(cx,cz))` and logged — not assumed.
+
+The north-neighbour choice is not arbitrary: `regionForChunk`'s hash was checked offline
+(`RegionForChunkCalc` scratch calc) across `numRegions=1..8`, and at `numRegions=4` (the standard
+multi-region gate) chunk `(0,0)` maps to region 0 while chunk `(0,1)` maps to region 2 — so the
+`-Dlattice.regions=4 -Dlattice.schedCores=4` gate genuinely exercises a cross-chunk-region
+boundary for the new item, not a same-region coincidence. (East neighbour `(1,0)` collides with
+`(0,0)` at `numRegions=4` — checked and rejected for that reason.)
+
+**What this IS NOT:** no new split/merge policy — `regionForChunk`'s existing static hash
+partition owns both chunks throughout the run. No proof that region *routing* specifically (as
+opposed to entity-id-based routing) placed the item correctly — by §1.6 design, results must be
+identical regardless of which region owns an entity, so a hash-only oracle cannot and should not
+distinguish "chunk-routed to region 2" from "id-routed to some other region 2" as long as the
+result matches vanilla. What IS proven: a second, non-spawn, genuinely-FULL-loaded chunk's blocks
+are captured correctly into whichever region owns it (if capture failed, carved would compute
+wrong friction from a missing/default block while vanilla — reading the real world directly —
+would not, causing a real divergence; none occurred).
+
+**Gate:**
+
+| Command | Result |
+|---|---|
+| `./gradlew test` | 177 tests GREEN (unchanged — no `src/` engine code touched) |
+| `./gradlew replayDiff -Dlattice.multiChunkScenario=true -Dlattice.spatialRegions=true` | PASS 30/30 (new) |
+| `./gradlew replayDiff -Dlattice.multiChunkScenario=true -Dlattice.spatialRegions=true -Dlattice.regions=4 -Dlattice.schedCores=4` | PASS 30/30 (new — cross-chunk-region boundary) |
+| `./gradlew replayDiff` (plain, spot-check) | PASS 30/30 |
+| `./gradlew replayDiff -Dlattice.mergeScenario=true -Dlattice.mergeCarved=true -Dlattice.regions=4 -Dlattice.schedCores=4` (spot-check, shares the edited `scenarioArgs` forwarding code) | PASS 30/30 |
+
+Both logs show `[Lattice] multi-chunk scenario: second chunk [0, 1] FULL=true` and identical
+`spawned=14 visible=13` counts, confirming the FULL-load path actually ran (not vacuously skipped)
+and produced symmetric entity sets in both runs.
+
+**Invariant updated:** CLAUDE.md's "all oracle items must stay within chunk 0" is now "must stay
+within a chunk actually loaded to `FullChunkStatus.FULL`" — chunk 0 by default, plus chunk (0,1)
+under `-Dlattice.multiChunkScenario`.
+
+### Files changed
+
+| File | Change |
+|---|---|
+| `work/server/.../MinecraftServer.java` (patch 0029) | `latticeInitScenario()`: load+verify a second FULL chunk under `-Dlattice.multiChunkScenario`, spawn a discriminating ICE-friction item in it |
+| `build.gradle.kts` | forward `lattice.multiChunkScenario` in `runServer`'s flag list and `replayDiff`'s `scenarioArgs` (both runs) |
+| `CLAUDE.md` | chunk-0-only invariant rewritten to a FULL-status invariant |
+
+---
+
 ## 2026-07-11 — PocBenchmark sweep config reproducible via `-Dlattice.*` flags
 
 **Context:** HANDOFF (session 53) noted the wider §5 PoC sweep (`poc-singleregion.csv` 4→8 rows,

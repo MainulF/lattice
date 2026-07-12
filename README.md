@@ -17,7 +17,7 @@ See [`lattice-design.md`](lattice-design.md) for the full architecture.
 
 ---
 
-## Honest status (2026-07-11)
+## Honest status (2026-07-12)
 
 **What exists and works:**
 
@@ -34,6 +34,7 @@ See [`lattice-design.md`](lattice-design.md) for the full architecture.
 | Phase 7 PoC benchmark | ✅ 10k entities, 1.62× single-region / 3.58× multi-region; flat hash `af101c41295ec22d` across all configs including §1.6 partition-invariance |
 | Dynamic split/merge (live) | ✅ production `SplitMergePolicy` behind `-Dlattice.dynamicSplitMerge`; mid-replay merge+re-split, hash-flat vs vanilla |
 | B1 item-stack merging (`MergeSystem`) | ✅ `ItemEntity.mergeWithNeighbours()` carved behind `-Dlattice.mergeCarved`; resolved by a global `RegionCoordinator.MergeResolver` (not a per-region system — see DECISIONS.md 2026-07-11), hash-identical to vanilla at 1 region and across regions (§1.6 live-proven) |
+| Multi-chunk oracle | ✅ `-Dlattice.multiChunkScenario` loads a second chunk (beyond the spawn chunk) to real `FullChunkStatus.FULL` and simulates an item in it, hash-identical to vanilla at 1 region and at 4 regions where the second chunk provably owns a different region than the spawn chunk (see DECISIONS.md 2026-07-12) |
 
 **What does NOT yet exist:**
 
@@ -61,7 +62,7 @@ The engine/mod boundary is **mechanism vs. policy**. §2 cleanses are engine wor
 
 1. ~~**`view.blocks().blockState(x,y,z)`**~~ ✅ Done — `BlockSource` + `RegionBlockSnapshot`, MC-free in the kernel.
 2. ~~**Block writes via `Commit`**~~ ✅ Complete end-to-end — `Commit.setBlock(pos, opaqueId)` stages thread-locally; `PhaseScheduler.drainBlockWrites()` returns them in deterministic `(priority, systemId, pos)` order; `LatticeServer.applyToMC` translates the opaque ID back to a `BlockState` and calls `Level.setBlock`. Kernel stays MC-free (opaque IDs, public `BlockWrite` record). `BlockCopySystem` is a live carved system that reads a marker ICE block's opaque state ID at trigger tick 5 and stages a `Commit.setBlock` write to the target position, exercising the full pipeline against vanilla. All three replayDiff gates PASS 30/30: plain, `-Dlattice.blockWriteCarved=true`, and `-Dlattice.blockWriteCarved=true -Dlattice.regions=4 -Dlattice.schedCores=4`.
-3. **Spatial regions** — ✅ chunk-ownership assignment + auto-drive + ownership-based snapshot capture: `LatticeServer.regionForChunk(cx,cz)` (deterministic, whole-chunk) + `repartitionBySpatialChunk()` (migrates entities + components to owning region) + auto-driven from server loop (`-Dlattice.spatialRegions`) + `RegionBlockSnapshot.applyBlockWrite`/`beginTick` for region-owned storage + Position/Velocity authority flip (`seedPositionOnce`/`seedVelocityOnce`) + live dynamic split/merge (`-Dlattice.dynamicSplitMerge`). Nine replayDiff gates PASS 30/30. Remaining: chunk-density-driven (not entityId-predicate) triggers, full Folia scheduling-safety geometry.
+3. **Spatial regions** — ✅ chunk-ownership assignment + auto-drive + ownership-based snapshot capture: `LatticeServer.regionForChunk(cx,cz)` (deterministic, whole-chunk) + `repartitionBySpatialChunk()` (migrates entities + components to owning region) + auto-driven from server loop (`-Dlattice.spatialRegions`) + `RegionBlockSnapshot.applyBlockWrite`/`beginTick` for region-owned storage + Position/Velocity authority flip (`seedPositionOnce`/`seedVelocityOnce`) + live dynamic split/merge (`-Dlattice.dynamicSplitMerge`) + multi-chunk oracle (`-Dlattice.multiChunkScenario`, loads a second FULL chunk, not just the spawn chunk). Eleven replayDiff gates PASS 30/30. Remaining: chunk-density-driven (not entityId-predicate) triggers, full Folia scheduling-safety geometry.
 4. **Deeper §2 host cleanse** — region-owned chunk storage, real entity SoA from MC, dissolve `Level` coupling. Hard, high variance (~10–20 sessions).
 5. **Phase 7 PoC** — 10k entities, MSPT-vs-core-count + flat-hash-vs-core-count. The flat hash is the thesis.
 6. **Mod loader** — discovery, classloading, packaging. Meaningful only after Layer 2 exists.

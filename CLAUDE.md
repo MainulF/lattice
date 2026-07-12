@@ -46,7 +46,7 @@ First `runServer`: VanillaGradle creates `run/runServer/eula.txt` — edit to `e
 - **`blockSnapshots[i]` wired to `schedulers[i]` once at construction.** Same instance reused tick-to-tick (clear+capture cycles data in-place). `syncFromMC` routes each entity's chunk to `blockSnapshots[regionFor(entityId)]`.
 - **`actualDy = ny - pos.y()` (not `vy`) in `LiveMovementSystem` movSq.** Using `vy` would skip setPos on landing.
 - **`vy = onGround ? -0.0 : vy * FRICTION_Y`.** IEEE-754 signed zero must match vanilla.
-- **All oracle items must stay within chunk 0 (x=0..15).** Chunk 1 is not loaded in carved mode.
+- **Oracle items must stay within a chunk that is actually loaded to `FullChunkStatus.FULL`.** By default only chunk 0 (x=0..15) is loaded. `-Dlattice.multiChunkScenario` additionally loads chunk (0,1) (z=16..31) via the same synchronous `addTicketWithRadius`+`getChunk(...,FULL,true)` pattern — verify FULL via `latticeVisibleChunkKeys()`, don't assume a ticket alone guarantees it (a wider ticket radius loads an outer ring at sub-FULL status, which silently drops from capture per the item-4 FULL-filter invariant below).
 
 ## Subsystem cleanse method (§2)
 
