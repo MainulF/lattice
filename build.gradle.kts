@@ -33,7 +33,8 @@ tasks.test {
     // ./gradlew test -Dlattice.movementCarved=true without editing the build file.
     listOf("lattice.movementCarved", "lattice.ageCarved", "lattice.pickupCarved",
             "lattice.fireCarved", "lattice.healthCarved", "lattice.spatialRegions",
-            "lattice.blockWriteCarved", "lattice.regions", "lattice.dynamicSplitMerge").forEach { key ->
+            "lattice.blockWriteCarved", "lattice.regions", "lattice.dynamicSplitMerge",
+            "lattice.mergeCarved", "lattice.mergeScenario").forEach { key ->
         val v = System.getProperty(key)
         if (v != null) jvmArgs("-D$key=$v")
     }
@@ -197,7 +198,7 @@ tasks.named<JavaExec>("runServer") {
     // Multi-region / parallelism flags: accept via -Dlattice.* on the Gradle command line.
     // Gradle sets -D args as JVM properties on the build JVM; we read them here and forward
     // to the server JVM so the syntax ./gradlew runServer -Dlattice.regions=4 works as written.
-    listOf("lattice.regions", "lattice.coordCores", "lattice.schedCores", "lattice.hashVerbose", "lattice.spatialRegions", "lattice.blockWriteCarved", "lattice.dynamicSplitMerge").forEach { key ->
+    listOf("lattice.regions", "lattice.coordCores", "lattice.schedCores", "lattice.hashVerbose", "lattice.spatialRegions", "lattice.blockWriteCarved", "lattice.dynamicSplitMerge", "lattice.mergeCarved", "lattice.mergeScenario").forEach { key ->
         val v = System.getProperty(key)
         if (v != null) jvmArgs("-D$key=$v")
     }
@@ -318,7 +319,7 @@ tasks.register("replayDiff") {
         // Usage: ./gradlew replayDiff -Dlattice.regions=4 -Dlattice.schedCores=4
         // Vanilla always runs without parallelism flags (it is the 1-core reference).
         val parallelArgs = buildList {
-            listOf("lattice.regions", "lattice.coordCores", "lattice.schedCores", "lattice.spatialRegions", "lattice.blockWriteCarved", "lattice.dynamicSplitMerge").forEach { key ->
+            listOf("lattice.regions", "lattice.coordCores", "lattice.schedCores", "lattice.spatialRegions", "lattice.blockWriteCarved", "lattice.dynamicSplitMerge", "lattice.mergeCarved").forEach { key ->
                 System.getProperty(key)?.let { add("-D$key=$it") }
             }
         }
@@ -327,8 +328,15 @@ tasks.register("replayDiff") {
         val verboseArgs = System.getProperty("lattice.hashVerbose")
             ?.let { listOf("-Dlattice.hashVerbose=$it") } ?: emptyList()
 
-        val vanilla = captureHashes("vanilla", verboseArgs)
-        val carved  = captureHashes("carved",  listOf("-PlatticeMoveCarve", "-PlatticeAgeCarve", "-PlatticePickupCarve", "-PlatticeFireCarve", "-PlatticeHealthCarve") + parallelArgs + verboseArgs)
+        // Scenario flags that must be forwarded to BOTH vanilla and carved runs so that both
+        // spawn the same entities and the only difference is the carved system behavior.
+        // lattice.mergeScenario: spawns two mergable items in latticeInitScenario (B1 oracle gate).
+        val scenarioArgs = buildList {
+            System.getProperty("lattice.mergeScenario")?.let { add("-Dlattice.mergeScenario=$it") }
+        }
+
+        val vanilla = captureHashes("vanilla", scenarioArgs + verboseArgs)
+        val carved  = captureHashes("carved",  listOf("-PlatticeMoveCarve", "-PlatticeAgeCarve", "-PlatticePickupCarve", "-PlatticeFireCarve", "-PlatticeHealthCarve") + parallelArgs + scenarioArgs + verboseArgs)
 
         check(vanilla.isNotEmpty()) {
             "[replayDiff] FAIL: vanilla run produced no hash output. " +

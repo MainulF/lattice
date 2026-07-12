@@ -218,6 +218,43 @@ public final class RegionCoordinator implements AutoCloseable {
     private SplitMergePolicy splitMergePolicy = null;
 
     /**
+     * A global, cross-region same-tick resolver — distinct from {@link SplitMergePolicy}.
+     * Consulted once per tick, after every region has completed ticking (post-barrier), with
+     * direct access to every region's {@link ComponentStore} at once.
+     *
+     * <p>This exists because a per-region {@link LatticeSystem} cannot resolve a same-tick,
+     * cross-region interaction: a system's reads/writes are scoped to its own region's frozen
+     * pre-phase snapshot (§1.2), so the only cross-region write path available to it is
+     * {@code commit.message}/{@code commit.messageToEntity} — both one-tick-latency by design
+     * (§1.6 latency symmetry). If the interaction must also resolve same-tick when co-regional
+     * (to match a synchronous vanilla behaviour being carved), a per-region system is forced
+     * into a same-tick-vs-next-tick contradiction between the co-regional and cross-regional
+     * cases. A {@code MergeResolver} sidesteps this by not being region-scoped at all: it sees
+     * every region in one call, so its output cannot depend on how entities are partitioned
+     * (§1.6 holds by construction, not by matching latencies).
+     *
+     * <p>Implementations apply writes/kills directly to the supplied stores — no staging
+     * protocol is needed because this runs serially on the GlobalTickThread after the tick
+     * barrier, the same trust boundary {@link #mergeRegion}/{@link #splitRegion} already rely on.
+     */
+    @FunctionalInterface
+    public interface MergeResolver {
+        /** @param storesByRegion every region's store, one entry per registered region */
+        void resolve(List<ComponentStore> storesByRegion);
+    }
+
+    /** The currently installed merge resolver. Null means no cross-region merge resolution. */
+    private MergeResolver mergeResolver = null;
+
+    /**
+     * Install a {@link MergeResolver}. Consulted once per tick after all regions complete
+     * ticking. Pass {@code null} to disable.
+     */
+    public void setMergeResolver(MergeResolver resolver) {
+        this.mergeResolver = resolver;
+    }
+
+    /**
      * Install a {@link SplitMergePolicy} for dynamic topology management. The policy is
      * consulted once per tick after message routing. Pass {@code null} to disable.
      *
@@ -365,6 +402,17 @@ public final class RegionCoordinator implements AutoCloseable {
             // exist yet during split/merge; Phase 4b will handle the gap window).
         }
         // Entity-addressed messages (step 6) are in pendingEntityMessages; delivered next tick.
+
+        // 6b. Global same-tick merge resolution (if installed). Runs after every region has
+        //     ticked and committed, with a view spanning every region's store, so the same
+        //     interaction resolves identically whether its participants are co-regional or
+        //     cross-regional (§1.6) — see MergeResolver's javadoc for why this cannot be a
+        //     per-region system.
+        if (mergeResolver != null) {
+            List<ComponentStore> allStores = new ArrayList<>(regions.size());
+            for (Region r : regions.values()) allStores.add(r.store());
+            mergeResolver.resolve(allStores);
+        }
 
         // 7. If a split/merge policy is installed, consult it and execute its decisions.
         //    Called after routing (post-barrier, post-drain) so the policy sees the world

@@ -2110,4 +2110,156 @@ class RegionCoordinatorTest {
         }
         return Arrays.asList(inboxLog);
     }
+
+    // ── 16. B1 oracles: MergeSystem §1.6 discriminators ─────────────────────
+    //
+    // Supersedes the original 4b.9 stub (an intra-region-only scan-and-merge system,
+    // demonstrably unable to satisfy §1.6 — see DECISIONS.md for the argument: a per-region
+    // system merging same-tick co-regionally but only next-tick cross-regionally is a
+    // contradiction, not a bug to fix incrementally). MergeSystem is instead installed as a
+    // RegionCoordinator.MergeResolver — a global, non-region-scoped hook — so these oracles
+    // exercise the real production mechanism, not a demonstrative stand-in.
+
+    /**
+     * 4b.9 oracle — §1.6: MergeSystem produces an identical hash sequence whether the two
+     * merge candidates start co-regional or split across regions. Green by construction
+     * (MergeResolver sees every region in one call — see MergeSystem's javadoc) rather than
+     * by matching latencies; this test is the empirical check that construction argument holds.
+     */
+    @Test
+    void merge4b9_coRegionalMerge_vs_crossRegionalMerge_hashFlat() {
+        long itemKeyVal = 42L;
+        int  maxStack   = 64;
+        // Absorber gets the higher count (13 > 12): entity id=2 absorbs entity id=1 regardless
+        // of region split.
+        int  countA     = 12;   // entity id=1
+        int  countB     = 13;   // entity id=2 — wins as absorber (higher count)
+
+        long[] coRegional    = runB1MergeScenario(itemKeyVal, maxStack, countA, countB,
+                                                   false /* single region */);
+        long[] crossRegional = runB1MergeScenario(itemKeyVal, maxStack, countA, countB,
+                                                   true  /* split across regions */);
+
+        for (int t = 0; t < coRegional.length; t++) {
+            if (coRegional[t] != crossRegional[t]) {
+                throw new AssertionError(String.format(
+                    "4b.9 §1.6 merge divergence at tick %d: co-regional=%016x  cross-regional=%016x",
+                    t + 1, coRegional[t], crossRegional[t]));
+            }
+        }
+    }
+
+    /**
+     * 4b.10 oracle — merge correctness, independent of the co/cross-regional comparison above
+     * (which would pass vacuously if MergeSystem merged nothing in either branch). After one
+     * tick: the higher-count entity (id=2) holds the combined count and is not marked
+     * dissolved; the lower-count entity (id=1) is marked {@link MergeDissolved}.
+     */
+    @Test
+    void merge4b10_absorberGetsCombinedCount_donorMarkedDissolved() {
+        ComponentStore store = new ComponentStore();
+        store.spawn(1L, new Position(0, 0, 0), new StackCount(12), new MaxStackSize(64), new ItemKey(42L));
+        store.spawn(2L, new Position(0.3, 0, 0), new StackCount(13), new MaxStackSize(64), new ItemKey(42L));
+
+        try (RegionCoordinator coord = new RegionCoordinator()) {
+            coord.addRegion(new Region(0L, store, new PhaseScheduler(store)));
+            coord.setMergeResolver(new MergeSystem());
+            coord.tick();
+        }
+
+        assertEquals(25, store.get(2L, StackCount.class).count(), "absorber should hold combined count");
+        assertFalse(store.has(2L, MergeDissolved.class), "absorber must not be marked dissolved");
+        assertTrue(store.has(1L, MergeDissolved.class), "donor must be marked dissolved");
+    }
+
+    /**
+     * 4b.11 oracle — combined-count-exceeds-max boundary: vanilla's {@code areMergable} gate
+     * (({@code otherCount + thisCount > otherMax}) rejects the merge outright — there is no
+     * partial fill via {@code mergeWithNeighbours} (that discovery corrected this test; see
+     * MergeSystem's class javadoc). Both entities must survive unchanged.
+     */
+    @Test
+    void merge4b11_combinedExceedsMax_noMergeAtAll_bothSurviveUnchanged() {
+        ComponentStore store = new ComponentStore();
+        store.spawn(1L, new Position(0, 0, 0), new StackCount(60), new MaxStackSize(64), new ItemKey(42L));
+        store.spawn(2L, new Position(0.3, 0, 0), new StackCount(10), new MaxStackSize(64), new ItemKey(42L));
+
+        try (RegionCoordinator coord = new RegionCoordinator()) {
+            coord.addRegion(new Region(0L, store, new PhaseScheduler(store)));
+            coord.setMergeResolver(new MergeSystem());
+            coord.tick();
+        }
+
+        // combined=70 > max=64 -> areMergable rejects the pair entirely; neither count changes.
+        assertEquals(60, store.get(1L, StackCount.class).count());
+        assertEquals(10, store.get(2L, StackCount.class).count());
+        assertFalse(store.has(1L, MergeDissolved.class));
+        assertFalse(store.has(2L, MergeDissolved.class));
+    }
+
+    /**
+     * 4b.12 oracle — equal-count tie-break: the live merge oracle scenario is exactly this case
+     * (two freshly-spawned items, count=1 each). Empirically verified against real vanilla
+     * (see DECISIONS.md): on a tied count "other" absorbs, which — because entities are scanned
+     * outer-loop in ascending id order — means the higher id survives and the lower id is
+     * dissolved. This path has no coverage elsewhere in this file; it is the one the live gate
+     * actually exercises.
+     */
+    @Test
+    void merge4b12_equalCount_higherIdSurvives_lowerIdDissolved() {
+        ComponentStore store = new ComponentStore();
+        store.spawn(1L, new Position(0, 0, 0), new StackCount(1), new MaxStackSize(64), new ItemKey(42L));
+        store.spawn(2L, new Position(0.3, 0, 0), new StackCount(1), new MaxStackSize(64), new ItemKey(42L));
+
+        try (RegionCoordinator coord = new RegionCoordinator()) {
+            coord.addRegion(new Region(0L, store, new PhaseScheduler(store)));
+            coord.setMergeResolver(new MergeSystem());
+            coord.tick();
+        }
+
+        assertTrue(store.has(1L, MergeDissolved.class), "lower id must be dissolved on a tie");
+        assertFalse(store.has(2L, MergeDissolved.class), "higher id must survive on a tie");
+        assertEquals(2, store.get(2L, StackCount.class).count());
+    }
+
+    /**
+     * Run the B1 §1.6 merge scenario against the real {@link MergeSystem}, installed as a
+     * {@link RegionCoordinator#setMergeResolver}.
+     *
+     * <p>Two entities (id=1, id=2) with the same {@link ItemKey} and given counts, placed
+     * at positions (0,0,0) and (0.5,0,0) — within the 0.5-block inflate merge range.
+     *
+     * @return per-tick world-state hash array (ticks 1..5)
+     */
+    private long[] runB1MergeScenario(long itemKeyVal, int maxStack,
+                                       int countA, int countB, boolean crossRegion) {
+        int ticks = 5;
+        long[] log = new long[ticks];
+
+        ComponentStore store0 = new ComponentStore();
+        store0.spawn(1L, new Position(0, 0, 0),
+            new StackCount(countA), new MaxStackSize(maxStack), new ItemKey(itemKeyVal));
+        ComponentStore store1 = new ComponentStore();
+
+        if (crossRegion) {
+            store1.spawn(2L, new Position(0.5, 0, 0),
+                new StackCount(countB), new MaxStackSize(maxStack), new ItemKey(itemKeyVal));
+        } else {
+            store0.spawn(2L, new Position(0.5, 0, 0),
+                new StackCount(countB), new MaxStackSize(maxStack), new ItemKey(itemKeyVal));
+        }
+
+        try (RegionCoordinator coord = new RegionCoordinator()) {
+            coord.addRegion(new Region(0L, store0, new PhaseScheduler(store0)));
+            coord.addRegion(new Region(1L, store1, new PhaseScheduler(store1)));
+            coord.setMergeResolver(new MergeSystem());
+
+            for (int t = 0; t < ticks; t++) {
+                coord.tick();
+                log[t] = WorldStateHasher.hash(
+                    List.of(store0, store1), StackCount.class, ItemKey.class, MergeDissolved.class);
+            }
+        }
+        return log;
+    }
 }

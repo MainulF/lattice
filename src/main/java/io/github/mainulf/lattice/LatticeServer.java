@@ -2,6 +2,7 @@ package io.github.mainulf.lattice;
 
 import io.github.mainulf.lattice.ecs.*;
 import net.minecraft.core.SectionPos;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.util.Mth;
 import net.minecraft.world.entity.Entity;
@@ -98,6 +99,19 @@ public final class LatticeServer implements AutoCloseable {
      */
     public static final boolean BLOCK_WRITE_CARVED =
         System.getProperty("lattice.blockWriteCarved") != null;
+
+    /**
+     * Set via {@code -Dlattice.mergeCarved} to suppress vanilla
+     * {@code ItemEntity.mergeWithNeighbours()} and enable the ECS {@link MergeSystem} carve
+     * (B1). When set, item-stack merging is resolved once per tick by {@link MergeSystem},
+     * wired as a {@link RegionCoordinator.MergeResolver} — a global, non-region-scoped hook
+     * consulted after every region has ticked — rather than a per-region system, because a
+     * same-tick cross-region interaction cannot be expressed through the one-tick-latency
+     * message bus without breaking either vanilla parity or §1.6 (see {@link MergeSystem}'s
+     * javadoc for the full argument).
+     */
+    public static final boolean MERGE_CARVED =
+        System.getProperty("lattice.mergeCarved") != null;
 
     /**
      * Set via {@code -Dlattice.dynamicSplitMerge} to install a deterministic
@@ -251,6 +265,10 @@ public final class LatticeServer implements AutoCloseable {
                 schedulers[0].setBlockSource(blockSnapshots[0]);
             }
         }
+        if (MERGE_CARVED) {
+            // Global cross-region resolver, not a per-region system — see MergeSystem javadoc.
+            coordinator.setMergeResolver(new MergeSystem());
+        }
         // Dynamic split/merge policy (§1.6 live gate). Installed only when the flag is set
         // AND numRegions >= 2 so there are at least two pre-existing regions to work with.
         //
@@ -369,7 +387,7 @@ public final class LatticeServer implements AutoCloseable {
     public void syncFromMC(Iterable<? extends Entity> entities,
                            Level levelHint,
                            Iterable<Long> allLoadedChunkKeys) {
-        if (MOVEMENT_CARVED || PICKUP_CARVED || HEALTH_CARVED || BLOCK_WRITE_CARVED) {
+        if (MOVEMENT_CARVED || PICKUP_CARVED || HEALTH_CARVED || BLOCK_WRITE_CARVED || MERGE_CARVED) {
             // First pass: collect entities, partition chunk keys by region.
             List<Entity> entityList = new ArrayList<>();
             @SuppressWarnings("unchecked")
@@ -436,6 +454,7 @@ public final class LatticeServer implements AutoCloseable {
                 seedFireTicksOnce(e);
                 seedHealthOnce(e);
                 syncCactusContact(e);
+                seedMergeComponentsOnce(e);
             }
         } else {
             for (Entity e : entities) {
@@ -504,6 +523,20 @@ public final class LatticeServer implements AutoCloseable {
                 if (AGE_CARVED && stores[ri].has(id, Despawn.class)) {
                     e.discard();
                     stores[ri].kill(id);
+                }
+                // If MergeSystem staged a result this tick, mirror it to MC: either the item
+                // was fully absorbed (MergeDissolved — discard + kill, mirroring Despawn above)
+                // or it survives with an updated stack count (absorber, or a partial-merge donor).
+                if (MERGE_CARVED) {
+                    if (stores[ri].has(id, MergeDissolved.class)) {
+                        if (!item.isRemoved()) item.discard();
+                        stores[ri].kill(id);
+                    } else {
+                        StackCount sc = stores[ri].get(id, StackCount.class);
+                        if (sc != null && sc.count() != item.getItem().getCount()) {
+                            item.setItem(item.getItem().copyWithCount(sc.count()));
+                        }
+                    }
                 }
             }
         }
@@ -886,6 +919,30 @@ public final class LatticeServer implements AutoCloseable {
         if (!stores[ri].has(e.getId(), FireTicks.class)) {
             stores[ri].set(e.getId(), new FireTicks(e.getRemainingFireTicks()));
         }
+    }
+
+    /**
+     * Seed {@link ItemKey}, {@link StackCount}, and {@link MaxStackSize} from the MC
+     * {@code ItemStack}, but only on the first sync (when {@code StackCount} is not yet in the
+     * store). After the first tick {@link MergeSystem} owns the stack count; re-reading MC would
+     * clobber a same-tick merge result with the pre-merge MC value. {@link ItemKey} mirrors
+     * {@code ItemStack.isSameItemSameComponents}: item registry id combined with a components
+     * hash (§ honest scope — collision-tolerant, compared only within a single tick).
+     */
+    private void seedMergeComponentsOnce(Entity e) {
+        if (!MERGE_CARVED) return;
+        if (!(e instanceof ItemEntity item)) return;
+        int ri = regionFor(e.getId());
+        if (stores[ri].has(e.getId(), StackCount.class)) return;
+        net.minecraft.world.item.ItemStack stack = item.getItem();
+        long itemId = BuiltInRegistries.ITEM.getId(stack.getItem());
+        long key = (itemId << 32) ^ (stack.getComponents().hashCode() & 0xFFFFFFFFL);
+        stores[ri].set(e.getId(), new ItemKey(key));
+        stores[ri].set(e.getId(), new StackCount(stack.getCount()));
+        stores[ri].set(e.getId(), new MaxStackSize(stack.getMaxStackSize()));
+        // tickCount=0, prevPos=spawn position — matches vanilla's Entity.tickCount starting at 0
+        // and xo/yo/zo initialised to the spawn position (see MergeCadence javadoc).
+        stores[ri].set(e.getId(), new MergeCadence(0, e.getX(), e.getY(), e.getZ()));
     }
 
     private void seedAgeOnce(Entity e) {

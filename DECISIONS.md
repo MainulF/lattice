@@ -4,6 +4,163 @@ Lightweight ADR log. Append a dated entry for every pinned choice.
 
 ---
 
+## 2026-07-11 — B1 MergeSystem: global same-tick resolver, not a cross-region message bus
+
+**Context:** HANDOFF's "Next steps #1" (session 53) described B1 as "MergeCandidate cross-region
+message bus + oracle." Session start found an uncommitted, mid-flight scaffold toward that shape:
+a `MERGE_CARVED` flag, `build.gradle.kts` forwarding for `lattice.mergeCarved`/`lattice.mergeScenario`,
+a live `mergeScenario` spawn block in `work/server`'s `MinecraftServer.java` (two co-located STONE
+items), a vanilla-suppression guard in `ItemEntity.java`, and a unit oracle
+(`RegionCoordinatorTest` §16, `merge4b9`) that was *intentionally* red — an intra-region-only stub
+demonstrating that cross-regional pairs never merge.
+
+**The message-bus shape cannot pass both gates simultaneously.** Vanilla
+`ItemEntity.mergeWithNeighbours()` merges same-tick, synchronously, inside each item's own
+`tick()`. The live `mergeScenario` replayDiff gate is single-region (co-regional) and must match
+vanilla's same-tick merge to stay bit-identical. The unit 4b.9 oracle demands co-regional and
+cross-regional pairs produce identical outcomes (§1.6). Cross-region communication has exactly one
+path — `commit.message`/`commit.messageToEntity` — and both are one-tick latency by design (the
+2026-06-02 entity-message decision below). A per-region system merging co-regional pairs same-tick
+but cross-regional pairs one tick late satisfies neither gate: matching vanilla forces same-tick,
+matching §1.6 forces the cross-regional path to be same-tick too, which no per-region system can
+do without breaking the one-tick-latency invariant that makes region split/merge outcome-neutral
+in the first place.
+
+**Decision:** Resolve merges via a new `RegionCoordinator.MergeResolver` hook — structurally
+identical to `SplitMergePolicy` (§1.6-live-gated 2026-06-13, below): consulted once per tick,
+after every region has ticked and committed, with direct access to every region's
+`ComponentStore` at once. Because it is not region-scoped, its output cannot depend on how
+entities are partitioned — §1.6 holds by construction, not by matching latencies. `MergeSystem`
+(the concrete resolver, `ecs/MergeSystem.java`) is mechanism-adjacent but is genuinely reference-
+mod *policy* (item-merge rules are game behaviour, same classification as movement/health/fire);
+the coordinator hook itself (`MergeResolver`, `setMergeResolver`) is the engine mechanism, mirroring
+the `SplitMergePolicy`/mechanism-vs-policy split already established for dynamic split/merge.
+
+### What this IS
+
+- **`RegionCoordinator.MergeResolver`** (`ecs/RegionCoordinator.java`) — `@FunctionalInterface
+  void resolve(List<ComponentStore> storesByRegion)`, installed via `setMergeResolver`, invoked
+  as tick() step 6b (after message routing, before the step-7 SplitMergePolicy check). MC-free.
+- **`MergeSystem`** (`ecs/MergeSystem.java`) — the concrete resolver. Collects every entity
+  carrying `Position`+`ItemKey`+`StackCount`+`MaxStackSize` across all regions into one globally
+  id-sorted view, then replicates vanilla's `mergeWithNeighbours`/`tryToMerge`/`areMergable`
+  algorithm: for each scan-eligible entity ("this", id order), scan neighbours ("other", id
+  order) within `|dx|<=0.5, dy==0.0, |dz|<=0.5`; equal `ItemKey` + combined count fitting the
+  "other" side's `MaxStackSize` merges; strictly-greater count absorbs, tie → "other" absorbs.
+  Absorption is always total (see "no-partial-merge" below) — the donor is marked
+  `MergeDissolved`, translated to a real MC discard by `LatticeServer.applyToMC` (mirrors
+  `Despawn`/`LifetimeSystem`). Also carries `min(age)`/`max(pickupDelay)` from donor to absorber.
+- **`MergeCadence`** (`ecs/MergeCadence.java`) — per-entity `(tickCount, prevX, prevY, prevZ)`,
+  seeded once at spawn, advanced once per tick by `MergeSystem`. Reproduces vanilla's exact merge
+  *timing*: `ItemEntity.tick()` only scans for neighbours when `this.tickCount % rate == 0`
+  (`rate` = 2 if the entity crossed an integer block boundary this tick, else 40) — a gate that
+  applies only to the scanning entity, never to a found neighbour. **Load-bearing, empirically
+  confirmed**: without it the live gate merges one tick early (tick 1, not tick 2) and goes RED;
+  see Gate/Discriminator below. Optional — absent (e.g. a unit test that skips seeding it), an
+  entity is always scan-eligible, so the unit oracles don't need to model tick cadence.
+- **New components** (`ecs/`): `ItemKey` (opaque item-identity hash — registry id + components
+  hash, computed once by the MC-aware host, honest-scope collision-tolerant since it's only ever
+  compared within a single tick), `StackCount`, `MaxStackSize`, `MergeDissolved` (marker, mirrors
+  `Despawn`).
+- **`LatticeServer` wiring:** `MERGE_CARVED` added to the syncFromMC seed-once branch condition;
+  `seedMergeComponentsOnce` seeds `ItemKey`/`StackCount`/`MaxStackSize`/`MergeCadence` once per
+  entity (§2.3-style authority flip — after the first sync, `MergeSystem` owns `StackCount`);
+  `applyToMC` writes the resolved `StackCount` back to the MC `ItemStack` (`copyWithCount`) or,
+  if `MergeDissolved`, discards the MC entity and kills the ECS entry (mirrors the `Despawn`
+  handling immediately above it). Constructor installs `coordinator.setMergeResolver(new
+  MergeSystem())` when `MERGE_CARVED`.
+- **`work/server` patch** (`ItemEntity.java`): the vanilla merge-trigger guard gains
+  `&& !LatticeServer.MERGE_CARVED`, so vanilla's own `mergeWithNeighbours()` is suppressed when
+  the carve is active (prevents double-merge). `MinecraftServer.java`: `lattice.mergeScenario`
+  spawns two co-located STONE items (count=1 each, vx=1.0, over GRASS, at a z-lane clear of the
+  block-write oracle's marker ICE) in **both** vanilla and carved runs.
+- **Discovered while reverse-engineering vanilla's tie-break (empirical, not read from source
+  alone):** with two items of equal count, `tryToMerge`'s `otherCount < thisCount` check is false
+  on a tie, so **"other" always absorbs "this"** — concretely, the *later-iterated* entity
+  survives. Confirmed by running the live scenario with `-Dlattice.hashVerbose=true`: entity
+  id=14 (spawned/iterated first) is discarded at tick 2; id=15 (spawned second) survives with
+  count=2. `MergeSystem` reproduces this by scanning "this" outer-loop in ascending id order
+  (id=14 loses to id=15's later position in the same pass) — validated against the live gate, not
+  merely plausible by construction.
+- **No partial merge:** vanilla's `areMergable` gate (`otherCount + thisCount > otherMax → false`)
+  runs *before* any transfer is computed, and for matching item types the absorber's own max
+  equals the gate's max — so once the gate passes, the transfer is always total. A first draft of
+  `MergeSystem` implemented `merge(toStack, fromStack, 64)`'s partial-fill delta cap as if it
+  applied here; a unit test written to exercise it (`merge4b11`) failed with `expected 64 but was
+  60`, which is what surfaced that the cap is unreachable via `mergeWithNeighbours` — the dead
+  branch was removed rather than "fixed", and the test was converted to assert the actual vanilla
+  behaviour (combined-exceeds-max → no merge at all, both entities unchanged).
+- **Oracles (`RegionCoordinatorTest` §16, rewritten):** `merge4b9` (co-regional == cross-regional
+  hash-flat, now green against the real resolver — supersedes the old red demonstrative stub),
+  `merge4b10` (absorber gets combined count, donor marked dissolved), `merge4b11` (combined >
+  max → no merge, both survive unchanged — the corrected boundary test above), `merge4b12`
+  (equal-count tie: higher id survives — the exact path the live scenario exercises; had zero
+  coverage before this was added, on advisor review).
+
+### What this IS NOT (honest scope)
+
+- **Not the `MergeCandidate` message bus HANDOFF originally envisioned.** That shape is
+  structurally incapable of satisfying both the live vanilla-parity gate and the §1.6 unit gate
+  simultaneously (see Context above) — this isn't a deferred nice-to-have, it's a corrected
+  premise.
+- **Does not model `ItemEntity.target`** (thrower identity) — every entity is treated as having
+  an equal (absent) target. Two items thrown by different players would incorrectly be allowed
+  to merge. No current oracle exercises `target`.
+- **"Other" is scanned in entity-id order, not vanilla's live spatial-index order.** Validated
+  correct for the two-item live oracle (id order reproduces the observed tie-break); a tick with
+  three or more mutually-mergeable candidates is not proven bit-identical to vanilla's internal
+  iteration order.
+- **`ItemKey` is a hash, not a stable dense id** — collisions are possible in principle. Acceptable
+  because it is only ever compared for equality within a single tick's resolution, never persisted.
+
+### Invariants established
+
+- **`MergeResolver` is genuinely global — never region-scoped.** A same-tick cross-region
+  interaction is only representable outside the per-region compute/commit model; giving a
+  `MergeResolver` implementation access to only one region's store would silently reintroduce the
+  same-tick-vs-next-tick contradiction this design exists to avoid.
+- **`MergeCadence` gating is load-bearing for live vanilla parity, not cosmetic.** Confirmed by
+  discriminator: forcing `advanceCadenceAndCheckEligible` to always return `true` turns
+  `replayDiff -Dlattice.mergeScenario=true -Dlattice.mergeCarved=true` RED (merges one tick early);
+  restoring the real `tickCount % rate` check turns it GREEN. Do not simplify this away.
+- **`MergeDissolved` is a marker, not an immediate `ComponentStore.kill()`.** `MergeSystem` runs
+  outside any commit protocol (same trust boundary as `mergeRegion`/`splitRegion`) and *could*
+  call `kill()` directly, but must not: `LatticeServer.applyToMC` needs to observe the marker to
+  know which MC entity to discard, and a store that no longer has the entity can't carry that
+  signal. Kill happens in `applyToMC`, after the MC-side discard, exactly like `Despawn`.
+- **Production path stays a null-resolver no-op when `MERGE_CARVED` is absent** (carries forward
+  the established pattern from `DYNAMIC_SPLIT_MERGE`/`BLOCK_WRITE_CARVED`).
+
+### Gate (lead re-verified)
+
+| Command | Result |
+|---|---|
+| `./gradlew test` | 177 tests GREEN (173 + 4: merge4b9 rewritten, 4b10/11/12 new) |
+| `./gradlew replayDiff -Dlattice.mergeScenario=true -Dlattice.mergeCarved=true` | PASS 30/30 (new — single-region vanilla-parity gate) |
+| `./gradlew replayDiff -Dlattice.mergeScenario=true -Dlattice.mergeCarved=true -Dlattice.regions=4 -Dlattice.schedCores=4` | PASS 30/30 (new — live §1.6 proof: entities 14,15 land in *different* regions under id%4 sharding) |
+| `./gradlew replayDiff` / `-Dlattice.spatialRegions=true` / `-Dlattice.blockWriteCarved=true` / `-Dlattice.regions=4 -Dlattice.schedCores=4` / `-Dlattice.dynamicSplitMerge=true -Dlattice.regions=2` / `-Dlattice.spatialRegions=true -Dlattice.regions=4 -Dlattice.schedCores=4` | all PASS 30/30 (no regression) |
+
+**Discriminator:** forcing the `MergeCadence` scan-eligibility check to always return `true` turns
+the single-region merge gate RED (merge fires at tick 1, not tick 2 as vanilla does); restoring
+the real `tickCount % rate` gate turns it GREEN. The `merge4b11` test failure during development
+(expected 64, got 60) is a second, independent discriminator: it caught a dead code path (partial
+merge) that doesn't exist in real vanilla behaviour before it could ship as a latent bug.
+
+### Files changed
+
+| File | Change |
+|---|---|
+| `ecs/RegionCoordinator.java` | New: `MergeResolver` functional interface, `setMergeResolver`, tick() step 6b invocation |
+| `ecs/MergeSystem.java` | New: the concrete resolver — vanilla-faithful merge algorithm + cadence gate |
+| `ecs/MergeCadence.java`, `ecs/ItemKey.java`, `ecs/StackCount.java`, `ecs/MaxStackSize.java`, `ecs/MergeDissolved.java` | New components |
+| `LatticeServer.java` | `MERGE_CARVED` added to seed-once branch; `seedMergeComponentsOnce`; `applyToMC` StackCount write-back + MergeDissolved discard/kill; constructor installs `MergeSystem` resolver |
+| `RegionCoordinatorTest.java` | §16 rewritten: `merge4b9` (fixed, now green), `merge4b10`/`4b11`/`4b12` (new) |
+| `work/server/net/minecraft/world/entity/item/ItemEntity.java` | vanilla merge guard gains `&& !MERGE_CARVED` |
+| `work/server/net/minecraft/server/MinecraftServer.java` | `lattice.mergeScenario` spawn block |
+| `build.gradle.kts` | forward `lattice.mergeCarved`/`lattice.mergeScenario` (test/runServer/replayDiff) — was already staged uncommitted at session start |
+
+---
+
 ## 2026-06-13 — Live dynamic split/merge gate: production SplitMergePolicy behind `-Dlattice.dynamicSplitMerge`
 
 **Context:** The dynamic split/merge *mechanism* (`mergeRegion` + `SplitMergePolicy`

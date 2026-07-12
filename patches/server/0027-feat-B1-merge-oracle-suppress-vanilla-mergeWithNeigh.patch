@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mainul Fahad <mfahad70@stuy.edu>
+Date: Sat, 11 Jul 2026 22:08:18 -0400
+Subject: [PATCH] =?UTF-8?q?feat:=20B1=20merge=20oracle=20=E2=80=94=20suppr?=
+ =?UTF-8?q?ess=20vanilla=20mergeWithNeighbours=20under=20MERGE=5FCARVED=20?=
+ =?UTF-8?q?+=20mergeScenario=20spawn?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index 5c1d7f9fc65e31f62e9d724d72ba4116d6584068..fbaa580775fc5487198ab9d765cb9b18e5d18316 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1344,9 +1344,38 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.STONE), 0.0, 0.0, 0.0);
+         bombItem.setNeverPickUp();
+         if (overworld.addFreshEntity(bombItem)) spawned++;
++        // B1 merge oracle items: spawned in BOTH vanilla and carved runs when
++        // -Dlattice.mergeScenario is set (passed to both runs by the new replayDiff gate).
++        // Two STONE items count=1 each (combined=2 ≤ 64 → mergable), within merge range
++        // (|dx|=0.3 < entity-bbox + inflate(0.5)), no setNeverPickUp (pickupDelay=40 → not INFINITE).
++        // Placed at x=sx-1.15 and sx-0.85 (inside chunk 0; normal items start at sx+0).
++        // Placed over GRASS to avoid interacting with the marker ICE at (0, groundY-1, sz).
++        // vx=1.0 → items move → moved=true at tick 1 → rate=2 → merge fires at tick 2.
++        // Vanilla (MERGE_CARVED=false): mergeWithNeighbours fires → one item discarded (count=2).
++        // Carved (MERGE_CARVED=true): vanilla merge suppressed → both items survive → diverges.
++        if (System.getProperty("lattice.mergeScenario") != null) {
++            // Place merge items at z=sz+2 (NOT sz) to avoid the marker ICE at (0, groundY-1, sz).
++            // The marker ICE is at (0, groundY-1, sz); z=sz+2 is at a different z → pure GRASS.
++            // Both items are still inside chunk 0 (z=0..15; sz+2 ≤ 10 if sz=8).
++            double msz  = sz + 2.0;   // z lane separate from ice/grass items (at sz)
++            double msx  = sx - 1.15;  // merge-item A: x ≈ 0.85 (inside chunk 0)
++            double msx2 = sx - 0.85;  // merge-item B: x ≈ 1.15, distance 0.3 < 0.5
++            net.minecraft.world.entity.item.ItemEntity mergeA = new net.minecraft.world.entity.item.ItemEntity(
++                overworld, msx, groundY, msz,
++                new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.STONE, 1),
++                1.0, 0.0, 0.0);
++            net.minecraft.world.entity.item.ItemEntity mergeB = new net.minecraft.world.entity.item.ItemEntity(
++                overworld, msx2, groundY, msz,
++                new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.STONE, 1),
++                1.0, 0.0, 0.0);
++            if (overworld.addFreshEntity(mergeA)) spawned++;
++            if (overworld.addFreshEntity(mergeB)) spawned++;
++        }
+         int visible = 0;
+         for (net.minecraft.world.entity.Entity e : overworld.getAllEntities()) visible++;
+-        LOGGER.info("[Lattice] scenario init: spawned={} visible={} chunk={} groundY={} iceItems=0-3 grassItems=4-9 cactusItem=10 tntItem=11 bombItem=12", spawned, visible, spawnChunk, groundY);
++        LOGGER.info("[Lattice] scenario init: spawned={} visible={} chunk={} groundY={} iceItems=0-3 grassItems=4-9 cactusItem=10 tntItem=11 bombItem=12{}",
++            spawned, visible, spawnChunk, groundY,
++            System.getProperty("lattice.mergeScenario") != null ? " mergeItems=13,14" : "");
+     }
+ 
+     protected void tickChildren(final BooleanSupplier haveTime) {
+diff --git a/net/minecraft/world/entity/item/ItemEntity.java b/net/minecraft/world/entity/item/ItemEntity.java
+index 71579497e58b288f270977e826217320a309bbe1..86ce482282dcaf885b183eb8168a51b6fc454634 100644
+--- a/net/minecraft/world/entity/item/ItemEntity.java
++++ b/net/minecraft/world/entity/item/ItemEntity.java
+@@ -173,7 +173,10 @@ public class ItemEntity extends Entity implements TraceableEntity {
+                 || Mth.floor(this.yo) != Mth.floor(this.getY())
+                 || Mth.floor(this.zo) != Mth.floor(this.getZ());
+             int rate = moved ? 2 : 40;
+-            if (this.tickCount % rate == 0 && !this.level().isClientSide() && this.isMergable()) {
++            // LATTICE CARVE: merge is handled by MergeSystem when MERGE_CARVED is set.
++            // Suppress vanilla mergeWithNeighbours to prevent double-merge.
++            if (this.tickCount % rate == 0 && !this.level().isClientSide() && this.isMergable()
++                    && !io.github.mainulf.lattice.LatticeServer.MERGE_CARVED) {
+                 this.mergeWithNeighbours();
+             }
+ 

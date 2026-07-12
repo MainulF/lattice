@@ -1,114 +1,107 @@
-# HANDOFF — session 53 (2026-06-13)
+# HANDOFF — session 54 (2026-07-11)
 
-**State: COMMITTED and GREEN.** 173 tests, all seven replayDiff gates PASS 30/30.
-Branch `feat/block-writes-spatial-regions`. Three commits landed this session
-(orchestrated agent-team: a `split-merge` agent + a `sweep-charts` agent on Sonnet;
-lead re-verified every gate and reviewed each diff against §1.6 before committing —
-agents reported, did not commit).
-
-## Commits this session
-
-- `71b959f` — feat: live dynamic split/merge gate — production `SplitMergePolicy` behind
-  `-Dlattice.dynamicSplitMerge` (oracle-first)
-- `e946ccb` — docs: wider PoC region-count sweep — flat-hash line across 21 configs (§5)
-- (docs: this HANDOFF + DECISIONS ADR + `.gitignore` logs/)
+**State: COMMITTED and GREEN.** 177 tests, all nine replayDiff gates PASS 30/30.
+Branch `feat/block-writes-spatial-regions`. Picked up an uncommitted, mid-flight B1 scaffold
+from session start (flag + oracle-first red test, no mechanism), redirected the design after an
+advisor review found the originally-planned shape structurally couldn't pass both gates, and
+landed the real mechanism this session.
 
 ## What landed
 
-### 1. Live dynamic split/merge gate (commit 71b959f) — HANDOFF #1, highest thesis value
+### B1 MergeSystem — global same-tick resolver (not the cross-region message bus HANDOFF #53 envisioned)
 
-Dynamic split/merge is now **live-oracle-gated**, not just unit-gated:
-- **`LatticeServer.DYNAMIC_SPLIT_MERGE`** (`-Dlattice.dynamicSplitMerge`) — when set AND
-  `numRegions >= 2`, installs a deterministic production `SplitMergePolicy`: **merge** region
-  1→0 after tick 10, **re-split** odd-id entities back into region 1 after tick 20. Decisions
-  are a pure function of `(dynamicPolicyTick, fired-flags, counts)` on the GlobalTickThread.
-- **`rebuildEntityRegionIndex()`** runs in `tick()` after `coordinator.tick()` when a topology
-  change fired (`indexRebuildNeeded`), so `syncFromMC` routes correctly next tick. Mirrors the
-  `repartitionByPosition` rebuild. `regionFor(id)=entityRegionIndex.getOrDefault(id, id%N)`, so
-  the rebuild is load-bearing.
-- **Production path stays a null-policy no-op when the flag is absent** — `tick()` step 7 is
-  skipped, so the 6 pre-existing gates are unaffected by construction.
-- **4b.8 oracle** (`RegionCoordinatorTest` §15) — merge+resplit hash-flat vs static 2-region
-  baseline; catches entity data-loss/double-count, distinct from the 4b.7 inbox oracle.
+Full writeup: DECISIONS.md, 2026-07-11 entry. Summary:
 
-### 2. Wider PoC region-count sweep (commit e946ccb) — HANDOFF #3
-
-- `poc-singleregion.csv` 4→8 rows (cores 1,2,3,4,6,8,12,16); `poc-multiregion.csv` 5→13 rows
-  (coordA×schedB to axb=16). Collected on the Ryzen 7 5700G (8C/16T).
-- **Flat hash `af101c41295ec22d` across all 21 rows** — the reproducible thesis invariant.
-  Peak speedups: 1.62× single-region (cores=8; Amdahl ceiling + commit serial-floor regression
-  past 8 visible), 3.58× multi-region (coordA=4, schedB=2). MSPT figures are run-variable; the
-  flat hash is the load-bearing measurement.
-- PNGs + `docs/poc/README.md` regenerated via `python3 tools/plot_poc.py` (unchanged; asserts
-  hash-flatness).
+- Session started mid-flight: `MERGE_CARVED` flag, build.gradle.kts forwarding, a live
+  `mergeScenario` spawn in `work/server`, and an intentionally-red unit oracle (`merge4b9`, an
+  intra-region-only stub) were already uncommitted from a prior session — no mechanism existed.
+- **Advisor review before implementing found the planned "MergeCandidate message bus" shape
+  cannot work at all**: vanilla `mergeWithNeighbours()` merges same-tick; the live gate is
+  single-region and needs same-tick parity; the unit 4b.9 oracle needs cross-regional to match
+  co-regional (§1.6); but cross-region communication is one-tick-latency by design (2026-06-02
+  entity-message decision) — a per-region system cannot be same-tick in both cases at once.
+- **Fix: `RegionCoordinator.MergeResolver`**, a new hook structurally identical to
+  `SplitMergePolicy` — global, non-region-scoped, consulted once per tick with direct access to
+  every region's store. §1.6 holds by construction (not by matching latencies), because the
+  resolver isn't partitioned in the first place.
+- **`MergeSystem`** (the concrete resolver) faithfully ports vanilla's
+  `mergeWithNeighbours`/`tryToMerge`/`areMergable`, including a `MergeCadence` component that
+  reproduces vanilla's exact merge *timing* (`tickCount % rate` gate, rate 2 on a crossed block
+  boundary else 40) — empirically load-bearing, confirmed by discriminator (see DECISIONS.md).
+- Vanilla's real equal-count tie-break ("other" always absorbs "this") was reverse-engineered
+  empirically (`-Dlattice.hashVerbose=true` against pure vanilla), not assumed from source
+  reading alone — DECISIONS.md has the exact trace.
+- A first draft modeled vanilla's `merge(to, from, 64)` partial-fill cap; a new unit test written
+  to exercise it failed (`expected 64, got 60`), which is what revealed the cap is unreachable in
+  practice (the `areMergable` gate upstream already forces full-or-nothing). Dead code removed,
+  test converted to assert the real boundary (combined > max → no merge at all).
 
 ## Gate results (full matrix — all PASS 30/30, lead re-verified)
 
 | Command | Result |
 |---|---|
-| `./gradlew test` | 173 tests GREEN |
+| `./gradlew test` | 177 tests GREEN (173 + 4 new/rewritten merge oracles) |
+| `./gradlew replayDiff -Dlattice.mergeScenario=true -Dlattice.mergeCarved=true` | PASS 30/30 (new) |
+| `./gradlew replayDiff -Dlattice.mergeScenario=true -Dlattice.mergeCarved=true -Dlattice.regions=4 -Dlattice.schedCores=4` | PASS 30/30 (new — live §1.6 proof) |
 | `./gradlew replayDiff` | PASS 30/30 |
-| `./gradlew replayDiff -Dlattice.dynamicSplitMerge=true -Dlattice.regions=2` | PASS 30/30 (new) |
+| `./gradlew replayDiff -Dlattice.dynamicSplitMerge=true -Dlattice.regions=2` | PASS 30/30 |
 | `./gradlew replayDiff -Dlattice.regions=4 -Dlattice.schedCores=4` | PASS 30/30 |
-| `./gradlew replayDiff -Dlattice.spatialRegions=true` | PASS 30/30 (agent-run sess. 52) |
-| `./gradlew replayDiff -Dlattice.blockWriteCarved=true` | PASS 30/30 (agent-run sess. 52) |
-| `./gradlew replayDiff -Dlattice.spatialRegions=true -Dlattice.regions=4 -Dlattice.schedCores=4` | PASS 30/30 (agent-run sess. 52) |
+| `./gradlew replayDiff -Dlattice.spatialRegions=true` | PASS 30/30 |
+| `./gradlew replayDiff -Dlattice.blockWriteCarved=true` | PASS 30/30 |
+| `./gradlew replayDiff -Dlattice.spatialRegions=true -Dlattice.regions=4 -Dlattice.schedCores=4` | PASS 30/30 |
 
-Discriminator: removing `mergeRegion`'s `kill()` turns the new gate RED at tick 11, GREEN when
-restored — the live gate bites exactly the §1.6 invariant it protects.
+Discriminator: forcing `MergeCadence`'s scan-eligibility check to always return `true` turns the
+merge gate RED at tick 1 (merges one tick early); restoring the real `tickCount % rate` gate
+turns it GREEN.
 
 ## Critical invariants (do not break)
 
-Carried forward from session 52 (all still hold) **plus new ones from this session:**
+Carried forward from session 53 (all still hold) **plus new ones from this session:**
 
-- **`rebuildEntityRegionIndex()` MUST run after any policy-driven topology change, before the
-  next `syncFromMC`.** The `indexRebuildNeeded` flag in `tick()` is the mechanism; without it
-  `syncFromMC` routes by stale `id % numRegions` and diverges.
-- **`DYNAMIC_SPLIT_MERGE` production path stays a null-policy no-op when the flag is absent.**
-  This is what keeps the 6 pre-existing gates unaffected.
-- **The live policy assumes `numRegions=2`** (merge 1→0, then re-split). `regions=4
-  -Dlattice.dynamicSplitMerge=true` is a no-op — known limitation, not a bug.
-- **PoC sweep `hash` column must stay flat (`af101c41295ec22d`).** Any divergence is a
-  determinism regression, not a data-entry fix.
-- (still in force, sess. 52) `mergeRegion` MUST `kill()` migrated entities from the dissolved
-  store; policy-driven Merge migrates the dissolved inbox in step 7 BEFORE `mergeRegion`;
-  `mergeRegion` direct-call contract is caller-responsible for inbox migration; `ecs/` stays
-  MC-free.
+- **`RegionCoordinator.MergeResolver` must stay genuinely global — never give an implementation
+  only one region's store.** That would silently reintroduce the same-tick-vs-next-tick
+  contradiction the whole redesign exists to avoid. See DECISIONS.md Context section for the
+  full argument if this needs re-deriving.
+- **`MergeCadence` gating is load-bearing, not cosmetic** — empirically confirmed by discriminator
+  (see above). Do not remove or bypass it as a "simplification."
+- **`MergeDissolved` is a marker, not a direct `ComponentStore.kill()`.** `MergeSystem` runs
+  outside any commit protocol and could kill directly, but must not: `LatticeServer.applyToMC`
+  needs the marker present to know which MC entity to discard.
+- **No partial merge exists in `mergeWithNeighbours`.** Don't reintroduce delta-capping logic —
+  the `areMergable` gate already forces full-or-nothing; a partial-fill branch is dead code (this
+  was discovered, not assumed — see `merge4b11`'s history in DECISIONS.md).
+- (still in force, sess. 53) `rebuildEntityRegionIndex()` after any policy-driven topology change;
+  `DYNAMIC_SPLIT_MERGE` production path stays a null-policy no-op when absent; live policy assumes
+  `numRegions=2`; PoC sweep hash must stay flat (`af101c41295ec22d`); `mergeRegion` MUST `kill()`
+  migrated entities from the dissolved store; `ecs/` stays MC-free.
 - (still in force, earlier) `vanillaTick.run()` before `coordinator.tick()`;
-  `repartitionBySpatialChunk()` after `applyToMC`, before next `syncFromMC`; all oracle
-  fixtures in chunk 0 (x=0..15); `latticeVisibleChunkKeys()` filters to `FullChunkStatus.FULL`;
-  `seedPositionOnce`/`seedVelocityOnce` use `has()` guard; `syncEntity` stays unconditional;
-  NEVER edit `VanillaStateHasher.java` to pass a gate.
+  `repartitionBySpatialChunk()` after `applyToMC`, before next `syncFromMC`; all oracle fixtures
+  in chunk 0 (x=0..15); `seedPositionOnce`/`seedVelocityOnce` use `has()` guard; `syncEntity` stays
+  unconditional; NEVER edit `VanillaStateHasher.java` to pass a gate.
 
 ## Remaining scope (honest)
 
-- **Live policy is `numRegions=2`-only and entityId-predicate-driven.** A fuller production
-  policy (chunk-density driven, N-region split/merge) needs a multi-chunk carved oracle first
-  (the single-loaded-chunk constraint blocks chunk-based triggers today). The §1.6
-  result-invariance is now live-proven; the Folia scheduling-safety geometry (growth limits,
-  perimeter buffer, no-begin-adjacent, forced eventual merge) is still not started.
-- **PoC sweep provenance:** the wider sweep was collected via PocBenchmark's package-private
-  configurations; exact ms are run-variable. Reproducible-from-flags sweep would need
-  PocBenchmark to accept `-Dlattice.regions/coordCores/schedCores` (small src/main task).
-- **B1 — mergeWithNeighbours:** `ItemEntity.tick()` calls `mergeWithNeighbours()` (live Level
-  `getEntitiesOfClass` scan) when `isMergable()`. Needs a MergeSystem + MergeCandidate
-  cross-region message bus + its own oracle before any code change. Touches the `work/server/`
-  patch set (rebuildPatches). 2–3 sessions.
+- **`MergeSystem` honest-scope gaps:** doesn't model `ItemEntity.target` (thrower identity — two
+  items thrown by different players would incorrectly merge); "other" is scanned in entity-id
+  order, not vanilla's live spatial-index order (validated for the two-item live oracle only — a
+  3+-candidate tick is unproven bit-identical to vanilla).
 - **B2 — GameRules freeze:** deferred until `HealthSystem` needs `MOB_GRIEFING`. 1 session.
-- **Deep §2 cleanse:** dissolve `Level`, real entity SoA columns from MC, `PalettedContainer`
-  per region fully owned (no MC chunk-read fallback). Hard: 10–20 sessions.
+- **PocBenchmark flag support** — accept region/core counts via `-Dlattice.*` so the §5 sweep is
+  reproducible from the repo. Cheap: <1 session.
+- **Fuller split/merge policy + multi-chunk oracle** — lift the single-loaded-chunk constraint so
+  a chunk-density-driven policy can be gated. 1–2 sessions.
+- **Deep §2 cleanse:** dissolve `Level`, real entity SoA columns from MC, `PalettedContainer` per
+  region fully owned (no MC chunk-read fallback). Hard: 10–20 sessions.
 
 ## Next steps
 
-1. **B1 MergeSystem** — MergeCandidate cross-region message bus + oracle. Touches the
-   `work/server/` patch set. 2–3 sessions. (Now the highest remaining item with a clear shape.)
-2. **PocBenchmark flag support** — accept region/core counts via `-Dlattice.*` so the §5 sweep
-   is reproducible from the repo (currently configs are hardcoded). Cheap: <1 session.
-3. **Fuller split/merge policy + multi-chunk oracle** — lift the single-loaded-chunk constraint
-   so a chunk-density-driven policy can be gated. 1–2 sessions.
-4. **Deep §2 cleanse** — Level dissolution, real SoA columns. Hard: 10–20 sessions.
+1. **PocBenchmark flag support** — <1 session, cheap, unblocks a reproducible §5 sweep.
+2. **Fuller split/merge policy + multi-chunk oracle** — 1–2 sessions.
+3. **Deep §2 cleanse** — Level dissolution, real SoA columns. Hard: 10–20 sessions.
+4. **Mod loader** — discovery, classloading, packaging. Meaningful only after Layer 2 exists.
 
 ## Remaining effort estimate
 
-B1 MergeSystem: 2–3 · PocBenchmark flags: <1 · fuller policy+oracle: 1–2 · deep cleanse: 10–20
-· mod loader: 5–10. **~18–35 sessions to "done."**
+PocBenchmark flags: <1 · fuller policy+oracle: 1–2 · deep cleanse: 10–20 · mod loader: 5–10.
+**~17–33 sessions to "done."** (B1 MergeSystem, previously estimated 2–3 sessions, closed this
+session — turned out to be one session once the message-bus premise was corrected.)
