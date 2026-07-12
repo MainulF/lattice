@@ -82,6 +82,9 @@ The engine/mod boundary is **mechanism vs. policy**. §2 cleanses are engine wor
 ./gradlew replayDiff -Dlattice.spatialRegions=true           # spatial auto-drive gate
 ./gradlew replayDiff -Dlattice.regions=4 -Dlattice.schedCores=4  # N-core gate
 ./gradlew runBenchmark           # ECS speedup bench (synthetic arena, MSPT vs core count)
+./gradlew runPocBenchmark        # §5 PoC sweep — MSPT + hash vs core count, partition-invariance
+./gradlew runPocBenchmark -Dlattice.pocCoreCounts=1,2,3,4,6,8,12,16 \
+  -Dlattice.pocRegions=4 -Dlattice.pocMultiRegionConfigs=1:1,4:1,1:4,4:2,2:4  # reproducible wider sweep
 ./gradlew runWorldgenBenchmark   # worldgen noise throughput bench
 ./gradlew rebuildPatches         # regenerate patches/server/*.patch from work/server git log
 ```

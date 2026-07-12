@@ -48,9 +48,21 @@ public final class PocBenchmark {
     private static final int  WARMUP_TICKS  = 200;
     private static final int  MEASURE_TICKS = 500;
     private static final int  TRIALS        = 3;
-    private static final int[] CORE_COUNTS  = {1, 2, 4, 8};
     private static final int  CHECK_TICKS   = 100;
-    private static final int  REGIONS       = 4;
+
+    /**
+     * Sweep configuration, reproducible from the command line so the §5 PoC sweep no longer
+     * requires editing these fields and recompiling (the wider session-53 sweep was collected
+     * that way — see HANDOFF.md).
+     */
+    private static final int[] CORE_COUNTS =
+        parseIntList(System.getProperty("lattice.pocCoreCounts"), new int[]{1, 2, 4, 8});
+    private static final int REGIONS =
+        Integer.parseInt(System.getProperty("lattice.pocRegions", "4"));
+    /** (coordinator A, scheduler B) pairs for the multi-region benchmark, "A:B,A:B,...". */
+    private static final int[][] MULTI_REGION_CONFIGS = parsePairList(
+        System.getProperty("lattice.pocMultiRegionConfigs"),
+        new int[][]{{1, 1}, {4, 1}, {1, 4}, {4, 2}, {2, 4}});
 
     private PocBenchmark() {}
 
@@ -223,7 +235,7 @@ public final class PocBenchmark {
             REGIONS, epr);
 
         System.out.print("  Verifying A+B composed determinism... ");
-        int[][] cfgs       = {{1,1},{4,1},{1,4},{4,2},{2,4}};
+        int[][] cfgs       = MULTI_REGION_CONFIGS;
         long[]  cfgHashes  = new long[cfgs.length];
         for (int ci = 0; ci < cfgs.length; ci++) {
             ComponentStore[] stores = buildMultiStores(REGIONS, epr);
@@ -293,6 +305,30 @@ public final class PocBenchmark {
 
         Path csvPath = Path.of("build/poc-multiregion.csv");
         writeCsv(csvPath, csvRows);
+    }
+
+    // ── Sweep config parsing ──────────────────────────────────────────────────────
+
+    /** Parses "1,2,4,8" into {1,2,4,8}; returns {@code fallback} if {@code prop} is null/blank. */
+    private static int[] parseIntList(String prop, int[] fallback) {
+        if (prop == null || prop.isBlank()) return fallback;
+        String[] parts = prop.split(",");
+        int[] result = new int[parts.length];
+        for (int i = 0; i < parts.length; i++) result[i] = Integer.parseInt(parts[i].trim());
+        return result;
+    }
+
+    /** Parses "1:1,4:1,2:4" into {{1,1},{4,1},{2,4}}; returns {@code fallback} if null/blank. */
+    private static int[][] parsePairList(String prop, int[][] fallback) {
+        if (prop == null || prop.isBlank()) return fallback;
+        String[] parts = prop.split(",");
+        int[][] result = new int[parts.length][2];
+        for (int i = 0; i < parts.length; i++) {
+            String[] ab = parts[i].trim().split(":");
+            result[i][0] = Integer.parseInt(ab[0].trim());
+            result[i][1] = Integer.parseInt(ab[1].trim());
+        }
+        return result;
     }
 
     // ── CSV helper ──────────────────────────────────────────────────────────────

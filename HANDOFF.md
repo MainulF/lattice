@@ -8,6 +8,14 @@ landed the real mechanism this session.
 
 ## What landed
 
+### PocBenchmark sweep config reproducible via flags
+
+`CORE_COUNTS`/`REGIONS`/multi-region `(coordA,schedB)` pairs now parse from
+`-Dlattice.pocCoreCounts`/`-Dlattice.pocRegions`/`-Dlattice.pocMultiRegionConfigs` (fallback =
+the original hardcoded values, so no-flags behaviour is unchanged). The session-53 wider sweep
+required editing `PocBenchmark.java` and recompiling; now it's a command line. Smoke-tested with
+a reduced sweep — see DECISIONS.md.
+
 ### B1 MergeSystem — global same-tick resolver (not the cross-region message bus HANDOFF #53 envisioned)
 
 Full writeup: DECISIONS.md, 2026-07-11 entry. Summary:
@@ -95,8 +103,6 @@ Carried forward from session 53 (all still hold) **plus new ones from this sessi
   order, not vanilla's live spatial-index order (validated for the two-item live oracle only — a
   3+-candidate tick is unproven bit-identical to vanilla).
 - **B2 — GameRules freeze:** deferred until `HealthSystem` needs `MOB_GRIEFING`. 1 session.
-- **PocBenchmark flag support** — accept region/core counts via `-Dlattice.*` so the §5 sweep is
-  reproducible from the repo. Cheap: <1 session.
 - **Fuller split/merge policy + multi-chunk oracle** — lift the single-loaded-chunk constraint so
   a chunk-density-driven policy can be gated. 1–2 sessions.
 - **Deep §2 cleanse:** dissolve `Level`, real entity SoA columns from MC, `PalettedContainer` per
@@ -104,13 +110,12 @@ Carried forward from session 53 (all still hold) **plus new ones from this sessi
 
 ## Next steps
 
-1. **PocBenchmark flag support** — <1 session, cheap, unblocks a reproducible §5 sweep.
-2. **Fuller split/merge policy + multi-chunk oracle** — 1–2 sessions.
-3. **Deep §2 cleanse** — Level dissolution, real SoA columns. Hard: 10–20 sessions.
-4. **Mod loader** — discovery, classloading, packaging. Meaningful only after Layer 2 exists.
+1. **Fuller split/merge policy + multi-chunk oracle** — 1–2 sessions.
+2. **Deep §2 cleanse** — Level dissolution, real SoA columns. Hard: 10–20 sessions.
+3. **Mod loader** — discovery, classloading, packaging. Meaningful only after Layer 2 exists.
 
 ## Remaining effort estimate
 
-PocBenchmark flags: <1 · fuller policy+oracle: 1–2 · deep cleanse: 10–20 · mod loader: 5–10.
-**~17–33 sessions to "done."** (B1 MergeSystem, previously estimated 2–3 sessions, closed this
-session — turned out to be one session once the message-bus premise was corrected.)
+Fuller policy+oracle: 1–2 · deep cleanse: 10–20 · mod loader: 5–10.
+**~16–32 sessions to "done."** (B1 MergeSystem, previously estimated 2–3 sessions, and
+PocBenchmark flags, previously estimated <1 session, both closed this session.)

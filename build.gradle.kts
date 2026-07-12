@@ -224,7 +224,10 @@ tasks.register<JavaExec>("runPocBenchmark") {
     javaLauncher.set(javaToolchains.launcherFor {
         languageVersion.set(JavaLanguageVersion.of(26))
     })
-    System.getProperty("lattice.pocEntities")?.let { jvmArgs("-Dlattice.pocEntities=$it") }
+    listOf("lattice.pocEntities", "lattice.pocCoreCounts", "lattice.pocRegions",
+            "lattice.pocMultiRegionConfigs").forEach { key ->
+        System.getProperty(key)?.let { jvmArgs("-D$key=$it") }
+    }
 }
 
 tasks.register<JavaExec>("runWorldgenBenchmark") {

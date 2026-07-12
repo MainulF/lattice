@@ -4,6 +4,37 @@ Lightweight ADR log. Append a dated entry for every pinned choice.
 
 ---
 
+## 2026-07-11 — PocBenchmark sweep config reproducible via `-Dlattice.*` flags
+
+**Context:** HANDOFF (session 53) noted the wider §5 PoC sweep (`poc-singleregion.csv` 4→8 rows,
+`poc-multiregion.csv` 5→13 rows) was collected by editing `PocBenchmark`'s package-private
+`CORE_COUNTS`/`REGIONS`/multi-region config arrays directly and recompiling — not reproducible
+from a clean checkout without a code change.
+
+**Decision:** `CORE_COUNTS`, `REGIONS`, and the multi-region `(coordA, schedB)` config list are
+now parsed from `-Dlattice.pocCoreCounts` (e.g. `1,2,3,4,6,8,12,16`), `-Dlattice.pocRegions`, and
+`-Dlattice.pocMultiRegionConfigs` (e.g. `1:1,4:1,1:4,4:2,2:4,4:4,8:2`), each falling back to the
+original hardcoded values when absent — so `./gradlew runPocBenchmark` with no flags is behaviour-
+identical to before, and the wider sweep is reproducible as a command line, not a diff. Forwarded
+through `build.gradle.kts`'s `runPocBenchmark` task alongside the existing `lattice.pocEntities`.
+`DeterminismHarness.replay(scene).at(1).at(2).at(4).at(8)` (the fixed flat-line correctness check,
+distinct from the MSPT sweep breadth) is intentionally left hardcoded — it's a baseline oracle,
+not a sweep parameter.
+
+**Gate:** 177 tests unaffected (no test references the now-configurable fields). Smoke-tested
+`runPocBenchmark -Dlattice.pocEntities=200 -Dlattice.pocCoreCounts=1,2,3 -Dlattice.pocRegions=2
+-Dlattice.pocMultiRegionConfigs=1:1,2:1,1:2` — correct core counts, region count, and config pairs
+in the output; partition-invariance and flat-line checks both PASS.
+
+### Files changed
+
+| File | Change |
+|---|---|
+| `ecs/PocBenchmark.java` | `CORE_COUNTS`/`REGIONS`/`MULTI_REGION_CONFIGS` parsed from system properties with hardcoded fallbacks; `parseIntList`/`parsePairList` helpers |
+| `build.gradle.kts` | `runPocBenchmark` forwards `lattice.pocCoreCounts`/`lattice.pocRegions`/`lattice.pocMultiRegionConfigs` |
+
+---
+
 ## 2026-07-11 — B1 MergeSystem: global same-tick resolver, not a cross-region message bus
 
 **Context:** HANDOFF's "Next steps #1" (session 53) described B1 as "MergeCandidate cross-region
