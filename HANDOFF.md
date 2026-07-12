@@ -35,6 +35,12 @@ Full writeup: DECISIONS.md, 2026-07-11 entry. Summary:
   to exercise it failed (`expected 64, got 60`), which is what revealed the cap is unreachable in
   practice (the `areMergable` gate upstream already forces full-or-nothing). Dead code removed,
   test converted to assert the real boundary (combined > max → no merge at all).
+- **Second advisor-review finding, same session:** the initial merge-range check used the
+  `inflate(0.5,0.0,0.5)` amount directly as a centre-distance threshold (`|dx|,|dz|<=0.5,
+  |dy|<=0.0`) instead of vanilla's actual strict AABB overlap against the *neighbour's own* box.
+  For two `EntityType.ITEM` boxes (0.25×0.25), the real threshold is `|dx|,|dz| < 0.75`, `|dy| <
+  0.25`. Widened the merge scenario to 0.6 blocks apart (discriminates the gap — confirmed RED
+  before the fix, GREEN after) and corrected `MergeSystem`'s constants. See DECISIONS.md addendum.
 
 ## Gate results (full matrix — all PASS 30/30, lead re-verified)
 
@@ -64,6 +70,9 @@ Carried forward from session 53 (all still hold) **plus new ones from this sessi
   full argument if this needs re-deriving.
 - **`MergeCadence` gating is load-bearing, not cosmetic** — empirically confirmed by discriminator
   (see above). Do not remove or bypass it as a "simplification."
+- **Merge range is `|dx|,|dz| < 0.75`, `|dy| < 0.25` (strict), not the raw `0.5`/`0.0` inflate
+  amount.** It's a strict AABB overlap against the neighbour's own box, not a centre distance —
+  see `MergeSystem.MERGE_RANGE_XZ`/`MERGE_RANGE_Y`. Don't "simplify" back to the inflate amount.
 - **`MergeDissolved` is a marker, not a direct `ComponentStore.kill()`.** `MergeSystem` runs
   outside any commit protocol and could kill directly, but must not: `LatticeServer.applyToMC`
   needs the marker present to know which MC entity to discard.

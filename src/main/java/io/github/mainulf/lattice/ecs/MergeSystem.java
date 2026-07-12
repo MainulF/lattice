@@ -33,8 +33,12 @@ import java.util.TreeMap;
  *       which carries no rate check.
  *   <li>For each scan-eligible entity ("this"), in id order — skipped if already dissolved
  *       earlier this resolution or ineligible (see {@link #isMergable}) — scan candidates
- *       ("other"), also in id order, within the same {@code |dx|<=0.5, dy==0.0, |dz|<=0.5} box
- *       vanilla's {@code getBoundingBox().inflate(0.5, 0.0, 0.5)} uses.
+ *       ("other"), also in id order, within vanilla's actual merge range: a strict AABB overlap
+ *       between {@code this.getBoundingBox().inflate(0.5, 0.0, 0.5)} and the neighbour's own
+ *       (non-inflated) box, which for two equal-sized {@code EntityType.ITEM} boxes
+ *       (0.25 wide, 0.25 tall) reduces to a per-axis centre distance strictly less than
+ *       {@code |dx|,|dz| < 0.75} and {@code |dy| < 0.25} (see {@link #MERGE_RANGE_XZ}/
+ *       {@link #MERGE_RANGE_Y}) — not the naive {@code inflate} amount alone.
  *   <li>A pair with equal {@link ItemKey} and combined count fitting under the "other" side's
  *       {@link MaxStackSize} (matching vanilla's {@code areMergable}, gated on
  *       {@code otherItemStack.getMaxStackSize()}) merges. The strictly-greater-count entity
@@ -62,6 +66,17 @@ import java.util.TreeMap;
  * </ul>
  */
 public final class MergeSystem implements RegionCoordinator.MergeResolver {
+
+    // Vanilla's merge-range test is an AABB overlap — this.getBoundingBox().inflate(0.5, 0.0, 0.5)
+    // strictly intersecting the neighbour's own (non-inflated) box (AABB.intersects uses strict
+    // < / >) — not a centre-point distance. EntityType.ITEM is sized(0.25, 0.25) (width, height),
+    // so for two same-sized item boxes the strict-overlap condition reduces to a per-axis centre
+    // distance of |d| < axisSize + inflateAmount. Hardcoding the item's half-extents here is fair:
+    // MergeSystem is already the item-specific policy layer (mechanism is the MergeResolver hook).
+    private static final double ITEM_WIDTH  = 0.25; // EntityType.ITEM .sized(0.25F, 0.25F)
+    private static final double ITEM_HEIGHT = 0.25;
+    private static final double MERGE_RANGE_XZ = ITEM_WIDTH  + 0.5; // width + inflate(0.5, _, 0.5)
+    private static final double MERGE_RANGE_Y  = ITEM_HEIGHT + 0.0; // height + inflate(_, 0.0, _)
 
     @Override
     public void resolve(List<ComponentStore> storesByRegion) {
@@ -95,9 +110,9 @@ public final class MergeSystem implements RegionCoordinator.MergeResolver {
                 if (!isMergable(otherStore, otherId)) continue;
 
                 Position otherPos = otherStore.get(otherId, Position.class);
-                if (Math.abs(thisPos.x() - otherPos.x()) > 0.5) continue;
-                if (Math.abs(thisPos.y() - otherPos.y()) > 0.0) continue;
-                if (Math.abs(thisPos.z() - otherPos.z()) > 0.5) continue;
+                if (Math.abs(thisPos.x() - otherPos.x()) >= MERGE_RANGE_XZ) continue;
+                if (Math.abs(thisPos.y() - otherPos.y()) >= MERGE_RANGE_Y)  continue;
+                if (Math.abs(thisPos.z() - otherPos.z()) >= MERGE_RANGE_XZ) continue;
 
                 ItemKey otherKey = otherStore.get(otherId, ItemKey.class);
                 if (thisKey.key() != otherKey.key()) continue;

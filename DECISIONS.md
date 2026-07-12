@@ -159,6 +159,33 @@ merge) that doesn't exist in real vanilla behaviour before it could ship as a la
 | `work/server/net/minecraft/server/MinecraftServer.java` | `lattice.mergeScenario` spawn block |
 | `build.gradle.kts` | forward `lattice.mergeCarved`/`lattice.mergeScenario` (test/runServer/replayDiff) — was already staged uncommitted at session start |
 
+### Addendum (same session) — merge-range check was a centre-distance approximation, not vanilla's AABB overlap
+
+**Found on advisor review after the commit above landed.** The first `MergeSystem.resolve()` gated
+candidates on `|dx|<=0.5, |dy|<=0.0, |dz|<=0.5` — a literal reading of
+`getBoundingBox().inflate(0.5, 0.0, 0.5)`'s inflate amount, but vanilla's actual test is a
+**strict AABB overlap** (`AABB.intersects` uses `<`/`>`, never `<=`) between that inflated box and
+the *neighbour's own, non-inflated* box. `EntityType.ITEM` is `sized(0.25F, 0.25F)`, so for two
+equal-sized item boxes the overlap condition reduces to a per-axis centre distance strictly less
+than `axisSize + inflateAmount`: **`|dx|,|dz| < 0.75`, `|dy| < 0.25`** — not `0.5`/`0.0`. The
+original 0.3-apart merge scenario passed either formula (non-discriminating for the range check,
+same class of gap as the 2026-06-05 ice-vs-grass flat-world oracle).
+
+**Fix:** widened the merge-scenario items to 0.6 blocks apart (`0.5 < 0.6 < 0.75` — provably
+outside the wrong threshold, inside the correct one) and confirmed RED under the un-fixed range
+check before fixing it (discriminator, per the 4b.0 method). Corrected `MergeSystem` to use
+`MERGE_RANGE_XZ = ITEM_WIDTH + 0.5 = 0.75` and `MERGE_RANGE_Y = ITEM_HEIGHT + 0.0 = 0.25`
+(strict `>=` rejection), confirmed GREEN. Hardcoding the item's half-extents in `MergeSystem` is
+consistent with it already being the item-specific policy layer.
+
+**Gate:** 177 tests GREEN (unaffected — no unit oracle covered the 0.5–0.75 gap either, since all
+of `merge4b9`–`4b12` use 0.3-apart positions, which also happens to pass under both formulas).
+All 8 replayDiff configurations PASS 30/30 after the fix, including the widened-spacing merge
+scenario at 1 region and across 4 regions.
+
+**Files changed:** `ecs/MergeSystem.java` (range check + constants + javadoc),
+`work/server/net/minecraft/server/MinecraftServer.java` (scenario spacing 0.3 → 0.6).
+
 ---
 
 ## 2026-06-13 — Live dynamic split/merge gate: production SplitMergePolicy behind `-Dlattice.dynamicSplitMerge`

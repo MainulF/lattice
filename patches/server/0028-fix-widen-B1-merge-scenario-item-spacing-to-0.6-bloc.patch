@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mainul Fahad <mfahad70@stuy.edu>
+Date: Sat, 11 Jul 2026 22:22:33 -0400
+Subject: [PATCH] fix: widen B1 merge-scenario item spacing to 0.6 blocks
+ (discriminates AABB-overlap merge range)
+
+
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index fbaa580775fc5487198ab9d765cb9b18e5d18316..11f169ee563465feda461d060e8208b22ac85ed2 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1359,7 +1359,12 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             // Both items are still inside chunk 0 (z=0..15; sz+2 ≤ 10 if sz=8).
+             double msz  = sz + 2.0;   // z lane separate from ice/grass items (at sz)
+             double msx  = sx - 1.15;  // merge-item A: x ≈ 0.85 (inside chunk 0)
+-            double msx2 = sx - 0.85;  // merge-item B: x ≈ 1.15, distance 0.3 < 0.5
++            // merge-item B: x ≈ 1.45, distance 0.6 from A. Deliberately > 0.5 (item width 0.25 +
++            // inflate 0.5 would give a wrong 0.5 threshold) and < 0.75 (the real vanilla range:
++            // getBoundingBox().inflate(0.5,0.0,0.5) intersected against the neighbour's own
++            // 0.25-wide box — width + inflate = 0.75, strict). Discriminates a centre-distance
++            // merge-range check from the correct AABB-overlap check.
++            double msx2 = sx - 0.55;
+             net.minecraft.world.entity.item.ItemEntity mergeA = new net.minecraft.world.entity.item.ItemEntity(
+                 overworld, msx, groundY, msz,
+                 new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.STONE, 1),
