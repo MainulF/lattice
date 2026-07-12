@@ -84,6 +84,31 @@ once already fired, no-fire with the counterpart region absent/present in the wr
 | `./gradlew replayDiff` (plain, spot-check) | PASS 30/30 |
 | `./gradlew replayDiff -Dlattice.regions=4 -Dlattice.schedCores=4` (spot-check) | PASS 30/30 |
 | Confirmation run: `-Dlattice.dynamicSplitMerge=true -Dlattice.spatialRegions=true -Dlattice.regions=2` | PASS, but vacuously (single-chunk scenario — see Context) — this is why (b) does NOT combine the two flags |
+| `./gradlew replayDiff -Dlattice.dynamicSplitMerge=true -Dlattice.regions=2 -Dlattice.coordCores=2` | PASS 30/30 — schedule-invariance check for the new determinism surface (see addendum below) |
+
+### Addendum (same session) — schedule-invariance of the count-driven trigger, checked not argued
+
+The original tick-scripted trigger (`dynamicPolicyTick >= 10/20`) was trivially schedule-invariant
+— a tick counter doesn't depend on thread arrival order. Replacing it with
+`entityCountByRegion` crossings introduces a genuinely new determinism surface: the trigger now
+depends on *data* read at the post-barrier snapshot, not a monotonic counter. A second advisor
+pass flagged this was argued ("the coordinator consults the policy after the barrier, so I expect
+this is fine") but never actually run under concurrency — exactly the kind of claim this project
+gates rather than reasons about.
+
+Ran `-Dlattice.dynamicSplitMerge=true -Dlattice.regions=2 -Dlattice.coordCores=2` (both regions
+tick concurrently on separate threads, stressing the barrier→count-snapshot path). Confirmed two
+things, not just the PASS: (1) hash stays flat 30/30, and (2) MERGE/SPLIT still fire at the
+*identical* ticks (26, 27) with the *identical* observed counts (region1Count=4, region0Count=9)
+as the single-threaded run. The count snapshot is genuinely schedule-invariant.
+
+**Non-blocking note, recorded so a future reader doesn't "fix" this by accident:** keying the
+merge off the tick-25 near-death-item despawn (rather than the earlier tick-2 TNT/bomb explosion
+drop) means both transitions land at ticks 26/27 — the merged single-region state exists for only
+one tick before the re-split, leaving ticks 28–30 (3 ticks) to exercise the post-resplit state.
+Both transitions are still proven neutral, but the window is deliberately tight, a consequence of
+which despawn event was keyed on. If this ever needs a wider window, re-derive thresholds from
+fresh instrumented counts (per the method above) rather than hand-tuning the constants.
 
 ### Files changed
 
