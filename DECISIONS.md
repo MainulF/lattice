@@ -4,6 +4,96 @@ Lightweight ADR log. Append a dated entry for every pinned choice.
 
 ---
 
+## 2026-07-12 — Density-driven split/merge policy (increment b), decoupled from the multi-chunk oracle
+
+**Context:** Increment (a) (same date, entry below) lifted the single-loaded-chunk constraint.
+The remaining half of "fuller split/merge policy + multi-chunk oracle" was a genuinely
+density-triggered `SplitMergePolicy`, replacing `DYNAMIC_SPLIT_MERGE`'s existing tick-10/tick-20
+scripted demo. The natural instinct was to build it on top of (a) — a real chunk-density signal,
+using `-Dlattice.spatialRegions` for chunk-owned regions and the multi-chunk scenario for genuine
+spatial skew.
+
+**Advisor review before implementing rejected that composition**, and a one-run empirical check
+confirmed why: `regionForChunk` is `hash mod numRegions`, a `final` static function with no
+awareness of live topology changes. `-Dlattice.dynamicSplitMerge=true -Dlattice.spatialRegions=true
+-Dlattice.regions=2` was run as a confirmation — it happened to PASS, but only because the existing
+single-chunk scenario puts every entity in one chunk, so `repartitionBySpatialChunk`'s auto-drive
+(which runs every tick, after `applyToMC`, unconditionally reassigning entities back to their
+chunk-hash-owned region) trivially agreed with wherever the policy just moved them. With real
+cross-chunk spatial spread (the (a) scenario), the same composition would either throw
+("unregistered region id" when `repartitionBySpatialChunk`'s assigner targets a region the merge
+just dissolved) or silently undo the policy's split/merge on the very next tick — two mechanisms
+with overlapping, uncoordinated authority over region assignment.
+
+**Decision: decouple.** What the gate actually protects — a topology change driven by
+*runtime-observed state* (not a scripted tick) is result-neutral — doesn't require the observed
+signal to be spatial/chunk-based; a hash-only oracle can't tell the difference and doesn't need to.
+"Chunk-density" in the roadmap item's name is narrative; the load-bearing thing is a *real,
+non-scripted* trigger. So (b) keeps the existing `DYNAMIC_SPLIT_MERGE` shape exactly
+(`-Dlattice.dynamicSplitMerge`, `numRegions=2`, id-parity split predicate, **no**
+`-Dlattice.spatialRegions`, runs on the original single-chunk scenario) and changes only the
+*trigger*: region entity counts crossing thresholds, instead of `dynamicPolicyTick >= 10/20`.
+
+**Why they don't compose is itself the documented finding**, not a bug to fix this session: unifying
+`regionForChunk` with live split/merge topology (so chunk ownership and dynamic policy share one
+authority) is real future work, scoped out explicitly rather than attempted here.
+
+**Thresholds, chosen from real observed data, not guessed:** instrumented the existing scripted
+policy's lambda with a temporary count-logging line and ran it against the real 30-tick oracle
+scenario (`-PlatticeMoveCarve -PlatticeAgeCarve -PlatticePickupCarve -PlatticeFireCarve
+-PlatticeHealthCarve`, matching what the replayDiff harness always passes to a "carved" run).
+Observed: 13 entities at tick 1 (6/7 split id%2), drops to 12 (6/6) after the TNT/bomb explosion
+(tick 2, visible by tick 6), stays flat through the old scripted merge/split window (ticks 10–20,
+now removed), then drops to 9 (5/4) after the near-death items (ids 1,2,3; age≥6000) expire at
+tick 25. `MERGE_LOW_THRESHOLD=4`: region 1 hits exactly 4 at tick 26 → merge fires (region1→region0,
+consolidated count 9). `SPLIT_HIGH_THRESHOLD=8`: the merged region 0's count (9) already exceeds it
+the very next tick → split fires at tick 27. Both are real threshold crossings driven by scenario
+despawn dynamics, not numbers picked to match a schedule.
+
+**Honest scope (documented in `DYNAMIC_SPLIT_MERGE`'s javadoc, not glossed over):** the *trigger*
+is density-driven; the *partition* within a split is still `entityId % 2` —
+`SplitMergePolicy.decide` receives only a count snapshot, no store/position access, so a
+spatially-coherent split isn't expressible through this hook without a larger interface change.
+Not attempted this session.
+
+**Verifiability (per the (a) addendum's new discipline — don't trust a pass without visible
+causality):** each firing decision now logs the observed count that triggered it. Confirmed in
+`carved.log`:
+```
+[Lattice] density split/merge: MERGE fired at tick=26 region1Count=4 (threshold=4)
+[Lattice] density split/merge: SPLIT fired at tick=27 region0Count=9 (threshold=8)
+```
+Both are genuine crossings (not vacuous — the policy does nothing on ticks where the threshold
+isn't yet met, as confirmed by the merge not firing before tick 26 despite region-1 hovering at 6–7
+for the first 20 ticks).
+
+**Decision logic unit-tested cheaply, per advisor's guidance to keep it off the live oracle:**
+`densityMergeShouldFire`/`densitySplitShouldFire` extracted as static package-visible methods
+(pure functions over `Map<Long,Long>` + boolean flags) specifically so they're testable without a
+live `LatticeServer` or MC bootstrap — `DYNAMIC_SPLIT_MERGE` itself is a `static final` baked in at
+class load from a system property, so the *installed* policy can't be toggled per-test. 10 new
+tests in `LatticeServerTest` cover: no-fire above threshold, fire at/below threshold, no-refire
+once already fired, no-fire with the counterpart region absent/present in the wrong state.
+
+**Gate:**
+
+| Command | Result |
+|---|---|
+| `./gradlew test` | 187 tests GREEN (177 + 10 new `densityMerge`/`densitySplit` unit tests) |
+| `./gradlew replayDiff -Dlattice.dynamicSplitMerge=true -Dlattice.regions=2` | PASS 30/30 (same command as before — behavior changed, gate command didn't) |
+| `./gradlew replayDiff` (plain, spot-check) | PASS 30/30 |
+| `./gradlew replayDiff -Dlattice.regions=4 -Dlattice.schedCores=4` (spot-check) | PASS 30/30 |
+| Confirmation run: `-Dlattice.dynamicSplitMerge=true -Dlattice.spatialRegions=true -Dlattice.regions=2` | PASS, but vacuously (single-chunk scenario — see Context) — this is why (b) does NOT combine the two flags |
+
+### Files changed
+
+| File | Change |
+|---|---|
+| `LatticeServer.java` | `DYNAMIC_SPLIT_MERGE` policy trigger replaced (tick-scripted → count-threshold); `MERGE_LOW_THRESHOLD`/`SPLIT_HIGH_THRESHOLD` constants; `densityMergeShouldFire`/`densitySplitShouldFire` extracted as testable static methods; firing decisions now logged with observed count |
+| `LatticeServerTest.java` | 10 new tests for the extracted decision-logic methods |
+
+---
+
 ## 2026-07-12 — Multi-chunk oracle: lift the single-loaded-chunk constraint (increment a)
 
 **Context:** HANDOFF's next-priority item is "fuller split/merge policy + multi-chunk oracle —

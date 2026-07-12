@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Test;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
@@ -1004,5 +1005,60 @@ class LatticeServerTest {
             }
             return log;
         }
+    }
+
+    // ── Density-driven split/merge decision logic (cheap unit coverage; live proof is
+    //    replayDiff -Dlattice.dynamicSplitMerge=true -Dlattice.regions=2 — see DECISIONS.md) ──
+
+    @Test
+    void densityMerge_doesNotFire_whileRegion1CountAboveThreshold() {
+        assertFalse(LatticeServer.densityMergeShouldFire(Map.of(0L, 6L, 1L, 5L), false));
+    }
+
+    @Test
+    void densityMerge_fires_whenRegion1CountAtThreshold() {
+        assertTrue(LatticeServer.densityMergeShouldFire(Map.of(0L, 5L, 1L, 4L), false));
+    }
+
+    @Test
+    void densityMerge_fires_whenRegion1CountBelowThreshold() {
+        assertTrue(LatticeServer.densityMergeShouldFire(Map.of(0L, 5L, 1L, 0L), false));
+    }
+
+    @Test
+    void densityMerge_doesNotRefire_onceAlreadyMerged() {
+        assertFalse(LatticeServer.densityMergeShouldFire(Map.of(0L, 5L, 1L, 4L), true));
+    }
+
+    @Test
+    void densityMerge_doesNotFire_whenRegion1Absent() {
+        assertFalse(LatticeServer.densityMergeShouldFire(Map.of(0L, 5L), false));
+    }
+
+    @Test
+    void densitySplit_doesNotFire_beforeMergeHasFired() {
+        assertFalse(LatticeServer.densitySplitShouldFire(Map.of(0L, 9L), false, false));
+    }
+
+    @Test
+    void densitySplit_doesNotFire_whileRegion0CountBelowThreshold() {
+        assertFalse(LatticeServer.densitySplitShouldFire(Map.of(0L, 7L), true, false));
+    }
+
+    @Test
+    void densitySplit_fires_whenMergedAndRegion0CountAtThreshold() {
+        assertTrue(LatticeServer.densitySplitShouldFire(Map.of(0L, 8L), true, false));
+    }
+
+    @Test
+    void densitySplit_doesNotFire_whileRegion1StillPresent() {
+        // Region 1 reappearing means the merge hasn't actually consolidated (or a prior split
+        // already re-registered it) — re-splitting again would be a double-fire.
+        assertFalse(LatticeServer.densitySplitShouldFire(Map.of(0L, 9L, 1L, 1L), true, false));
+    }
+
+    @Test
+    void densitySplit_doesNotRefire_onceAlreadySplit() {
+        assertFalse(LatticeServer.densitySplitShouldFire(Map.of(0L, 9L), true, true));
     }
 }

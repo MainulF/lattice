@@ -16,6 +16,7 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.function.Function;
 
@@ -114,20 +115,71 @@ public final class LatticeServer implements AutoCloseable {
         System.getProperty("lattice.mergeCarved") != null;
 
     /**
-     * Set via {@code -Dlattice.dynamicSplitMerge} to install a deterministic
-     * {@link RegionCoordinator.SplitMergePolicy} that exercises a mid-replay split and merge.
-     * Requires {@code numRegions >= 2}. When set, after tick 10 odd-id entities migrate from
-     * region 0 to region 1 (split); after tick 20 they merge back into region 0.
+     * Set via {@code -Dlattice.dynamicSplitMerge} to install a {@link RegionCoordinator.SplitMergePolicy}
+     * that triggers off <em>observed region entity-count thresholds</em>, not a scripted tick
+     * number. Requires {@code numRegions >= 2}.
+     *
+     * <p>Sequence, starting from the initial 2-region state (entities split {@code id%2}):
+     * once region 1's observed count drops to {@link #MERGE_LOW_THRESHOLD} or below (driven by
+     * real despawns in the oracle scenario — TNT/bomb at tick 2, near-death items at tick 25 —
+     * not a scripted tick), region 1 merges into region 0. Once the consolidated region 0's count
+     * then rises to {@link #SPLIT_HIGH_THRESHOLD} or above (true immediately post-merge, since
+     * merging concentrates both regions' entities into one), region 0 splits again, moving
+     * odd-id entities back into region 1.
+     *
+     * <p><b>Honest scope:</b> the <em>trigger</em> is density-driven (a real count crossing a
+     * threshold); the <em>partition</em> within a split is still {@code entityId % 2} — the
+     * {@link RegionCoordinator.SplitMergePolicy#decide} callback receives only a count snapshot,
+     * no store/position access, so a spatially-coherent (chunk-based) partition is not expressible
+     * through this hook without a larger interface change. Not attempted here — see DECISIONS.md.
      *
      * <p>This is the live-oracle gate for §1.6 dynamic topology: the per-tick
      * {@link VanillaStateHasher} hash must be bit-identical to the vanilla run across the
-     * entire 30-tick window, including the two topology transitions.
+     * entire 30-tick window, including the two count-triggered topology transitions. Each firing
+     * decision is logged with the observed count that triggered it (causality visible in
+     * replayDiff's carved.log, not just an assumed pass).
      *
      * <p>Production path is unchanged when this flag is absent — {@link RegionCoordinator}
      * step 7 remains a no-op (null policy).
      */
     public static final boolean DYNAMIC_SPLIT_MERGE =
         System.getProperty("lattice.dynamicSplitMerge") != null;
+
+    /** Region 1 merges into region 0 once region 1's observed count is &lt;= this. */
+    private static final long MERGE_LOW_THRESHOLD = 4;
+
+    /** Region 0 splits (odd ids move to region 1) once its post-merge observed count is &gt;= this. */
+    private static final long SPLIT_HIGH_THRESHOLD = 8;
+
+    /**
+     * Pure decision logic for {@link #DYNAMIC_SPLIT_MERGE}'s merge trigger, extracted from the
+     * policy lambda so it is unit-testable against a fabricated count map without needing a
+     * live {@link LatticeServer} or MC bootstrap (the flag itself is a {@code static final}
+     * baked in at class load, so the installed policy can't be exercised standalone per-test).
+     *
+     * @param counts        region-id → entity-count snapshot, as passed to
+     *                      {@link RegionCoordinator.SplitMergePolicy#decide}
+     * @param alreadyMerged whether the merge decision has already fired once
+     */
+    static boolean densityMergeShouldFire(Map<Long, Long> counts, boolean alreadyMerged) {
+        Long region1Count = counts.get(1L);
+        return !alreadyMerged && region1Count != null
+            && region1Count <= MERGE_LOW_THRESHOLD && counts.containsKey(0L);
+    }
+
+    /**
+     * Pure decision logic for {@link #DYNAMIC_SPLIT_MERGE}'s re-split trigger. See
+     * {@link #densityMergeShouldFire} for why this is extracted as a standalone static method.
+     *
+     * @param counts         region-id → entity-count snapshot
+     * @param merged         whether the merge decision has already fired
+     * @param alreadySplit   whether the split decision has already fired once
+     */
+    static boolean densitySplitShouldFire(Map<Long, Long> counts, boolean merged, boolean alreadySplit) {
+        Long region0Count = counts.get(0L);
+        return merged && !alreadySplit && !counts.containsKey(1L)
+            && region0Count != null && region0Count >= SPLIT_HIGH_THRESHOLD;
+    }
 
     /**
      * Singleton reference, set at construction and cleared at {@link #close()}.
@@ -269,39 +321,30 @@ public final class LatticeServer implements AutoCloseable {
             // Global cross-region resolver, not a per-region system — see MergeSystem javadoc.
             coordinator.setMergeResolver(new MergeSystem());
         }
-        // Dynamic split/merge policy (§1.6 live gate). Installed only when the flag is set
-        // AND numRegions >= 2 so there are at least two pre-existing regions to work with.
-        //
-        // Sequence (starting from the initial 2-region state, entities split id%2):
-        //   - Merge at tick 10: dissolve region 1 into region 0. All entities consolidate
-        //     into region 0. Region 1 is deregistered from the coordinator but stores[1]
-        //     and regions[1] still exist (they are fixed arrays). After the merge the
-        //     indexRebuildNeeded flag triggers a store-scan in tick() so syncFromMC routes
-        //     all entities to stores[0] next tick.
-        //   - Re-split at tick 20: split region 0, moving odd-id entities back to region 1.
-        //     regions[1] is re-registered by splitRegion. After the re-split the index rebuild
-        //     routes odd-id entities to stores[1] again.
+        // Density-driven split/merge policy (§1.6 live gate). Installed only when the flag is
+        // set AND numRegions >= 2 so there are at least two pre-existing regions to work with.
+        // See DYNAMIC_SPLIT_MERGE's javadoc for the full trigger design and honest-scope note.
         //
         // The policy is a pure function of the count snapshot and two boolean flags:
         // deterministic regardless of thread arrival order. The flags are only written from
         // the policy lambda, which runs on the GlobalTickThread inside coordinator.tick().
         if (DYNAMIC_SPLIT_MERGE && numRegions >= 2) {
             coordinator.setSplitMergePolicy((counts) -> {
-                // Merge: fire once after tick 10. Dissolve region 1 into region 0.
-                // The condition counts.containsKey(1L) is true while region 1 is registered.
-                if (!dynamicMergeFired && dynamicPolicyTick >= 10
-                        && counts.containsKey(1L) && counts.containsKey(0L)) {
+                if (densityMergeShouldFire(counts, dynamicMergeFired)) {
                     dynamicMergeFired = true;
                     indexRebuildNeeded = true;
+                    System.out.println("[Lattice] density split/merge: MERGE fired at tick="
+                        + dynamicPolicyTick + " region1Count=" + counts.get(1L)
+                        + " (threshold=" + MERGE_LOW_THRESHOLD + ")");
                     return java.util.List.of(
                         RegionCoordinator.SplitMergeDecision.merge(1L, 0L));
                 }
-                // Re-split: fire once after tick 20 (and after the merge has fired).
-                // Region 1 is absent from counts after the merge; re-register it via splitRegion.
-                if (dynamicMergeFired && !dynamicSplitFired && dynamicPolicyTick >= 20
-                        && !counts.containsKey(1L)) {
+                if (densitySplitShouldFire(counts, dynamicMergeFired, dynamicSplitFired)) {
                     dynamicSplitFired = true;
                     indexRebuildNeeded = true;
+                    System.out.println("[Lattice] density split/merge: SPLIT fired at tick="
+                        + dynamicPolicyTick + " region0Count=" + counts.get(0L)
+                        + " (threshold=" + SPLIT_HIGH_THRESHOLD + ")");
                     // regions[1] was deregistered by the merge but the object still exists
                     // (fixed-size array). splitRegion re-registers it and syncs tick counts.
                     // Odd-id entities move from region 0 back to region 1.

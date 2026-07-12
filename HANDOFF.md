@@ -1,63 +1,72 @@
 # HANDOFF — session 55 (2026-07-12)
 
-**State: COMMITTED and GREEN.** 177 tests, all eleven replayDiff gates PASS 30/30.
+**State: COMMITTED and GREEN.** 187 tests, all eleven replayDiff gates PASS 30/30.
 Branch `feat/block-writes-spatial-regions`. Continued autonomously from session 54's stated next
 step ("fuller split/merge policy + multi-chunk oracle") under the user's standing instruction to
-work until the entire project is done, checking in at natural milestones.
+work until the entire project is done, checking in at natural milestones. Both halves of that
+roadmap item are now closed.
 
 ## What landed
 
-### Multi-chunk oracle (increment a of "fuller split/merge policy + multi-chunk oracle")
+### Increment (a): Multi-chunk oracle — lift the single-loaded-chunk constraint
 
-Full writeup: DECISIONS.md, 2026-07-12 entry. Summary:
+Full writeup: DECISIONS.md, 2026-07-12 first entry. Summary:
 
-- The single-loaded-chunk constraint (every oracle fixture confined to chunk 0, a CLAUDE.md
-  invariant) is lifted via `-Dlattice.multiChunkScenario`: loads a second chunk at
-  `(spawnChunk.x(), spawnChunk.z()+1)` using the same synchronous ticket+FULL-wait pattern the
-  spawn chunk already uses, verifies FULL status via `latticeVisibleChunkKeys()` (logged, not
-  assumed), and spawns a moving ICE-friction item in it.
-- **Advisor review before implementing** flagged that bumping the `PLAYER_LOADING` ticket radius
-  (the naive approach) loads an interior chunk FULL but an outer ring sub-FULL — silently dropped
-  by the existing item-4 FULL-filter — so the fix replicates the working single-chunk pattern per
-  additional chunk instead.
-- The second chunk is the *north* neighbour, not east — checked via an offline `regionForChunk`
-  hash calc so that at `numRegions=4` (the standard multi-region gate) it lands in a **different**
-  region (2) than the spawn chunk (0), making the regions=4 gate a genuine cross-chunk-region
-  proof, not a same-region coincidence.
-- **Scoped deliberately**: this increment proves multi-chunk loading + block-snapshot capture
-  generalizes, using the *existing* static `regionForChunk` hash partition — no new
-  `SplitMergePolicy` yet. Per advisor: build that as a separate, second commit on top of this one
-  so a chunk-loading surprise doesn't block a clean checkpoint.
-- **A second advisor pass caught that the first commit's discriminator was inert**: `FULL=true`
-  proves the chunk loaded, not that the friction-block-capture path was actually exercised.
-  Checked directly (swap ICE→GRASS_BLOCK, diff the carved hash sequence) — byte-identical, in
-  both vanilla and carved, meaning the item never queried that block at all (it moves off the
-  single placed column before its first friction sample). Fixed by widening to a 5-column strip
-  (patch 0030); re-verified the swap now genuinely changes the carved hash sequence, then restored
-  ICE and re-confirmed both multi-chunk gates GREEN. See DECISIONS.md addendum — this is now a
-  named discipline: `FullChunkStatus.FULL`/"entity present" checks prove a fixture loaded, not
-  that the mechanism under test is load-bearing; always diff the carved output under an input swap.
-- `src/` (engine code) untouched — 177 tests unaffected. Only `work/server` (patches 0029, 0030),
-  `build.gradle.kts`, and `CLAUDE.md`'s invariant changed.
+- `-Dlattice.multiChunkScenario` loads a second chunk at `(spawnChunk.x(), spawnChunk.z()+1)`
+  (north, not east — checked via a `regionForChunk` hash calc to land in a *different* region
+  than the spawn chunk at `numRegions=4`) using the same synchronous ticket+FULL-wait pattern the
+  spawn chunk already uses, and spawns a moving item in it.
+- **A second advisor pass caught the first commit's discriminator was inert**: `FULL=true` proves
+  the chunk loaded, not that the friction-block-capture path was exercised. Verified directly
+  (swap ICE↔GRASS_BLOCK, diff the carved hash sequence) — byte-identical in the first commit,
+  because the item moved off its single placed block-column before ever sampling it. Fixed by
+  widening to a 5-column strip; re-verified the swap now changes the hash starting tick 2.
+- New standing discipline (documented in DECISIONS.md): a "loaded"/"present" check proves a
+  fixture exists, not that the mechanism under test is load-bearing — always diff the carved
+  output under a deliberate input swap before trusting a new discriminator.
+- No new `SplitMergePolicy` — uses the *existing* static `regionForChunk` hash partition.
+
+### Increment (b): Density-driven split/merge policy
+
+Full writeup: DECISIONS.md, 2026-07-12 second entry. Summary:
+
+- **Advisor rejected building this on top of (a)** (chunk-owned regions via
+  `-Dlattice.spatialRegions` + the multi-chunk scenario). `regionForChunk` is a `final` static
+  hash function with no awareness of live split/merge topology; a one-run confirmation
+  (`-Dlattice.dynamicSplitMerge=true -Dlattice.spatialRegions=true -Dlattice.regions=2`) passed
+  only vacuously (the single-chunk scenario puts everyone in one region, so the auto-drive and
+  the policy never actually disagree). With real cross-chunk spread this would throw or silently
+  undo the policy. **Decoupled**: (b) keeps `DYNAMIC_SPLIT_MERGE`'s existing shape (numRegions=2,
+  no spatial regions, id-parity split predicate, original single-chunk scenario) and changes only
+  the *trigger* — region entity-count thresholds instead of scripted tick numbers.
+- Thresholds chosen from real instrumented data, not guesswork: region counts drop from 13→12
+  (tick 2 TNT/bomb explosion) →9 (tick 25 near-death item expiry, ids 1/2/3). `MERGE_LOW_THRESHOLD
+  =4` fires the merge when region 1 hits 4 (tick 26, real crossing); `SPLIT_HIGH_THRESHOLD=8`
+  fires the re-split the next tick once the consolidated region 0 hits 9 (tick 27).
+  Decisions are logged with the observed count for causality (see Gate table).
+  Firing tick moved from 10/20 to 26/27 as a result — earlier tick range now has no topology
+  change, which is fine since the trigger, not the timing, is what's being proven.
+- Honest scope, documented in code: the *trigger* is density-driven; the *partition* within a
+  split is still `entityId % 2` (`SplitMergePolicy.decide` has no store/position access).
+- `densityMergeShouldFire`/`densitySplitShouldFire` extracted as static, unit-testable methods
+  (10 new tests) since `DYNAMIC_SPLIT_MERGE` itself is a class-load-time flag that can't be
+  toggled per-test.
 
 ## Gate results (full matrix — all PASS 30/30)
 
 | Command | Result |
 |---|---|
-| `./gradlew test` | 177 tests GREEN (unchanged) |
-| `./gradlew replayDiff -Dlattice.multiChunkScenario=true -Dlattice.spatialRegions=true` | PASS 30/30 (new) |
-| `./gradlew replayDiff -Dlattice.multiChunkScenario=true -Dlattice.spatialRegions=true -Dlattice.regions=4 -Dlattice.schedCores=4` | PASS 30/30 (new — cross-chunk-region proof) |
+| `./gradlew test` | 187 tests GREEN (177 + 10 new density-policy unit tests) |
+| `./gradlew replayDiff -Dlattice.multiChunkScenario=true -Dlattice.spatialRegions=true` | PASS 30/30 |
+| `./gradlew replayDiff -Dlattice.multiChunkScenario=true -Dlattice.spatialRegions=true -Dlattice.regions=4 -Dlattice.schedCores=4` | PASS 30/30 (cross-chunk-region proof) |
+| `./gradlew replayDiff -Dlattice.dynamicSplitMerge=true -Dlattice.regions=2` | PASS 30/30 — now density-triggered; carved.log shows `MERGE fired at tick=26 region1Count=4` and `SPLIT fired at tick=27 region0Count=9` |
 | `./gradlew replayDiff` | PASS 30/30 |
 | `./gradlew replayDiff -Dlattice.mergeScenario=true -Dlattice.mergeCarved=true` | PASS 30/30 |
 | `./gradlew replayDiff -Dlattice.mergeScenario=true -Dlattice.mergeCarved=true -Dlattice.regions=4 -Dlattice.schedCores=4` | PASS 30/30 |
-| `./gradlew replayDiff -Dlattice.dynamicSplitMerge=true -Dlattice.regions=2` | PASS 30/30 |
 | `./gradlew replayDiff -Dlattice.regions=4 -Dlattice.schedCores=4` | PASS 30/30 |
 | `./gradlew replayDiff -Dlattice.spatialRegions=true` | PASS 30/30 |
 | `./gradlew replayDiff -Dlattice.blockWriteCarved=true` | PASS 30/30 |
 | `./gradlew replayDiff -Dlattice.spatialRegions=true -Dlattice.regions=4 -Dlattice.schedCores=4` | PASS 30/30 |
-
-Both multi-chunk logs show `[Lattice] multi-chunk scenario: second chunk [0, 1] FULL=true` and
-matching `spawned=14 visible=13` — the FULL-load path ran for real, not vacuously skipped.
 
 ## Critical invariants (do not break)
 
@@ -65,15 +74,26 @@ Carried forward from session 54 (all still hold) **plus new ones from this sessi
 
 - **Oracle items must stay within a chunk actually loaded to `FullChunkStatus.FULL`** — chunk 0 by
   default, plus chunk (0,1) under `-Dlattice.multiChunkScenario`. Verify FULL via
-  `latticeVisibleChunkKeys()`; a ticket alone (especially a wider radius) does not guarantee it —
-  see CLAUDE.md and the DECISIONS.md entry for why.
+  `latticeVisibleChunkKeys()`; a ticket alone (especially a wider radius) does not guarantee it.
 - **Don't bump `PLAYER_LOADING` ticket radius to load more chunks.** Replicate the two-step
-  (ticket + synchronous `getChunk(...,FULL,true)`) per additional chunk instead — a wider radius
-  loads an outer ring at sub-FULL status that silently fails capture.
+  (ticket + synchronous `getChunk(...,FULL,true)`) per additional chunk instead.
+- **A discriminator block/fixture must be verified load-bearing, not just "present."** Diff the
+  carved output under a deliberate input swap (e.g. ICE↔GRASS_BLOCK) before trusting a new
+  scenario fixture actually exercises the mechanism under test — see the (a) addendum.
+- **`-Dlattice.dynamicSplitMerge` does NOT compose with `-Dlattice.spatialRegions`.**
+  `regionForChunk` (static hash, `final numRegions`) and a live `SplitMergePolicy` have
+  overlapping, uncoordinated authority over region assignment — the spatial auto-drive can throw
+  ("unregistered region id") or silently undo a policy-driven topology change. Real unification is
+  scoped-out future work, not a bug to route around.
+- **`DYNAMIC_SPLIT_MERGE`'s merge/split now fire at ticks 26/27 (density-triggered), not 10/20.**
+  If the oracle scenario's despawn timings ever change, `MERGE_LOW_THRESHOLD`/
+  `SPLIT_HIGH_THRESHOLD` in `LatticeServer.java` may need re-deriving from fresh instrumented
+  counts — don't hand-tune blindly, re-run the count-logging instrumentation described in
+  DECISIONS.md.
 - (still in force, sess. 54) `RegionCoordinator.MergeResolver` must stay genuinely global;
-  `MergeCadence` gating is load-bearing; merge range is `|dx|,|dz|<0.75,|dy|<0.25` strict AABB, not
-  the raw inflate amount; `MergeDissolved` is a marker not a direct `kill()`; no partial merge
-  exists in `mergeWithNeighbours`.
+  `MergeCadence` gating is load-bearing; merge range is `|dx|,|dz|<0.75,|dy|<0.25` strict AABB;
+  `MergeDissolved` is a marker not a direct `kill()`; no partial merge exists in
+  `mergeWithNeighbours`.
 - (still in force, sess. 53) `rebuildEntityRegionIndex()` after any policy-driven topology change;
   `DYNAMIC_SPLIT_MERGE` production path stays a null-policy no-op when absent; live policy assumes
   `numRegions=2`; PoC sweep hash must stay flat (`af101c41295ec22d`); `mergeRegion` MUST `kill()`
@@ -85,16 +105,12 @@ Carried forward from session 54 (all still hold) **plus new ones from this sessi
 
 ## Remaining scope (honest)
 
-- **Fuller split/merge policy (increment b)** — a genuinely chunk-density-driven
-  `SplitMergePolicy` (trigger off observed region entity counts crossing high/low thresholds,
-  replacing the current scripted tick-10/tick-20 demo), gated live at both 1 and N regions.
-  `SplitMergePolicy.decide` only receives per-region entity counts (no store/position access), so
-  the *trigger* can be genuinely density-driven but the *split partition* (which entities move)
-  is still constrained to whatever `LongPredicate movesToNew` can express without position lookup
-  — likely still id-based, documented honestly as a scope gap rather than silently glossed over.
-  A unit test (fabricated count maps in `RegionCoordinatorTest`) covers the decision logic cheaply;
-  the live oracle's job is only to prove a *firing* policy (log the decisions so the proof isn't
-  vacuous) stays hash-flat across region counts. ~1 session.
+- **Unify `regionForChunk` with live split/merge topology** — real future work identified this
+  session (not attempted): chunk ownership and dynamic policy currently have separate,
+  uncoordinated authority over region assignment. No effort estimate yet; likely a multi-session
+  redesign of how chunk-to-region ownership is computed once regions can dynamically split/merge.
+- **Density split/merge honest-scope gap:** trigger is density-driven; split partition is still
+  `entityId % 2` (no store/position access in `SplitMergePolicy.decide`).
 - **`MergeSystem` honest-scope gaps** (unchanged from session 54): no `ItemEntity.target`
   modeling; "other" scanned in entity-id order not vanilla's spatial-index order.
 - **B2 — GameRules freeze:** deferred until `HealthSystem` needs `MOB_GRIEFING`. 1 session.
@@ -103,12 +119,13 @@ Carried forward from session 54 (all still hold) **plus new ones from this sessi
 
 ## Next steps
 
-1. **Fuller split/merge policy (increment b)** — ~1 session, see above.
-2. **Deep §2 cleanse** — Level dissolution, real SoA columns. Hard: 10–20 sessions.
-3. **Mod loader** — discovery, classloading, packaging. Meaningful only after Layer 2 exists.
+1. **Deep §2 cleanse** — Level dissolution, real SoA columns. Hard: 10–20 sessions.
+2. **Mod loader** — discovery, classloading, packaging. Meaningful only after Layer 2 exists.
+3. (Unscheduled, no estimate) Unify `regionForChunk` with live split/merge topology, if ever
+   needed — not currently blocking anything.
 
 ## Remaining effort estimate
 
-Split-merge policy (b): ~1 · deep cleanse: 10–20 · mod loader: 5–10.
-**~16–31 sessions to "done."** (Multi-chunk oracle increment (a), previously bundled into a
-1–2 session estimate, is closed; increment (b) is the now-isolated remainder.)
+Deep cleanse: 10–20 · mod loader: 5–10.
+**~15–30 sessions to "done."** ("Fuller split/merge policy + multi-chunk oracle" — both increments
+(a) and (b) — is now fully closed.)
