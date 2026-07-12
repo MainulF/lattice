@@ -63,6 +63,39 @@ would not, causing a real divergence; none occurred).
 | `./gradlew replayDiff` (plain, spot-check) | PASS 30/30 |
 | `./gradlew replayDiff -Dlattice.mergeScenario=true -Dlattice.mergeCarved=true -Dlattice.regions=4 -Dlattice.schedCores=4` (spot-check, shares the edited `scenarioArgs` forwarding code) | PASS 30/30 |
 
+### Addendum (same session) — the ICE placement was an inert discriminator; fixed
+
+A second advisor review, prompted specifically because "FULL=true" only proves the chunk *loaded*,
+not that the carved capture path was *exercised*, asked the obvious follow-up question this entry
+had skipped: is the ICE block under the second-chunk item actually load-bearing for the hash, or
+would a total capture miss (falling back to whatever default the uncaptured path returns) pass
+vacuously because the fallback happens to match anyway?
+
+Checked directly: swapped the single ICE block for `GRASS_BLOCK` and re-ran the carved hash
+sequence. **Byte-identical to the ICE run, in both vanilla and carved.** The item (vx=1.0) moves
+off the single placed column before its first friction sample — it was never resting on the block
+being tested at all. This was a scenario-geometry bug, not a capture-path bug: the original
+10-item scenario avoids it by placing ICE across a 5-column strip (covering items 0–4's spawn
+positions collectively), but the new second-chunk item only got one column.
+
+**Fix:** widened the second-chunk item's block placement to the same 5-column-strip pattern.
+Re-ran the ICE-vs-GRASS_BLOCK swap: carved hash sequences now diverge starting tick 2 (confirmed
+the block choice is load-bearing), and each variant (ICE, GRASS_BLOCK) independently matches its
+own vanilla run. Restored ICE (the real oracle state) and re-verified both multi-chunk gates GREEN
+(1 region and 4 regions), plus a plain-gate spot-check.
+
+**New discipline note for future oracle scenarios in this codebase:** a `FullChunkStatus.FULL` /
+"entity is present" check proves the fixture *loaded*; it does not prove the specific mechanism
+under test is *load-bearing*. Always run the swap-the-input-and-diff-the-carved-output check (not
+just vanilla-vs-carved, which can pass vacuously on both sides of a dead code path) before trusting
+a new discriminator.
+
+### Files changed (addendum)
+
+| File | Change |
+|---|---|
+| `work/server/.../MinecraftServer.java` (patch 0030) | second-chunk item's friction block widened from 1 column to a 5-column strip |
+
 Both logs show `[Lattice] multi-chunk scenario: second chunk [0, 1] FULL=true` and identical
 `spawned=14 visible=13` counts, confirming the FULL-load path actually ran (not vacuously skipped)
 and produced symmetric entity sets in both runs.

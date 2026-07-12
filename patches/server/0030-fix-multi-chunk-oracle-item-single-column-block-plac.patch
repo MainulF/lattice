@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mainul Fahad <mfahad70@stuy.edu>
+Date: Sun, 12 Jul 2026 10:39:54 -0400
+Subject: [PATCH] =?UTF-8?q?fix:=20multi-chunk=20oracle=20item=20=E2=80=94?=
+ =?UTF-8?q?=20single-column=20block=20placement=20was=20an=20inert=20discr?=
+ =?UTF-8?q?iminator?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The item moves off a single ICE column before ever sampling its friction (verified:
+swapping ICE for GRASS_BLOCK at one column produced byte-identical hash sequences in
+BOTH vanilla and carved runs). Widened to a 5-column strip, mirroring the spawn
+chunk's existing ice-item pattern. Re-verified: swapping block type now genuinely
+changes the carved hash sequence starting tick 2 (proof the discriminator is real),
+and both ICE (real) and GRASS variants independently match vanilla within themselves.
+
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index ef880c48240a2f1c657122bbe7781b8e6d9b1d06..bfb15de03b4a534cfcd550a7df6ecedb9723899f 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1405,9 +1405,18 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             int groundY2 = overworld.getHeight(
+                 net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE,
+                 (int) Math.floor(sx2), (int) Math.floor(sz2));
+-            overworld.setBlock(
+-                new net.minecraft.core.BlockPos((int) Math.floor(sx2), groundY2 - 1, (int) Math.floor(sz2)),
+-                net.minecraft.world.level.block.Blocks.ICE.defaultBlockState(), 3);
++            // A single-column ICE placement is NOT a real discriminator: with vx=1.0 the item
++            // moves off that one column before its first friction sample (empirically verified —
++            // swapping ICE for GRASS_BLOCK at a single column produced byte-identical hash
++            // sequences in BOTH vanilla and carved, proving the item never actually queried that
++            // block). Cover a multi-column strip (mirrors items 0-4's 5-wide ice strip in the
++            // spawn chunk) so the item samples the placed block for multiple ticks before it can
++            // run off the end — making the block choice load-bearing for the hash.
++            for (int i = 0; i < 5; i++) {
++                overworld.setBlock(
++                    new net.minecraft.core.BlockPos((int) Math.floor(sx2) + i, groundY2 - 1, (int) Math.floor(sz2)),
++                    net.minecraft.world.level.block.Blocks.ICE.defaultBlockState(), 3);
++            }
+             net.minecraft.world.entity.item.ItemEntity secondChunkItem = new net.minecraft.world.entity.item.ItemEntity(
+                 overworld, sx2, groundY2, sz2,
+                 new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.STONE), 1.0, 0.0, 0.0);

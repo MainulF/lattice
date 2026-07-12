@@ -28,7 +28,16 @@ Full writeup: DECISIONS.md, 2026-07-12 entry. Summary:
   generalizes, using the *existing* static `regionForChunk` hash partition — no new
   `SplitMergePolicy` yet. Per advisor: build that as a separate, second commit on top of this one
   so a chunk-loading surprise doesn't block a clean checkpoint.
-- `src/` (engine code) untouched — 177 tests unaffected. Only `work/server` (patch 0029),
+- **A second advisor pass caught that the first commit's discriminator was inert**: `FULL=true`
+  proves the chunk loaded, not that the friction-block-capture path was actually exercised.
+  Checked directly (swap ICE→GRASS_BLOCK, diff the carved hash sequence) — byte-identical, in
+  both vanilla and carved, meaning the item never queried that block at all (it moves off the
+  single placed column before its first friction sample). Fixed by widening to a 5-column strip
+  (patch 0030); re-verified the swap now genuinely changes the carved hash sequence, then restored
+  ICE and re-confirmed both multi-chunk gates GREEN. See DECISIONS.md addendum — this is now a
+  named discipline: `FullChunkStatus.FULL`/"entity present" checks prove a fixture loaded, not
+  that the mechanism under test is load-bearing; always diff the carved output under an input swap.
+- `src/` (engine code) untouched — 177 tests unaffected. Only `work/server` (patches 0029, 0030),
   `build.gradle.kts`, and `CLAUDE.md`'s invariant changed.
 
 ## Gate results (full matrix — all PASS 30/30)
