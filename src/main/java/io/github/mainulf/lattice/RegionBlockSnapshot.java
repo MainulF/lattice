@@ -93,6 +93,19 @@ public final class RegionBlockSnapshot implements BlockSource {
     }
 
     /**
+     * Adopt a freshly-read section from {@link #capture} without clobbering a section already
+     * owned at the same key (§2.1 step 3).
+     *
+     * <p>A section already in {@code sections} may hold writes applied via
+     * {@link #applyBlockWrite} since it was first captured — those writes are the engine's
+     * authoritative state and must not be overwritten by a re-read from {@code Level}. A section
+     * not yet owned has no such writes to protect, so the freshly-read copy is adopted as-is.
+     */
+    private void adoptCapturedSection(long sectionKey, LevelChunkSection freshlyRead) {
+        sections.putIfAbsent(sectionKey, freshlyRead);
+    }
+
+    /**
      * Apply a block-state write to the engine's owned block storage (§2.1 ownership).
      *
      * <p>Called by the host ({@link LatticeServer#applyBlockWrites}) after {@code coordinator.tick()}
@@ -168,7 +181,7 @@ public final class RegionBlockSnapshot implements BlockSource {
                 if (s != null && !s.hasOnlyAir()) {
                     int sectionY = chunk.getSectionYFromSectionIndex(si);
                     long sectionKey = SectionPos.asLong(cx, sectionY, cz);
-                    sections.put(sectionKey, s.copy());
+                    adoptCapturedSection(sectionKey, s.copy());
                 }
             }
         }

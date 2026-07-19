@@ -4,6 +4,115 @@ Lightweight ADR log. Append a dated entry for every pinned choice.
 
 ---
 
+## 2026-07-19 (session 57) — §2.1 step 3 landed: narrower blocker than session 56 assumed
+
+**Context:** session 56 (same day, previous entry below) rejected §2.1 step 3 ("stop re-syncing
+already-owned block sections from `Level`") because the plain `replayDiff` gate regressed, and
+filed it under "Deep §2 cleanse sub-track D (§2.5 scheduled-tick/block-update queues) — NOT
+STARTED, load-bearing prerequisite." Before resuming that work, re-examined the actual regression
+and found the "D — NOT STARTED" framing wrong on two counts.
+
+**Correction 1 — sub-track D's mechanism already exists.** The generic §2.5 machinery (region-owned
+update queue, phase-drained via `BLOCK_FX`, position-deterministic firing order, partition hook)
+was built and proven with a synthetic oracle (`BlockFxSystem`/`HeatLevel`/
+`ConnectedComponentPartitioner`) in historical commits `3b2ef1e`/`bd9c44a`/`928d1fb` — "Phase 6" —
+well before session 55. What's actually missing is real vanilla block-mutators (explosions,
+growth, fluids, fire, redstone, pistons) ported onto that machinery. That's still real,
+multi-session work, but it's narrower than "not started."
+
+**Correction 2 — session 56's actual blocker wasn't a vanilla mechanic at all.** The thing that
+broke the plain gate was patch `0021`'s tick-5 guard: `if (!BLOCK_WRITE_CARVED && tickCount==5)
+ow.setBlock(8,-61,8,ICE)`. This is a hand-written oracle-scenario fixture, not redstone/fluids/
+growth. It exists because the plain gate's "vanilla" process runs with zero carve flags at all —
+`syncFromMC`/`applyToMC` never execute there, so there is no `Commit` pipeline to route a write
+through, and the raw `level.setBlock` call is the only option. The "carved" process in the plain
+gate, however, *does* run the full ECS pipeline (`MOVEMENT_CARVED` etc. are always set by
+`build.gradle.kts`'s `captureHashes("carved", ...)`) — it just wasn't using it for this one write,
+because `BlockCopySystem` was gated behind `BLOCK_WRITE_CARVED` specifically rather than "any carve
+active." That's a scenario-fixture wiring gap, not a missing engine mechanism.
+
+### The fix
+
+1. **`LatticeServer.RUNS_ECS_PIPELINE`** — new `static final boolean`, the OR of `MOVEMENT_CARVED |
+   AGE_CARVED | PICKUP_CARVED | HEALTH_CARVED | BLOCK_WRITE_CARVED`. Single source of truth for
+   "does this process have a live `Commit` pipeline at all," replacing three independently
+   hand-copied OR chains (two in the MC patch's `syncFromMC`/`applyToMC` gates, one implicitly in
+   the vanilla-fallback condition).
+2. **`BlockCopySystem` registered whenever `RUNS_ECS_PIPELINE`**, not only `BLOCK_WRITE_CARVED`.
+   `BLOCK_WRITE_CARVED` still exists as the flag for the feature explicitly under test;
+   `RUNS_ECS_PIPELINE` broadens registration so every carved-mode process gets this write through
+   `Commit`, never the raw fallback.
+3. **Patch `0021`'s guard condition** changed from `!BLOCK_WRITE_CARVED` to
+   `!RUNS_ECS_PIPELINE` — the raw fallback now fires only in a process with no `Commit` pipeline
+   at all (regenerated as new patch `0031`; `0021` itself untouched, per the project's
+   commit-in-`work/server`-then-`rebuildPatches` convention).
+4. **`RegionBlockSnapshot.adoptCapturedSection`** (`sections.putIfAbsent`) — session 56's step 3,
+   re-applied unchanged.
+
+### A second gap found mid-verification: cross-region snapshot propagation
+
+Testing `-Dlattice.regions=2` (both with and without `dynamicSplitMerge`) surfaced a second,
+independent bug: `applyBlockWrites` applied each staged write to `blockSnapshots[i]` where `i` is
+the *staging* region's index only. Block state is logically global — under the static
+`entityId % numRegions` partition every region independently captures the same single-chunk
+scenario's chunk into its own snapshot. Once step 3 stops re-syncing owned sections, a region
+other than the writer's would own the target section already and never see the write again.
+Fixed by having `applyBlockWrites` apply every write to **every** region's `blockSnapshots[ri]`,
+not just the writer's — simpler than standing up the full §2.8 cross-region deferred-message path
+for this case, and sufficient because block state doesn't need per-region isolation the way entity
+components do. Diagnosed via the `[LatticeV]` per-entity dumps (`-Dlattice.hashVerbose=true`),
+comparing vanilla vs. carved velocity sequences tick-by-tick until the point of divergence.
+
+### Honest finding: the integration gate no longer discriminates step 3 on its own
+
+Standing discipline (session 55): "a loaded/present check proves a fixture exists, not that the
+mechanism under test is load-bearing." Applied it here: swapped `adoptCapturedSection`'s
+`putIfAbsent` for a plain `put` (i.e., reverted step 3 while keeping fixes 1–3 above) and reran
+the plain gate and the `regions=2`/`dynamicSplitMerge` gate. **Both still passed.** This means the
+full `replayDiff` matrix, as currently constituted, no longer exercises the clobber-guard either
+way — a direct consequence of fixes 1–3 closing the loop: the only block mutation in any carved
+scenario is now fully `Commit`-native and keeps `Level` and every owned snapshot self-consistent
+at write time, so there is currently no live scenario where a stale re-sync could diverge from
+owned data. The clobber-guard itself is still directly unit-tested (`adoptCapturedSection_*` in
+`RegionBlockSnapshotOwnershipTest`, via reflection, independent of any server). Restored
+`putIfAbsent` (the correct production semantics) before committing. **Implication for future
+work:** the first thing that will make step 3 live-discriminating again at the integration level
+is a genuinely external `Level` mutation outside `Commit` — i.e., real progress on sub-track D
+(porting an actual vanilla mechanic) or a mod hook that isn't `Commit`-routed. Don't mistake "the
+full gate matrix is green" for "step 3 is exercised" without rechecking this when that day comes.
+
+### Gate results (full matrix, all PASS 30/30)
+
+| Command | Result |
+|---|---|
+| `./gradlew test` | 189 tests GREEN (187 + 2 re-added ownership tests) |
+| `./gradlew replayDiff` | PASS 30/30 — the gate that regressed in session 56 |
+| `./gradlew replayDiff -Dlattice.blockWriteCarved=true` | PASS 30/30 |
+| `./gradlew replayDiff -Dlattice.regions=2` | PASS 30/30 — new isolation gate added during diagnosis; FAILED before the cross-region propagation fix |
+| `./gradlew replayDiff -Dlattice.dynamicSplitMerge=true -Dlattice.regions=2` | PASS 30/30 — FAILED before the cross-region propagation fix |
+| `./gradlew replayDiff -Dlattice.dynamicSplitMerge=true -Dlattice.regions=2 -Dlattice.coordCores=2` | PASS 30/30 |
+| `./gradlew replayDiff -Dlattice.multiChunkScenario=true -Dlattice.spatialRegions=true` | PASS 30/30 |
+| `./gradlew replayDiff -Dlattice.multiChunkScenario=true -Dlattice.spatialRegions=true -Dlattice.regions=4 -Dlattice.schedCores=4` | PASS 30/30 |
+| `./gradlew replayDiff -Dlattice.mergeScenario=true -Dlattice.mergeCarved=true` | PASS 30/30 |
+| `./gradlew replayDiff -Dlattice.mergeScenario=true -Dlattice.mergeCarved=true -Dlattice.regions=4 -Dlattice.schedCores=4` | PASS 30/30 |
+| `./gradlew replayDiff -Dlattice.regions=4 -Dlattice.schedCores=4` | PASS 30/30 |
+| `./gradlew replayDiff -Dlattice.spatialRegions=true` | PASS 30/30 |
+| `./gradlew replayDiff -Dlattice.spatialRegions=true -Dlattice.regions=4 -Dlattice.schedCores=4` | PASS 30/30 |
+
+### Files changed
+
+- `work/server/net/minecraft/server/MinecraftServer.java` (commit `0a80725d` inside `work/server`)
+  → regenerated as `patches/server/0031-*.patch`.
+- `src/main/java/io/github/mainulf/lattice/LatticeServer.java` — `RUNS_ECS_PIPELINE`,
+  `BlockCopySystem` registration condition, `applyBlockWrites` cross-region propagation,
+  `BLOCK_WRITE_CARVED` javadoc corrected (stale y=64 coordinates → real y=-61).
+- `src/main/java/io/github/mainulf/lattice/RegionBlockSnapshot.java` — `adoptCapturedSection`
+  (step 3), re-applied.
+- `src/test/java/io/github/mainulf/lattice/RegionBlockSnapshotOwnershipTest.java` — two
+  discriminator tests re-added.
+
+---
+
 ## 2026-07-19 — Deep §2 cleanse, first attempt: block-storage step 3 rejected; scope decomposed
 
 **Context:** HANDOFF (session 55) named "Deep §2 cleanse: dissolve Level, real entity SoA columns

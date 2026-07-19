@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mainul Fahad <mfahad70@stuy.edu>
+Date: Sun, 19 Jul 2026 18:44:29 -0400
+Subject: [PATCH] =?UTF-8?q?fix:=20=C2=A72.1=20oracle=20tick-5=20ICE=20fixt?=
+ =?UTF-8?q?ure=20routes=20through=20Commit=20whenever=20RUNS=5FECS=5FPIPEL?=
+ =?UTF-8?q?INE?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Replace the BLOCK_WRITE_CARVED-specific OR chains and vanilla-only guard with
+LatticeServer.RUNS_ECS_PIPELINE: the raw level.setBlock fallback now fires only
+in a genuinely-vanilla process with no live Commit pipeline. Any carved-mode
+process routes the same write through BlockCopySystem/Commit instead, which
+keeps RegionBlockSnapshot's owned storage authoritative without depending on
+Level as a side channel.
+
+Co-Authored-By: Claude Sonnet 5 <noreply@anthropic.com>
+
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index bfb15de03b4a534cfcd550a7df6ecedb9723899f..0daa38914659a1cc502f54389ce4928005c66aee 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1023,11 +1023,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+                 // the prior pre-tickChildren call since tickChildren doesn't move entities
+                 // (PLAYER_LOADING: no FLAG_SIMULATION, so entityTickList.forEach is a no-op).
+                 // BombDamage reset to 0 here (in seedHealthOnce) before the TNT explodes below.
+-                if (io.github.mainulf.lattice.LatticeServer.MOVEMENT_CARVED
+-                        || io.github.mainulf.lattice.LatticeServer.AGE_CARVED
+-                        || io.github.mainulf.lattice.LatticeServer.PICKUP_CARVED
+-                        || io.github.mainulf.lattice.LatticeServer.HEALTH_CARVED
+-                        || io.github.mainulf.lattice.LatticeServer.BLOCK_WRITE_CARVED) {
++                if (io.github.mainulf.lattice.LatticeServer.RUNS_ECS_PIPELINE) {
+                     // Item-4: pass all loaded chunk keys so syncFromMC includes every chunk a
+                     // region owns in its snapshot, not just entity-occupied chunks.
+                     // latticeVisibleChunkKeys() is a Lattice patch accessor on ChunkMap that
+@@ -1051,22 +1047,22 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             });
+             // Apply ECS-computed values back to MC entities (positions, health, despawn signals).
+             // Also applies §2.1 block writes (applyBlockWrites inside applyToMC).
+-            if (io.github.mainulf.lattice.LatticeServer.MOVEMENT_CARVED
+-                    || io.github.mainulf.lattice.LatticeServer.AGE_CARVED
+-                    || io.github.mainulf.lattice.LatticeServer.PICKUP_CARVED
+-                    || io.github.mainulf.lattice.LatticeServer.HEALTH_CARVED
+-                    || io.github.mainulf.lattice.LatticeServer.BLOCK_WRITE_CARVED) {
++            if (io.github.mainulf.lattice.LatticeServer.RUNS_ECS_PIPELINE) {
+                 this.lattice.applyToMC(ow.getAllEntities());
+             }
+-            // §2.1 block-write vanilla guard: when BLOCK_WRITE_CARVED is OFF, perform the same
+-            // block mutation directly via level.setBlock so the hash matches the carved run.
+-            // The carved run: BlockCopySystem stages at tick 5, applyBlockWrites applies AFTER
+-            // tick 5 completes, syncFromMC at tick 6 captures the new block state into the
+-            // snapshot. The first movement tick where ice friction applies is tick 6.
+-            // Vanilla path must produce the same observable state: ICE at (8, groundY-1, sz)
+-            // first visible to movement at tick 6. We place it AFTER tick 5's tickNonPassenger
+-            // loop (here, after applyToMC), so movement at tick 6 sees ICE in both runs.
+-            if (!io.github.mainulf.lattice.LatticeServer.BLOCK_WRITE_CARVED
++            // §2.1 oracle tick-5 ICE fixture, vanilla-only fallback: a process with no live
++            // Commit pipeline (RUNS_ECS_PIPELINE false) has no BlockCopySystem to stage this
++            // write, so perform the identical mutation directly via level.setBlock so the hash
++            // matches the carved run. Any process WITH a Commit pipeline gets this write from
++            // BlockCopySystem instead (registered whenever RUNS_ECS_PIPELINE, not only under
++            // BLOCK_WRITE_CARVED — see that field's javadoc) via applyBlockWrites, which keeps
++            // the write visible to RegionBlockSnapshot's owned storage without a Level re-sync.
++            // Timing: BlockCopySystem stages at tick 5, applyBlockWrites applies AFTER tick 5
++            // completes, syncFromMC at tick 6 captures the new block state into the snapshot.
++            // The first movement tick where ice friction applies is tick 6. This fallback must
++            // match that observable timing: place it AFTER tick 5's tickNonPassenger loop (here,
++            // after applyToMC), so movement at tick 6 sees ICE in both runs.
++            if (!io.github.mainulf.lattice.LatticeServer.RUNS_ECS_PIPELINE
+                     && this.tickCount == 5) {
+                 net.minecraft.core.BlockPos spawnPos5 = this.worldData.overworldData().getRespawnData().pos();
+                 net.minecraft.world.level.ChunkPos spawnChunk5 = net.minecraft.world.level.ChunkPos.containing(spawnPos5);

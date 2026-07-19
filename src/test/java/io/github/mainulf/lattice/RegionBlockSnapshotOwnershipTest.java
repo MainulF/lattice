@@ -218,4 +218,56 @@ class RegionBlockSnapshotOwnershipTest {
         assertEquals(iceId, snapshot.blockStateId(0, -61, 8),
                 "applyBlockWrite at negative world-y must use the same section key as blockStateId");
     }
+
+    /**
+     * §2.1 step 3 discriminator: a section already owned (via {@code applyBlockWrite}) must NOT
+     * be clobbered by a subsequent {@code capture()} re-read of the same section from MC.
+     *
+     * <p>Before step 3, {@code capture()} called {@code sections.put(...)} unconditionally —
+     * a fresh MC read would silently overwrite an engine-owned write. This is exactly the bug
+     * class that made session 56's first attempt regress the plain replayDiff gate: a block
+     * mutated outside {@code Commit} (a raw {@code level.setBlock} call) relied on this
+     * unconditional overwrite to become visible to the engine's snapshot. Session 57 closes that
+     * gap at the source (the mutation now goes through {@code Commit} in every carved-mode
+     * process — see {@code LatticeServer.RUNS_ECS_PIPELINE}), so this invariant is now safe to
+     * enforce unconditionally here.
+     */
+    @Test
+    void adoptCapturedSection_doesNotClobberAlreadyOwnedSection() throws Exception {
+        int writtenId = stateId(Blocks.ICE.defaultBlockState());
+        RegionBlockSnapshot snapshot = new RegionBlockSnapshot();
+        snapshot.applyBlockWrite(4, 4, 4, writtenId);
+
+        // Simulate a capture() re-read of the same section returning a stale (different) state.
+        LevelChunkSection staleRead = sectionWith(4, 4, 4, Blocks.DIRT.defaultBlockState());
+        java.lang.reflect.Method adopt = RegionBlockSnapshot.class
+                .getDeclaredMethod("adoptCapturedSection", long.class, LevelChunkSection.class);
+        adopt.setAccessible(true);
+        long key = net.minecraft.core.SectionPos.asLong(0, 0, 0);
+        adopt.invoke(snapshot, key, staleRead);
+
+        assertEquals(writtenId, snapshot.blockStateId(4, 4, 4),
+                "an already-owned section must not be overwritten by a re-captured copy");
+    }
+
+    /**
+     * Companion to the clobber-guard test: a section NOT yet owned must still be adopted from
+     * a {@code capture()} read — {@code adoptCapturedSection} only protects already-owned data,
+     * it must not become a no-op for genuinely new sections.
+     */
+    @Test
+    void adoptCapturedSection_stillAdoptsNotYetOwnedSection() throws Exception {
+        RegionBlockSnapshot snapshot = new RegionBlockSnapshot();
+        int oakLogId = stateId(Blocks.OAK_LOG.defaultBlockState());
+        LevelChunkSection freshRead = sectionWith(4, 4, 4, Blocks.OAK_LOG.defaultBlockState());
+
+        java.lang.reflect.Method adopt = RegionBlockSnapshot.class
+                .getDeclaredMethod("adoptCapturedSection", long.class, LevelChunkSection.class);
+        adopt.setAccessible(true);
+        long key = net.minecraft.core.SectionPos.asLong(0, 0, 0);
+        adopt.invoke(snapshot, key, freshRead);
+
+        assertEquals(oakLogId, snapshot.blockStateId(4, 4, 4),
+                "a not-yet-owned section must be adopted from the captured read");
+    }
 }

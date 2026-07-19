@@ -77,29 +77,44 @@ public final class LatticeServer implements AutoCloseable {
         System.getProperty("lattice.spatialRegions") != null;
 
     /**
-     * Set via {@code -Dlattice.blockWriteCarved} to enable the {@link BlockCopySystem} carve
-     * (§2.1 block-write replayDiff gate — Option B). When active, {@link BlockCopySystem} is
-     * registered on every region's scheduler; it reads a marker block's opaque state ID from the
-     * frozen block snapshot at trigger tick 5 and stages a {@link Commit#setBlock} write to the
-     * configured target position, exercising the full Commit.setBlock → applyBlockWrites →
-     * Level.setBlock round-trip against vanilla.
+     * Set via {@code -Dlattice.blockWriteCarved} to explicitly exercise the {@link BlockCopySystem}
+     * feature under test (§2.1 block-write replayDiff gate — Option B): the full
+     * {@code Commit.setBlock} → {@code applyBlockWrites} → {@code Level.setBlock} round-trip
+     * against vanilla, with the copied state ID read from the frozen block snapshot.
+     *
+     * <p>{@link BlockCopySystem} itself is registered whenever {@link #RUNS_ECS_PIPELINE} is
+     * true, not only when this flag is set — see that field's javadoc for why: in every other
+     * gate this same system also stands in for the oracle scenario's tick-5 ICE fixture, so the
+     * MC-patch raw fallback doesn't have to run in a process that already has a live
+     * {@code Commit} pipeline.
      *
      * <p>The source/target positions are hard-coded to the oracle scenario layout: source at
-     * (0, 64, 0) (the marker ICE block placed by the scenario patch) and target at (8, 64, 0)
-     * (entity-0's standing position — GRASS → ICE). After tick 5 entity 0 slides at ice
+     * (0, -61, 8) (the marker ICE block placed by the scenario patch) and target at (8, -61, 8)
+     * (item-6's standing position — GRASS → ICE). After tick 5 item 6 slides at ice
      * friction in both runs so the hash matches vanilla.
-     *
-     * <p>MC-side wiring still needed for replayDiff (work/server half):
-     * <ol>
-     *   <li>Scenario patch: place a marker ICE block at x=0,y=64,z=0 in the oracle world.</li>
-     *   <li>Vanilla tick-5 guard: call {@code level.setBlock(8,64,0, Blocks.ICE)} at tick 5 in
-     *       the vanilla code path (so the vanilla hash also sees ICE at that position).</li>
-     *   <li>Pass {@code -Dlattice.blockWriteCarved} through {@code parallelArgs} in
-     *       {@code build.gradle.kts} (same as {@code lattice.spatialRegions}).</li>
-     * </ol>
      */
     public static final boolean BLOCK_WRITE_CARVED =
         System.getProperty("lattice.blockWriteCarved") != null;
+
+    /**
+     * True when this process runs the ECS/{@code Commit} pipeline at all — i.e.
+     * {@code syncFromMC}/{@code applyToMC} actually execute in {@code MinecraftServer.tick()}.
+     * Any of {@link #MOVEMENT_CARVED}, {@link #AGE_CARVED}, {@link #PICKUP_CARVED},
+     * {@link #HEALTH_CARVED}, {@link #BLOCK_WRITE_CARVED} being set makes this true.
+     *
+     * <p>Extracted so MC-patch code (which cannot see the individual flags without hand-copying
+     * the OR chain) and {@link BlockCopySystem} registration share one invariant: the oracle
+     * scenario's tick-5 ICE fixture uses the raw {@code level.setBlock} fallback <em>iff this is
+     * false</em> (a genuinely-vanilla process with no {@code Commit} pipeline to route through);
+     * otherwise it goes through {@link BlockCopySystem}/{@code Commit}, which keeps the write
+     * visible to {@link RegionBlockSnapshot}'s owned storage without a re-sync from {@code Level}.
+     *
+     * <p>{@link #FIRE_CARVED} and {@link #MERGE_CARVED} are deliberately excluded: in every gate
+     * in the current matrix neither is ever set without at least one of the flags above also
+     * being set, so they add nothing here. If that ever changes, revisit.
+     */
+    public static final boolean RUNS_ECS_PIPELINE =
+        MOVEMENT_CARVED || AGE_CARVED || PICKUP_CARVED || HEALTH_CARVED || BLOCK_WRITE_CARVED;
 
     /**
      * Set via {@code -Dlattice.mergeCarved} to suppress vanilla
@@ -285,7 +300,7 @@ public final class LatticeServer implements AutoCloseable {
                     HealthSystem.ACCESS, Phase.INPUT, 0);
             }
         }
-        if (BLOCK_WRITE_CARVED) {
+        if (RUNS_ECS_PIPELINE) {
             // Oracle scenario layout:
             //   src = (0, -61, 8) — marker ICE block placed by latticeInitScenario at
             //                       (spawnChunkOriginX + 0, groundY-1, spawnChunkOriginZ + 8).
@@ -294,7 +309,15 @@ public final class LatticeServer implements AutoCloseable {
             //   tgt = (8, -61, 8) — item 6's standing block (initially GRASS, → ICE after tick 5).
             //                       After tick 5 item 6 slides at ice friction in both runs.
             // Both positions are in chunk 0 (x=0..15, z=0..15) — chunk 1 is never loaded.
-            // Trigger tick 5 — matches the vanilla tick-5 guard in MinecraftServer.java.
+            // Trigger tick 5 — matches the vanilla-only fallback guard in MinecraftServer.java
+            // (which now fires only when RUNS_ECS_PIPELINE is false — see that field's javadoc).
+            //
+            // Registered whenever RUNS_ECS_PIPELINE, not only when BLOCK_WRITE_CARVED: every
+            // carved-mode process needs this write to go through Commit so RegionBlockSnapshot
+            // ownership (§2.1 step 3) doesn't depend on re-syncing from Level. BLOCK_WRITE_CARVED
+            // still exists as the flag that makes this the explicit feature under test; when it's
+            // off, this same system quietly does the identical job the raw MC-patch fallback used
+            // to do, just Commit-native instead of a direct Level.setBlock.
             //
             // Registered on schedulers[0] ONLY. BlockCopySystem has ACCESS=OPAQUE and no entity
             // types, so the scheduler runs it exactly once per tick (serial, not per-entity).
@@ -311,8 +334,8 @@ public final class LatticeServer implements AutoCloseable {
             schedulers[0].register("block-copy", new BlockCopySystem(src, tgt, 5L),
                 BlockCopySystem.ACCESS, Phase.MOVEMENT, 10);
             // Wire the block snapshot to schedulers[0] if MOVEMENT_CARVED hasn't done it already.
-            // MOVEMENT_CARVED wires all N schedulers in its own block above; when only
-            // BLOCK_WRITE_CARVED is set, schedulers[0] has no snapshot yet.
+            // MOVEMENT_CARVED wires all N schedulers in its own block above; when it's off but
+            // some other carve made RUNS_ECS_PIPELINE true, schedulers[0] has no snapshot yet.
             if (!MOVEMENT_CARVED) {
                 schedulers[0].setBlockSource(blockSnapshots[0]);
             }
@@ -603,10 +626,21 @@ public final class LatticeServer implements AutoCloseable {
      * <ol>
      *   <li><b>MC Level</b> — keeps vanilla's world state consistent with what the engine wrote,
      *       so the replayDiff comparison baseline is correct.</li>
-     *   <li><b>Engine-owned storage</b> ({@link RegionBlockSnapshot#applyBlockWrite}) — makes the
-     *       engine's own block view authoritative for the written position, so future ticks read
-     *       from engine-owned storage without an MC round-trip (§2.1 deep cleanse step 2).</li>
+     *   <li><b>Every region's owned storage</b> ({@link RegionBlockSnapshot#applyBlockWrite}) —
+     *       makes the engine's own block view authoritative for the written position, so future
+     *       ticks read from engine-owned storage without an MC round-trip (§2.1 deep cleanse
+     *       step 2).</li>
      * </ol>
+     *
+     * <p><b>Why every region, not just the writing region's:</b> block state is logically global
+     * — more than one region can independently capture the same chunk into its own
+     * {@code RegionBlockSnapshot} (e.g. the static {@code entityId % numRegions} partition puts
+     * every region's entities in the same single-chunk oracle scenario, so every region captures
+     * chunk 0 on its own). Once step 3 stops re-syncing already-owned sections from {@code Level},
+     * a region that captured the target section before this write would never see the mutation
+     * again if only the staging region's snapshot were updated — it has no other path back to
+     * the truth. Applying to all regions keeps the engine's view globally consistent without
+     * requiring the full cross-region deferred-message path (§2.8) for this simpler case.
      *
      * <p>No-op when no level is available or no writes were staged.
      */
@@ -620,8 +654,10 @@ public final class LatticeServer implements AutoCloseable {
                     new net.minecraft.core.BlockPos(p.x(), p.y(), p.z()),
                     net.minecraft.world.level.block.Block.stateById(w.blockStateId()),
                     net.minecraft.world.level.block.Block.UPDATE_ALL);
-                // 2. Apply to engine-owned snapshot (§2.1 step 2 — owned storage).
-                blockSnapshots[i].applyBlockWrite(p.x(), p.y(), p.z(), w.blockStateId());
+                // 2. Apply to every region's owned snapshot (§2.1 step 2 — owned storage).
+                for (int ri = 0; ri < numRegions; ri++) {
+                    blockSnapshots[ri].applyBlockWrite(p.x(), p.y(), p.z(), w.blockStateId());
+                }
             }
         }
     }

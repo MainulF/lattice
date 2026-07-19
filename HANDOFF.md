@@ -1,23 +1,64 @@
-# HANDOFF — session 56 (2026-07-19)
+# HANDOFF — session 57 (2026-07-19)
 
-**State: GREEN, no new mechanism shipped.** 187 tests, baseline replayDiff gates unchanged and
-PASS 30/30. Branch `feat/block-writes-spatial-regions`. Picked up session 55's stated next step
-("deep §2 cleanse") and spent the session on a single, properly-4b.0'd attempt at one concrete
-increment of it. The attempt was **rejected by the gate matrix before commit** (working as
-intended) and reverted; the real output of the session is a decomposition of the previously
-undifferentiated "10–20 sessions" estimate into named sub-tracks, plus a concrete reason why the
-most obvious next step (block-storage "step 3") is not actually next. Full writeup: DECISIONS.md,
-2026-07-19. See "Deep §2 cleanse — decomposed" below for the sub-track table and next-session
-recommendation.
+**State: COMMITTED and GREEN.** 189 tests, full 13-gate replayDiff matrix PASS 30/30 (the
+session-55 eleven plus two new isolation gates added during this session's diagnosis). Branch
+`feat/block-writes-spatial-regions`. Landed §2.1 step 3 (`RegionBlockSnapshot` stops re-syncing
+already-owned block sections from `Level`) — the exact increment session 56 attempted and reverted
+the same day. Session 56's own framing of the blocker turned out to be wrong on two counts (see
+DECISIONS.md, 2026-07-19 session-57 entry, for the full writeup):
 
-## Previous session (55, 2026-07-12) — for context, unchanged this session
+- Sub-track D's generic mechanism (§2.5 region-owned update queue) already existed from
+  historical "Phase 6" work, well before session 55 — "NOT STARTED" was inaccurate. What's
+  missing is real vanilla mechanics ported onto it, which is narrower and separate from what
+  actually blocked step 3.
+- The actual blocker was a hand-written oracle-scenario fixture (patch `0021`'s tick-5 vanilla
+  guard), not a vanilla mechanic — fixed by routing it through `Commit` in every carved-mode
+  process (`LatticeServer.RUNS_ECS_PIPELINE`) instead of a raw `level.setBlock` fallback.
+
+A second, independent gap was found mid-verification (cross-region block-write propagation —
+`applyBlockWrites` only updated the writing region's own snapshot) and fixed in the same session.
+An honest post-fix check found the full gate matrix no longer discriminates step 3's clobber-guard
+on its own (put vs `putIfAbsent` both now pass) — documented rather than hidden; see DECISIONS.md.
+
+## Previous session (56, 2026-07-19) — superseded, kept for context
+
+**State at the time: GREEN, no new mechanism shipped** — session 56's attempt at this same
+increment was rejected by the gate matrix and reverted; its own diagnosis of *why* (blamed on
+missing sub-track D) was itself corrected this session. Kept below for the historical narrative,
+not as current guidance — see the sub-track table further down for the corrected state.
+
+## Session 55 (2026-07-12) — for context, unchanged since
 
 **State: COMMITTED and GREEN.** 187 tests, all eleven replayDiff gates PASS 30/30.
 Continued autonomously from session 54's stated next step ("fuller split/merge policy + multi-chunk
 oracle") under the user's standing instruction to work until the entire project is done, checking
 in at natural milestones. Both halves of that roadmap item are now closed.
 
-## What landed
+## What landed (session 57)
+
+### §2.1 step 3 — RegionBlockSnapshot stops re-syncing owned sections from Level
+
+Full writeup: DECISIONS.md, 2026-07-19 (session-57 entry, top of file). Summary:
+
+- `LatticeServer.RUNS_ECS_PIPELINE` — new predicate (`MOVEMENT_CARVED | AGE_CARVED |
+  PICKUP_CARVED | HEALTH_CARVED | BLOCK_WRITE_CARVED`), single source of truth for "does this
+  process have a live `Commit` pipeline." Replaces three independently hand-copied OR chains.
+- `BlockCopySystem` now registers whenever `RUNS_ECS_PIPELINE`, not only `BLOCK_WRITE_CARVED` —
+  every carved-mode process routes the oracle's tick-5 ICE fixture through `Commit`, never the
+  raw MC-patch fallback (which now fires only in a genuinely-vanilla process with no `Commit`
+  pipeline at all — patch `0021`'s guard narrowed accordingly, regenerated as new patch `0031`).
+- `applyBlockWrites` now applies every staged write to **every** region's `blockSnapshots[]`, not
+  only the writing region's — found mid-verification via the `regions=2` isolation gate (see
+  "Critical invariants" below).
+- `RegionBlockSnapshot.adoptCapturedSection` (`sections.putIfAbsent`) — session 56's step 3,
+  re-applied unchanged; this time the full gate matrix holds.
+- **Honest caveat, not swept under the rug:** the full `replayDiff` matrix no longer
+  discriminates the clobber-guard on its own (verified: swapping `putIfAbsent`→`put` still passes
+  every gate) — a direct consequence of every carved-mode block mutation now being fully
+  `Commit`-native. The clobber-guard is still directly unit-tested. See DECISIONS.md for what
+  would make this live-discriminating again.
+
+## What landed (session 55, 2026-07-12)
 
 ### Increment (a): Multi-chunk oracle — lift the single-loaded-chunk constraint
 
@@ -63,7 +104,25 @@ Full writeup: DECISIONS.md, 2026-07-12 second entry. Summary:
   (10 new tests) since `DYNAMIC_SPLIT_MERGE` itself is a class-load-time flag that can't be
   toggled per-test.
 
-## Gate results (full matrix — all PASS 30/30)
+## Gate results, session 57 (full matrix — all PASS 30/30)
+
+| Command | Result |
+|---|---|
+| `./gradlew test` | 189 tests GREEN (187 + 2 re-added `RegionBlockSnapshotOwnershipTest` cases) |
+| `./gradlew replayDiff` | PASS 30/30 — the gate session 56 regressed |
+| `./gradlew replayDiff -Dlattice.blockWriteCarved=true` | PASS 30/30 |
+| `./gradlew replayDiff -Dlattice.regions=2` | PASS 30/30 — new isolation gate; FAILED before the cross-region propagation fix (see DECISIONS.md) |
+| `./gradlew replayDiff -Dlattice.dynamicSplitMerge=true -Dlattice.regions=2` | PASS 30/30 — FAILED before the cross-region propagation fix |
+| `./gradlew replayDiff -Dlattice.dynamicSplitMerge=true -Dlattice.regions=2 -Dlattice.coordCores=2` | PASS 30/30 |
+| `./gradlew replayDiff -Dlattice.multiChunkScenario=true -Dlattice.spatialRegions=true` | PASS 30/30 |
+| `./gradlew replayDiff -Dlattice.multiChunkScenario=true -Dlattice.spatialRegions=true -Dlattice.regions=4 -Dlattice.schedCores=4` | PASS 30/30 |
+| `./gradlew replayDiff -Dlattice.mergeScenario=true -Dlattice.mergeCarved=true` | PASS 30/30 |
+| `./gradlew replayDiff -Dlattice.mergeScenario=true -Dlattice.mergeCarved=true -Dlattice.regions=4 -Dlattice.schedCores=4` | PASS 30/30 |
+| `./gradlew replayDiff -Dlattice.regions=4 -Dlattice.schedCores=4` | PASS 30/30 |
+| `./gradlew replayDiff -Dlattice.spatialRegions=true` | PASS 30/30 |
+| `./gradlew replayDiff -Dlattice.spatialRegions=true -Dlattice.regions=4 -Dlattice.schedCores=4` | PASS 30/30 |
+
+## Gate results, session 55 (2026-07-12; historical, superseded test count above)
 
 | Command | Result |
 |---|---|
@@ -82,8 +141,25 @@ Full writeup: DECISIONS.md, 2026-07-12 second entry. Summary:
 
 ## Critical invariants (do not break)
 
-Carried forward from session 54 (all still hold) **plus new ones from this session:**
+Carried forward from session 55 (all still hold) **plus new ones from session 57:**
 
+- **`LatticeServer.RUNS_ECS_PIPELINE` is the single source of truth for "does this process run
+  the `Commit` pipeline."** Don't hand-copy the `MOVEMENT_CARVED || AGE_CARVED || ...` OR chain
+  again anywhere (MC patch or engine) — use the field. Anything that needs "is a `Commit`
+  pipeline live" should check this, not a subset of the individual carve flags.
+- **A `Commit.setBlock` write must be applied to every region's `blockSnapshots[]`, not just the
+  staging region's.** `applyBlockWrites` does this now. Block state is logically global — more
+  than one region can independently capture the same chunk (e.g. the static `entityId %
+  numRegions` partition puts every region's entities in the same single-chunk oracle scenario).
+  Reverting to "only the writer's snapshot" will silently break any gate with `numRegions > 1`
+  once that region already owns the target section.
+- **The full `replayDiff` matrix currently does NOT discriminate
+  `RegionBlockSnapshot.adoptCapturedSection`'s clobber-guard (`putIfAbsent` vs `put`) on its own**
+  — verified directly (swap test, both pass). This is expected, not a bug: every carved-mode block
+  mutation is now fully `Commit`-native, so `Level` and every owned snapshot stay self-consistent
+  at write time regardless of the re-sync policy. The clobber-guard is still unit-tested directly.
+  Don't add a new "prove step 3 is load-bearing" scenario without a genuinely non-`Commit` `Level`
+  mutation to discriminate against (see DECISIONS.md, session 57, for what would qualify).
 - **Oracle items must stay within a chunk actually loaded to `FullChunkStatus.FULL`** — chunk 0 by
   default, plus chunk (0,1) under `-Dlattice.multiChunkScenario`. Verify FULL via
   `latticeVisibleChunkKeys()`; a ticket alone (especially a wider radius) does not guarantee it.
@@ -126,34 +202,36 @@ Carried forward from session 54 (all still hold) **plus new ones from this sessi
 - **`MergeSystem` honest-scope gaps** (unchanged from session 54): no `ItemEntity.target`
   modeling; "other" scanned in entity-id order not vanilla's spatial-index order.
 - **B2 — GameRules freeze:** deferred until `HealthSystem` needs `MOB_GRIEFING`. 1 session.
-- **Deep §2 cleanse — now decomposed (session 56), see DECISIONS.md 2026-07-19 for full detail:**
-  - **A — block storage ownership (§2.1):** steps 1–2 DONE; step 3 (stop re-syncing owned
-    sections from `Level`) is **BLOCKED, not next-in-line** — session 56 tried it, the gate matrix
-    caught that the base oracle relies on a scripted vanilla-side (non-`Commit`) block mutation
-    staying visible via `capture()`'s re-sync. Step 3 is downstream of sub-track D, not parallel to it.
+- **Deep §2 cleanse — sub-track table, see DECISIONS.md 2026-07-19 (session-57 entry) for full
+  detail:**
+  - **A — block storage ownership (§2.1): DONE.** Steps 1–3 all landed session 57 — engine-owned
+    block storage no longer re-syncs already-owned sections from `Level`. Honest caveat: the
+    integration gate matrix no longer discriminates the clobber-guard on its own (see "Critical
+    invariants" above) — it's unit-tested directly instead.
   - **B — entity component ownership (§2.3):** effectively DONE for every currently-carved
     component (seed-once authority flip). Remaining gap is breadth, not architecture.
   - **C — entity lifecycle ownership:** NOT STARTED. MC's entity list is still authoritative for
     spawn/despawn; no fail-first test written yet.
-  - **D — scheduled-tick / block-update queue cleanse (§2.5):** NOT STARTED. **Load-bearing
-    prerequisite for A step 3** — until vanilla's block-mutating mechanics (explosions, growth,
-    fluids, fire, redstone, pistons) are ported to `Commit`-based systems, `Level` must stay
-    ground truth for the blocks they touch.
+  - **D — scheduled-tick / block-update queue cleanse (§2.5):** generic mechanism (region-owned
+    queue, phase-drained via `BLOCK_FX`, position-deterministic firing, partition hook) already
+    built and proven in "Phase 6" (`3b2ef1e`/`bd9c44a`/`928d1fb`, well before session 55). What's
+    missing is real vanilla block-mutators (explosions, growth, fluids, fire, redstone, pistons)
+    ported onto that existing machinery — this is genuinely open, multi-session work; nothing
+    currently depends on it being done next (A no longer does, now that it's closed).
   - **E — lighting (§2.4), event bus (§2.8):** NOT STARTED. Registries (§2.7) already closed.
 
 ## Next steps
 
-1. **Deep §2 cleanse, sub-track C or D** (pick one; both are genuine engine mechanism work with a
-   plausible fail-first oracle — write that test first, per the 4b.0 method, before choosing
-   between them or starting the mechanism). **Not** sub-track A step 3 — session 56 showed that's
-   blocked on D. Hard: still 10–20 sessions in aggregate across C+D+E, now with a real internal
-   ordering instead of one undifferentiated blob.
+1. **Deep §2 cleanse, sub-track C or D** — both genuine, open, multi-session engine work with no
+   remaining dependency ordering between them (session 57 closed the one dependency that existed:
+   A no longer blocks on D). Write the 4b.0 fail-first oracle test first, before choosing between
+   them or starting the mechanism.
 2. **Mod loader** — discovery, classloading, packaging. Meaningful only after Layer 2 exists.
 3. (Unscheduled, no estimate) Unify `regionForChunk` with live split/merge topology, if ever
    needed — not currently blocking anything.
 
 ## Remaining effort estimate
 
-Deep cleanse: 10–20 · mod loader: 5–10.
-**~15–30 sessions to "done."** ("Fuller split/merge policy + multi-chunk oracle" — both increments
-(a) and (b) — is now fully closed.)
+Deep cleanse (C + D + E): 8–15 · mod loader: 5–10.
+**~13–25 sessions to "done."** (Sub-track A — block storage ownership — is now fully closed,
+session 57; narrowed from the prior 10–20-session undifferentiated estimate.)
