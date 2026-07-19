@@ -1,10 +1,21 @@
-# HANDOFF — session 55 (2026-07-12)
+# HANDOFF — session 56 (2026-07-19)
+
+**State: GREEN, no new mechanism shipped.** 187 tests, baseline replayDiff gates unchanged and
+PASS 30/30. Branch `feat/block-writes-spatial-regions`. Picked up session 55's stated next step
+("deep §2 cleanse") and spent the session on a single, properly-4b.0'd attempt at one concrete
+increment of it. The attempt was **rejected by the gate matrix before commit** (working as
+intended) and reverted; the real output of the session is a decomposition of the previously
+undifferentiated "10–20 sessions" estimate into named sub-tracks, plus a concrete reason why the
+most obvious next step (block-storage "step 3") is not actually next. Full writeup: DECISIONS.md,
+2026-07-19. See "Deep §2 cleanse — decomposed" below for the sub-track table and next-session
+recommendation.
+
+## Previous session (55, 2026-07-12) — for context, unchanged this session
 
 **State: COMMITTED and GREEN.** 187 tests, all eleven replayDiff gates PASS 30/30.
-Branch `feat/block-writes-spatial-regions`. Continued autonomously from session 54's stated next
-step ("fuller split/merge policy + multi-chunk oracle") under the user's standing instruction to
-work until the entire project is done, checking in at natural milestones. Both halves of that
-roadmap item are now closed.
+Continued autonomously from session 54's stated next step ("fuller split/merge policy + multi-chunk
+oracle") under the user's standing instruction to work until the entire project is done, checking
+in at natural milestones. Both halves of that roadmap item are now closed.
 
 ## What landed
 
@@ -106,21 +117,37 @@ Carried forward from session 54 (all still hold) **plus new ones from this sessi
 
 ## Remaining scope (honest)
 
-- **Unify `regionForChunk` with live split/merge topology** — real future work identified this
-  session (not attempted): chunk ownership and dynamic policy currently have separate,
-  uncoordinated authority over region assignment. No effort estimate yet; likely a multi-session
-  redesign of how chunk-to-region ownership is computed once regions can dynamically split/merge.
+- **Unify `regionForChunk` with live split/merge topology** — real future work identified session
+  55 (not attempted): chunk ownership and dynamic policy currently have separate, uncoordinated
+  authority over region assignment. No effort estimate yet; likely a multi-session redesign of how
+  chunk-to-region ownership is computed once regions can dynamically split/merge.
 - **Density split/merge honest-scope gap:** trigger is density-driven; split partition is still
   `entityId % 2` (no store/position access in `SplitMergePolicy.decide`).
 - **`MergeSystem` honest-scope gaps** (unchanged from session 54): no `ItemEntity.target`
   modeling; "other" scanned in entity-id order not vanilla's spatial-index order.
 - **B2 — GameRules freeze:** deferred until `HealthSystem` needs `MOB_GRIEFING`. 1 session.
-- **Deep §2 cleanse:** dissolve `Level`, real entity SoA columns from MC, `PalettedContainer` per
-  region fully owned. Hard: 10–20 sessions.
+- **Deep §2 cleanse — now decomposed (session 56), see DECISIONS.md 2026-07-19 for full detail:**
+  - **A — block storage ownership (§2.1):** steps 1–2 DONE; step 3 (stop re-syncing owned
+    sections from `Level`) is **BLOCKED, not next-in-line** — session 56 tried it, the gate matrix
+    caught that the base oracle relies on a scripted vanilla-side (non-`Commit`) block mutation
+    staying visible via `capture()`'s re-sync. Step 3 is downstream of sub-track D, not parallel to it.
+  - **B — entity component ownership (§2.3):** effectively DONE for every currently-carved
+    component (seed-once authority flip). Remaining gap is breadth, not architecture.
+  - **C — entity lifecycle ownership:** NOT STARTED. MC's entity list is still authoritative for
+    spawn/despawn; no fail-first test written yet.
+  - **D — scheduled-tick / block-update queue cleanse (§2.5):** NOT STARTED. **Load-bearing
+    prerequisite for A step 3** — until vanilla's block-mutating mechanics (explosions, growth,
+    fluids, fire, redstone, pistons) are ported to `Commit`-based systems, `Level` must stay
+    ground truth for the blocks they touch.
+  - **E — lighting (§2.4), event bus (§2.8):** NOT STARTED. Registries (§2.7) already closed.
 
 ## Next steps
 
-1. **Deep §2 cleanse** — Level dissolution, real SoA columns. Hard: 10–20 sessions.
+1. **Deep §2 cleanse, sub-track C or D** (pick one; both are genuine engine mechanism work with a
+   plausible fail-first oracle — write that test first, per the 4b.0 method, before choosing
+   between them or starting the mechanism). **Not** sub-track A step 3 — session 56 showed that's
+   blocked on D. Hard: still 10–20 sessions in aggregate across C+D+E, now with a real internal
+   ordering instead of one undifferentiated blob.
 2. **Mod loader** — discovery, classloading, packaging. Meaningful only after Layer 2 exists.
 3. (Unscheduled, no estimate) Unify `regionForChunk` with live split/merge topology, if ever
    needed — not currently blocking anything.

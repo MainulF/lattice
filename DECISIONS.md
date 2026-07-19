@@ -4,6 +4,101 @@ Lightweight ADR log. Append a dated entry for every pinned choice.
 
 ---
 
+## 2026-07-19 — Deep §2 cleanse, first attempt: block-storage step 3 rejected; scope decomposed
+
+**Context:** HANDOFF (session 55) named "Deep §2 cleanse: dissolve Level, real entity SoA columns
+from MC, PalettedContainer per region fully owned" as the next item, estimated 10–20 sessions with
+no further breakdown. This session's goal was to make one concrete, gated increment of it, following
+the same 4b.0 discipline as every prior increment.
+
+### What was tried: §2.1 "step 3" — stop re-syncing already-owned block sections from Level
+
+Step 2 (session ~49) made `RegionBlockSnapshot.beginTick()` preserve owned block data instead of
+wiping it, but `capture()` — still called every tick for entity-occupied (or, under
+`SPATIAL_REGIONS`, all owned) chunks — unconditionally overwrites every non-air section with a
+fresh copy from the live `Level`, including sections the engine already owns. The existing code
+comment justified this as "safe... idempotent" because `applyBlockWrites` mirrors every engine
+write to `Level` before the next capture. The natural next step looked like: make `capture()` skip
+sections already present in owned storage (`adoptCapturedSection`, `sections.putIfAbsent`), so the
+engine becomes authoritative for a section once captured or written — directly closing the
+"PalettedContainer per region fully owned" bullet.
+
+Wrote the fail-first oracle test pair first (per 4b.0): `adoptCapturedSection_doesNotClobberAlready
+OwnedSection` (seed ICE into an owned section, hand `adoptCapturedSection` a freshly-read GRASS
+section for the same key, assert the owned ICE survives) and its companion proving a *not-yet-owned*
+section is still adopted normally. Both compiled only after adding the method — correct 4b.0 failure
+mode — and passed once implemented. `./gradlew test` was green (189 = 187 + 2 new).
+
+**`./gradlew replayDiff` (plain gate) then FAILED** — hash sequences diverged starting tick 6, not
+in the block-write scenario's own entity (the ICE/GRASS swap at the BlockCopySystem target), but in
+entities 2–5's velocity (friction-driven decay), which stand on the same 5-column ICE strip used as
+the base 10-item oracle's friction discriminator (DECISIONS.md, 2026-07-12 addendum).
+
+**Root cause, confirmed by instrumentation (temporary debug prints in `capture()` and
+`applyBlockWrite`, removed before commit):** the oracle's block-write discriminator is driven by a
+**scripted, vanilla-side, non-`Commit` block mutation** — the "vanilla tick-5 guard" (`level.
+setBlock(...)` called directly in the MC patch, unconditionally, *not* gated by
+`BLOCK_WRITE_CARVED`) that both the plain vanilla run and the plain carved run rely on to place ICE
+at tick 5. With `BLOCK_WRITE_CARVED` off (the plain gate's condition), `BlockCopySystem` never runs
+and `applyBlockWrite` is never called — the *only* path by which the engine's owned snapshot can
+learn about the tick-5 ICE placement is `capture()` re-reading it fresh from `Level` on tick 6.
+Skipping re-adoption of an already-owned section made the engine's snapshot permanently blind to
+this vanilla-side mutation, so friction for the entities standing on that strip silently went stale
+— exactly the class of bug the project's "diff under a deliberate input swap" discipline exists to
+catch, this time caught by the full gate matrix before commit rather than by a targeted swap test.
+
+**Decision: reverted the change** (`git checkout --` on all three touched files) rather than special-
+case it. The instinct to special-case ("only skip re-adoption for sections nothing vanilla-side ever
+touches") does not have a principled boundary today: nothing in the current engine enumerates or
+declares *which* block-mutating mechanics are vanilla-owned vs. Commit-owned, so there is no
+correct rule to encode short of tracking per-position write provenance — which is real, larger work
+(see decomposition below), not a one-line fix.
+
+### Why this matters more than a failed attempt: it re-derives the actual dependency order
+
+The finding sharpens, rather than just re-confirms, the "10–20 session" estimate: **block-storage
+step 3 is not an independent engine task that can be done in isolation — it is *downstream* of
+porting vanilla's block-mutating mechanics (explosions, growth, fluids, fire spread, redstone,
+pistons — §2.5's scope) to `Commit`-based systems.** Until a mechanic is ported, `Level` must stay
+the ground truth for the blocks it touches, which means `capture()` must keep re-reading. The
+existing bedrock-prefill workaround for TNT (item 2, session 49) *hid* this dependency by removing
+the one obvious offender from the base scenario; the tick-5 scripted guard was a second one that
+survived. There are certainly more (any future scenario with real fluid flow, growth, or redstone
+would hit the same wall). Concretely: **step 3 is not next-in-line; the §2.5 scheduled-tick/
+block-update cleanse (or narrower per-mechanic ports) has to happen first**, and step 3 becomes a
+trailing cleanup once few-enough vanilla mechanics still touch blocks directly.
+
+### Deep §2 cleanse — decomposed (supersedes the undifferentiated "10–20 sessions" estimate)
+
+| Sub-track | State | Notes |
+|---|---|---|
+| **A — Block storage ownership (§2.1)** | Step 1 (ownership-based capture) and step 2 (`beginTick` persistence) DONE. Step 3 (stop re-syncing owned sections) BLOCKED — see above; not next-in-line. | Re-attempt only after enough of Sub-track D exists that few/no vanilla mechanics still mutate blocks outside `Commit` in the scenarios being gated. |
+| **B — Entity component ownership (§2.3)** | Effectively DONE for every currently-carved component. | `Position`/`Velocity`/`Age`/`PickupDelay`/`FireTicks`/`ItemHealth`/merge-state all use the seed-once authority-flip pattern (`seedXOnce` + `has()` guard) — the engine, not MC, owns them post-seed. Remaining gap is breadth (more components as more reference mods are written), not architecture. |
+| **C — Entity lifecycle ownership** | NOT STARTED. | MC's real entity list (`ServerLevel.getAllEntities()`, spawn/despawn) is still authoritative; Lattice mirrors specific components onto existing MC `Entity` objects but does not own spawn/despawn itself. True engine-owned entities would flip this (MC projects from ECS state, not the reverse) — untouched so far, no fail-first test exists yet. |
+| **D — Scheduled-tick / block-update queue cleanse (§2.5)** | NOT STARTED. **Load-bearing prerequisite for A step 3**, not independent parallel work. | Design doc's own "honest limit" (§2.5) already flags the redstone fixpoint as unavoidably serial within one network; the achievable engine-mechanism part is the queue/phase plumbing (region-owned scheduled-tick queues, position-deterministic firing order) independent of that limit. |
+| **E — Lighting (§2.4), event bus (§2.8)** | NOT STARTED. | Registries (§2.7) already effectively closed (immutable post-bootstrap, enforced by construction). |
+
+**Recommendation for the next session:** pick one of B-lifecycle (Sub-track C) or the scheduled-tick
+queue mechanism (Sub-track D) as the next concrete increment — both are genuine engine mechanism
+work with a plausible fail-first oracle, unlike A-step-3 which this session showed is not actually
+next. Left as an open choice rather than picked here since neither has a discriminating test written
+yet (the 4b.0 method says write that first, not the mechanism).
+
+### Gate (unchanged — confirms the revert restored the known-good baseline)
+
+| Command | Result |
+|---|---|
+| `./gradlew test` | 187 tests GREEN (back to the pre-session count — the 2 trial tests were reverted with the rest) |
+| `./gradlew replayDiff` | PASS 30/30 |
+
+### Files changed
+
+None in the final state — the attempted change (`RegionBlockSnapshot.java`, `LatticeServer.java`,
+`RegionBlockSnapshotOwnershipTest.java`) was fully reverted via `git checkout --`. This entry exists
+because the *finding* is worth keeping even though no code shipped.
+
+---
+
 ## 2026-07-12 — Density-driven split/merge policy (increment b), decoupled from the multi-chunk oracle
 
 **Context:** Increment (a) (same date, entry below) lifted the single-loaded-chunk constraint.
