@@ -4,6 +4,77 @@ Lightweight ADR log. Append a dated entry for every pinned choice.
 
 ---
 
+## 2026-07-19 (session 58) — §2 sub-track C landed: entity lifecycle reconciliation
+
+**Context:** user asked for the project's honest trajectory toward an actual mod loader (still
+zero mod-loader code after 7 weeks / 109 commits) and, given the estimate, explicitly chose to
+keep cleansing rather than start the mod loader early or cut scope. Advisor confirmed sub-track C
+(entity lifecycle ownership) over D (real vanilla mechanics on the §2.5 queue) — a contained
+authority-flip in the same family as B's seed-once flip, not an open-ended swamp.
+
+**The gap:** `LatticeServer.syncFromMC` registers every MC-reported entity into its region's
+`ComponentStore` (`stores[regionFor(id)].spawn(id)`), but nothing ever reconciled the other
+direction — an id MC stops reporting (player pickup, fire death, projectile impact, any vanilla
+mechanic Lattice doesn't model) stayed in the store forever. `kill()` was only ever called from
+three specific carved paths (`Despawn`, `MergeDissolved`, the void y-bound check) — anything else
+left a permanent "ghost" entry. `ComponentStore.query()` (used by, e.g., `MergeSystem.resolve`)
+scans the *entire* store, not just MC-present entities, so a ghost keeps participating in systems
+that shouldn't see it.
+
+**Fail-first fixture (`-Dlattice.lifecycleScenario`):** two stationary STONE items, S (spawned
+first, lower id) and G (spawned second, higher id), 0.3 apart — both permanently at rest so their
+relative position needs no trajectory prediction (unlike the moving-item oracles, which need
+friction-decay math). G is discarded directly at tick 5, identically in both vanilla and carved
+runs, standing in for "any MC-side removal Lattice doesn't model" — the specific cause is
+irrelevant to the invariant under test. Both items are tied at count=1: `MergeSystem`'s tie-break
+rule has "other" (the higher-id entity found by the scanner) absorb, so if G is never cleaned up,
+S — the scanner, real and still alive — loses the tie-break to a phantom and gets erroneously
+`discard()`ed from the carved world the moment its stationary-item cadence reaches its first
+scan-eligible tick (tick 40 — unmoved items scan every 40th tick per
+`MergeSystem.advanceCadenceAndCheckEligible`). Needed `-PlatticeTickLimit=45` (default 30) to
+reach that tick. Verified fail-first empirically before any fix: `replayDiff` mismatched starting
+tick 41; `-Dlattice.hashVerbose=true` confirmed entity id=14 (S) present in vanilla's tick-40
+dump, missing from carved's — the predicted mechanism, not a coincidental divergence.
+
+**Gotcha:** the fixture initially passed vacuously — `lattice.lifecycleScenario` wasn't in
+`runServer`'s `-D` forwarding allowlist (a *second*, separate allowlist from the one
+`replayDiff`'s `scenarioArgs` builds; the project has one per task, see CLAUDE.md/HANDOFF.md
+"Gradle property forwarding pattern"). Added it there before the fixture actually exercised
+anything — a reminder to check both allowlists whenever a new `-Dlattice.*` scenario flag is
+added, not just the `replayDiff`-side one.
+
+**The fix:** `LatticeServer.reconcileEntityLifecycle(Set<Long> liveIds)` — new package-private
+method (mirrors `syncEntity`'s testability rationale), called from `syncFromMC` right after the
+first entity-collection pass, before the seed-once second pass. Sweeps every region's
+`stores[i].entityIds()` and `kill()`s any id not in this tick's live MC set. Minimal, scoped
+exactly to what the failing test demanded — no rewrite of the three existing explicit `kill()`
+call sites (still correct, now redundant-but-harmless).
+
+**Swap-test discipline applied:** confirmed the new `-Dlattice.regions=2` variant of the gate is
+actually load-bearing (not just present) by temporarily sweeping only region 0
+(`for (int i = 0; i < 1; i++)`) — the gate FAILED as expected, then reverted to the correct
+`numRegions` sweep before commit.
+
+**Gate results (session 58):**
+
+| Command | Result |
+|---|---|
+| `./gradlew test` | 192 tests GREEN (189 + 3 new `reconcileEntityLifecycle` tests) |
+| `./gradlew replayDiff` (all 12 pre-existing non-lifecycle gates from session 57) | PASS 30/30, no regressions |
+| `./gradlew replayDiff -Dlattice.mergeCarved=true -Dlattice.lifecycleScenario=true -PlatticeTickLimit=45` | FAIL before the fix (mismatch from tick 41) — PASS 45/45 after |
+| `./gradlew replayDiff -Dlattice.mergeCarved=true -Dlattice.lifecycleScenario=true -PlatticeTickLimit=45 -Dlattice.regions=2` | PASS 45/45 after the fix; FAILED under the deliberate region-0-only swap-test |
+
+**Files changed:** `work/server/net/minecraft/server/MinecraftServer.java` (fixture, patch
+`0032`), `build.gradle.kts` (two `-D` forwarding allowlists), `LatticeServer.java`
+(`reconcileEntityLifecycle`), `LatticeServerTest.java` (3 new tests).
+
+**Honest scope:** the three existing explicit `kill()` call sites are untouched — this closes the
+*general* gap (anything else) but doesn't refactor the specific-case call sites into using the
+general mechanism instead. That's a harmless simplification opportunity, not a correctness gap,
+and out of scope for this increment.
+
+---
+
 ## 2026-07-19 (session 57) — §2.1 step 3 landed: narrower blocker than session 56 assumed
 
 **Context:** session 56 (same day, previous entry below) rejected §2.1 step 3 ("stop re-syncing

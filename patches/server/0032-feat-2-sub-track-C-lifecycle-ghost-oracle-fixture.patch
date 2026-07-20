@@ -1,0 +1,98 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mainul Fahad <mfahad70@stuy.edu>
+Date: Sun, 19 Jul 2026 20:08:36 -0400
+Subject: [PATCH] =?UTF-8?q?feat:=20=C2=A72=20sub-track=20C=20lifecycle-gho?=
+ =?UTF-8?q?st=20oracle=20fixture?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Add -Dlattice.lifecycleScenario: two stationary STONE items (S spawned
+first, G second) 0.3 apart, G discarded directly at tick 5 as a stand-in
+for any MC-side removal Lattice does not model. Fail-first discriminator
+for LatticeServer's new entity lifecycle reconciliation.
+
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index 0daa38914659a1cc502f54389ce4928005c66aee..7d3c614b500802d51e4458d1566a6eb7e41cbd1f 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1076,6 +1076,28 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+                     net.minecraft.world.level.block.Blocks.ICE.defaultBlockState(),
+                     net.minecraft.world.level.block.Block.UPDATE_ALL);
+             }
++            // §2 sub-track C lifecycle-ghost oracle: discard G directly at tick 5, identically
++            // in both vanilla and carved runs — the shared stand-in for an MC-side removal
++            // Lattice does not model (see latticeInitScenario for the full fixture rationale).
++            // Found by position (fresh z-lane) rather than a hardcoded id so this fixture
++            // composes with any other scenario flag combination.
++            if (System.getProperty("lattice.lifecycleScenario") != null && this.tickCount == 5) {
++                net.minecraft.core.BlockPos spawnPosL = this.worldData.overworldData().getRespawnData().pos();
++                net.minecraft.world.level.ChunkPos spawnChunkL = net.minecraft.world.level.ChunkPos.containing(spawnPosL);
++                double sxL = spawnChunkL.getWorldPosition().getX() + 2.0;
++                double szL = spawnChunkL.getWorldPosition().getZ() + 8.0;
++                double lzL  = szL + 6.0;
++                double lgxL = sxL - 2.0 + 0.3;
++                for (net.minecraft.world.entity.Entity e : ow.getAllEntities()) {
++                    if (e instanceof net.minecraft.world.entity.item.ItemEntity item
++                            && !item.isRemoved()
++                            && Math.abs(item.getX() - lgxL) < 0.05
++                            && Math.abs(item.getZ() - lzL) < 0.05) {
++                        item.discard();
++                        break;
++                    }
++                }
++            }
+             // §3 spatial regions auto-drive: repartition by chunk ownership after applyToMC
+             // (positions committed) and before the next syncFromMC (snapshot capture uses
+             // regionFor(id), which must reflect the post-repartition routing map).
+@@ -1419,12 +1441,48 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             secondChunkItem.setNeverPickUp();
+             if (overworld.addFreshEntity(secondChunkItem)) spawned++;
+         }
++        // §2 sub-track C lifecycle-ghost oracle: two stationary STONE items, S (spawned
++        // first, lower id — the "victim") and G (spawned second, higher id — the "ghost"),
++        // placed 0.3 apart (well within MergeSystem's 0.75/0.25 range) on a fresh z-lane,
++        // both perfectly at rest (zero velocity) so their relative position never drifts —
++        // this fixture needs no trajectory prediction, unlike the moving-item oracles above.
++        // G is discarded directly at tick 5 in the main tick loop below — standing in for
++        // ANY MC-side removal Lattice does not model (player pickup, fire death, projectile
++        // impact, ...). The specific cause is irrelevant to what's being tested: does the
++        // engine notice an MC-side entity-list removal, or does a stale store entry linger
++        // and keep participating in systems that scan the full store regardless of MC
++        // presence (MergeSystem.resolve queries every region's store, not just entities
++        // still reported by syncFromMC)?
++        // Both items are tied at count=1: MergeSystem's tie-break has "other" (the higher-id
++        // entity found by the scanner) absorb — so if G is never cleaned up from the store,
++        // S (still alive in real MC) loses the tie-break to a phantom that no longer exists
++        // and gets erroneously discarded from the carved world the moment S's
++        // stationary-item cadence reaches its first scan-eligible tick (tick 40 — unmoved
++        // items scan every 40th tick; see MergeSystem.advanceCadenceAndCheckEligible).
++        // Vanilla is unaffected: G is really gone from tick 5 on, so vanilla's own
++        // mergeWithNeighbours finds nothing near S, ever — S survives untouched.
++        if (System.getProperty("lattice.lifecycleScenario") != null) {
++            double lz  = sz + 6.0;       // fresh z-lane, clear of every other scenario fixture
++            double lsx = sx - 2.0;       // S: the entity that must survive
++            double lgx = lsx + 0.3;      // G: the ghost, 0.3 away (< 0.75 merge-range threshold)
++            net.minecraft.world.entity.item.ItemEntity lifecycleS = new net.minecraft.world.entity.item.ItemEntity(
++                overworld, lsx, groundY, lz,
++                new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.STONE, 1),
++                0.0, 0.0, 0.0);
++            net.minecraft.world.entity.item.ItemEntity lifecycleG = new net.minecraft.world.entity.item.ItemEntity(
++                overworld, lgx, groundY, lz,
++                new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.STONE, 1),
++                0.0, 0.0, 0.0);
++            if (overworld.addFreshEntity(lifecycleS)) spawned++;
++            if (overworld.addFreshEntity(lifecycleG)) spawned++;
++        }
+         int visible = 0;
+         for (net.minecraft.world.entity.Entity e : overworld.getAllEntities()) visible++;
+-        LOGGER.info("[Lattice] scenario init: spawned={} visible={} chunk={} groundY={} iceItems=0-3 grassItems=4-9 cactusItem=10 tntItem=11 bombItem=12{}{}",
++        LOGGER.info("[Lattice] scenario init: spawned={} visible={} chunk={} groundY={} iceItems=0-3 grassItems=4-9 cactusItem=10 tntItem=11 bombItem=12{}{}{}",
+             spawned, visible, spawnChunk, groundY,
+             System.getProperty("lattice.mergeScenario") != null ? " mergeItems=13,14" : "",
+-            System.getProperty("lattice.multiChunkScenario") != null ? " secondChunkItem=15" : "");
++            System.getProperty("lattice.multiChunkScenario") != null ? " secondChunkItem=15" : "",
++            System.getProperty("lattice.lifecycleScenario") != null ? " lifecycleS+G" : "");
+     }
+ 
+     protected void tickChildren(final BooleanSupplier haveTime) {

@@ -7,6 +7,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
@@ -262,6 +263,60 @@ class LatticeServerTest {
                 "syncEntity must write into the entity's current region");
             assertEquals(+0.6, server.store(1).get(2L, Position.class).x(), 1e-9,
                 "synced position must reflect the new x value");
+        }
+    }
+
+    // ── §2 sub-track C: entity lifecycle reconciliation ──────────────────────
+
+    /**
+     * Core mechanism test: an id no longer present in {@code liveIds} must be killed from its
+     * owning region's store — components and all — so it stops being returned by
+     * {@code query()} (and thus stops being visible to full-store scanners like MergeSystem).
+     */
+    @Test
+    void reconcileEntityLifecycle_killsEntityNoLongerInLiveIds() {
+        try (LatticeServer server = new LatticeServer(1)) {
+            server.store().spawn(1L, new Position(0, 0, 0));
+            server.store().spawn(2L, new Position(1, 0, 0));
+
+            server.reconcileEntityLifecycle(Set.of(1L));
+
+            assertNull(server.store().get(2L, Position.class),
+                "an id missing from liveIds must be killed from the store");
+            assertNotNull(server.store().get(1L, Position.class),
+                "an id present in liveIds must be left untouched");
+        }
+    }
+
+    @Test
+    void reconcileEntityLifecycle_leavesStoreUntouched_whenAllIdsStillLive() {
+        try (LatticeServer server = new LatticeServer(1)) {
+            server.store().spawn(1L, new Position(0, 0, 0));
+            server.store().spawn(2L, new Position(1, 0, 0));
+
+            server.reconcileEntityLifecycle(Set.of(1L, 2L));
+
+            assertNotNull(server.store().get(1L, Position.class));
+            assertNotNull(server.store().get(2L, Position.class));
+        }
+    }
+
+    /**
+     * Multi-region isolation: reconciliation must sweep every region's store, not just
+     * region 0 — mirrors the cross-region propagation gap found in §2.1 step 3 (session 57).
+     */
+    @Test
+    void reconcileEntityLifecycle_sweepsEveryRegion() {
+        try (LatticeServer server = new LatticeServer(2)) {
+            server.store(0).spawn(1L, new Position(0, 0, 0));
+            server.store(1).spawn(2L, new Position(1, 0, 0));
+
+            server.reconcileEntityLifecycle(Set.of());
+
+            assertNull(server.store(0).get(1L, Position.class),
+                "region 0's stale entry must be killed too");
+            assertNull(server.store(1).get(2L, Position.class),
+                "region 1's stale entry must be killed");
         }
     }
 

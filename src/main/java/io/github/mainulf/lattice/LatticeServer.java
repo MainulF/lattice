@@ -501,6 +501,10 @@ public final class LatticeServer implements AutoCloseable {
                     blockSnapshots[i].capture(level, chunkKeysByRegion[i]);
             }
 
+            Set<Long> liveIds = new HashSet<>();
+            for (Entity e : entityList) liveIds.add((long) e.getId());
+            reconcileEntityLifecycle(liveIds);
+
             // Second pass: sync positions/velocities and seed per-entity components.
             // §2.3 authority flip: once an entity is known to ECS, Position and Velocity are
             // engine-owned. Only seed them on first encounter; subsequent MC reads are ignored
@@ -817,6 +821,26 @@ public final class LatticeServer implements AutoCloseable {
      */
     void syncEntity(long id, double x, double y, double z, double dx, double dy, double dz) {
         stores[regionFor(id)].spawn(id, new Position(x, y, z), new Velocity(dx, dy, dz));
+    }
+
+    /**
+     * §2 sub-track C: entity lifecycle reconciliation. MC's live entity list is the source of
+     * truth for "does this entity still exist" — any store entry whose id is not in
+     * {@code liveIds} was removed by some MC-side mechanic Lattice does not model (player
+     * pickup, fire death, projectile impact, ...). Without this, a removed entity's components
+     * (Position, ItemKey, StackCount, ...) linger forever in the owning region's store and keep
+     * participating in systems that scan a region's full store rather than just the MC-present
+     * subset (e.g. {@link io.github.mainulf.lattice.ecs.MergeSystem#resolve}), corrupting
+     * outcomes for entities that are still genuinely alive.
+     *
+     * <p>Package-private for unit tests; called by {@link #syncFromMC}.
+     */
+    void reconcileEntityLifecycle(Set<Long> liveIds) {
+        for (int i = 0; i < numRegions; i++) {
+            for (long id : stores[i].entityIds()) {
+                if (!liveIds.contains(id)) stores[i].kill(id);
+            }
+        }
     }
 
     /**

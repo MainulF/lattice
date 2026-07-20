@@ -1,11 +1,25 @@
-# HANDOFF — session 57 (2026-07-19)
+# HANDOFF — session 58 (2026-07-19)
 
-**State: COMMITTED and GREEN.** 189 tests, full 13-gate replayDiff matrix PASS 30/30 (the
-session-55 eleven plus two new isolation gates added during this session's diagnosis). Branch
-`feat/block-writes-spatial-regions`. Landed §2.1 step 3 (`RegionBlockSnapshot` stops re-syncing
-already-owned block sections from `Level`) — the exact increment session 56 attempted and reverted
-the same day. Session 56's own framing of the blocker turned out to be wrong on two counts (see
-DECISIONS.md, 2026-07-19 session-57 entry, for the full writeup):
+**State: COMMITTED and GREEN.** 192 tests, full 15-gate replayDiff matrix PASS (the session-57
+thirteen plus two new lifecycle gates this session). Branch `feat/block-writes-spatial-regions`.
+Landed §2 sub-track C (entity lifecycle reconciliation — `LatticeServer.reconcileEntityLifecycle`):
+an entity MC stops reporting (player pickup, fire death, projectile impact, any vanilla mechanic
+Lattice doesn't model) is now `kill()`ed from every region's `ComponentStore` the very next
+`syncFromMC`, instead of lingering forever and corrupting systems that scan a region's full store
+(e.g. `MergeSystem.resolve`). Full writeup: DECISIONS.md, 2026-07-19 (session-58 entry, top of
+file). User context this session: asked for the project's honest trajectory toward a mod loader
+(zero mod-loader code after 7 weeks/109 commits) and explicitly chose to keep cleansing rather than
+start the mod loader early — advisor picked sub-track C over D as the contained, well-scoped next
+increment.
+
+## Previous session (57, 2026-07-19) — superseded, kept for context
+
+**State at the time: COMMITTED and GREEN.** 189 tests, full 13-gate replayDiff matrix PASS 30/30 (the
+session-55 eleven plus two new isolation gates added during that session's diagnosis). Landed §2.1
+step 3 (`RegionBlockSnapshot` stops re-syncing already-owned block sections from `Level`) — the
+exact increment session 56 attempted and reverted the same day. Session 56's own framing of the
+blocker turned out to be wrong on two counts (see DECISIONS.md, 2026-07-19 session-57 entry, for
+the full writeup):
 
 - Sub-track D's generic mechanism (§2.5 region-owned update queue) already existed from
   historical "Phase 6" work, well before session 55 — "NOT STARTED" was inaccurate. What's
@@ -20,7 +34,7 @@ A second, independent gap was found mid-verification (cross-region block-write p
 An honest post-fix check found the full gate matrix no longer discriminates step 3's clobber-guard
 on its own (put vs `putIfAbsent` both now pass) — documented rather than hidden; see DECISIONS.md.
 
-## Previous session (56, 2026-07-19) — superseded, kept for context
+## Session 56 (2026-07-19) — superseded, kept for context
 
 **State at the time: GREEN, no new mechanism shipped** — session 56's attempt at this same
 increment was rejected by the gate matrix and reverted; its own diagnosis of *why* (blamed on
@@ -33,6 +47,28 @@ not as current guidance — see the sub-track table further down for the correct
 Continued autonomously from session 54's stated next step ("fuller split/merge policy + multi-chunk
 oracle") under the user's standing instruction to work until the entire project is done, checking
 in at natural milestones. Both halves of that roadmap item are now closed.
+
+## What landed (session 58)
+
+### §2 sub-track C — entity lifecycle reconciliation
+
+Full writeup: DECISIONS.md, 2026-07-19 (session-58 entry). Summary:
+
+- `LatticeServer.reconcileEntityLifecycle(Set<Long> liveIds)` — new package-private method,
+  called from `syncFromMC` right after the entity-collection pass. Sweeps every region's
+  `stores[i].entityIds()` and `kill()`s any id no longer in the current tick's live MC set.
+- New oracle fixture `-Dlattice.lifecycleScenario`: two stationary STONE items (S, G), G
+  discarded directly at tick 5 as a stand-in for any MC-side removal Lattice doesn't model.
+  Needs `-PlatticeTickLimit=45` (default 30) — the divergence fires at tick 40 (unmoved-item
+  merge cadence). Verified fail-first: mismatched from tick 41 before the fix, confirmed via
+  `-Dlattice.hashVerbose=true` that the missing entity was exactly S (id=14), not a coincidental
+  divergence.
+- Gotcha hit mid-session: the fixture initially passed *vacuously* because `-D` scenario flags
+  need adding to **two** separate forwarding allowlists (`replayDiff`'s `scenarioArgs` AND
+  `runServer`'s own list) — missed the second one at first, giving a false "loaded ≠ load-bearing"
+  green. See "Critical invariants" below.
+- Swap-test discipline applied: temporarily made the region sweep cover only region 0 under
+  `-Dlattice.regions=2` — confirmed that variant of the gate FAILS as expected, then reverted.
 
 ## What landed (session 57)
 
@@ -104,6 +140,15 @@ Full writeup: DECISIONS.md, 2026-07-12 second entry. Summary:
   (10 new tests) since `DYNAMIC_SPLIT_MERGE` itself is a class-load-time flag that can't be
   toggled per-test.
 
+## Gate results, session 58 (full matrix — all PASS; 2 new lifecycle gates)
+
+| Command | Result |
+|---|---|
+| `./gradlew test` | 192 tests GREEN (189 + 3 new `reconcileEntityLifecycle` tests) |
+| All 13 session-57 gates below | PASS, no regressions |
+| `./gradlew replayDiff -Dlattice.mergeCarved=true -Dlattice.lifecycleScenario=true -PlatticeTickLimit=45` | PASS 45/45 — FAILED (mismatch from tick 41) before the fix |
+| `./gradlew replayDiff -Dlattice.mergeCarved=true -Dlattice.lifecycleScenario=true -PlatticeTickLimit=45 -Dlattice.regions=2` | PASS 45/45 — FAILED under the deliberate region-0-only swap-test |
+
 ## Gate results, session 57 (full matrix — all PASS 30/30)
 
 | Command | Result |
@@ -141,8 +186,16 @@ Full writeup: DECISIONS.md, 2026-07-12 second entry. Summary:
 
 ## Critical invariants (do not break)
 
-Carried forward from session 55 (all still hold) **plus new ones from session 57:**
+Carried forward from session 55 (all still hold) **plus new ones from sessions 57-58:**
 
+- **A new `-Dlattice.*` scenario flag must be added to BOTH `-D`-forwarding allowlists, not just
+  one.** `replayDiff`'s `scenarioArgs` builds the outer command line; `runServer`'s own `listOf(...)`
+  (a separate list, same file) is what actually lets the flag reach the spawned server JVM. Missing
+  the second one gives a fixture that "passes" vacuously — it never actually ran. This bit session
+  58's first attempt at the lifecycle-ghost gate (see DECISIONS.md, session-58 entry).
+- **`LatticeServer.reconcileEntityLifecycle(Set<Long> liveIds)` must sweep every region**, not just
+  region 0 — mirrors the §2.1 step-3 cross-region lesson. Verified via a deliberate region-0-only
+  swap-test under `-Dlattice.regions=2`: the gate genuinely fails if this is wrong.
 - **`LatticeServer.RUNS_ECS_PIPELINE` is the single source of truth for "does this process run
   the `Commit` pipeline."** Don't hand-copy the `MOVEMENT_CARVED || AGE_CARVED || ...` OR chain
   again anywhere (MC patch or engine) — use the field. Anything that needs "is a `Commit`
@@ -210,8 +263,13 @@ Carried forward from session 55 (all still hold) **plus new ones from session 57
     invariants" above) — it's unit-tested directly instead.
   - **B — entity component ownership (§2.3):** effectively DONE for every currently-carved
     component (seed-once authority flip). Remaining gap is breadth, not architecture.
-  - **C — entity lifecycle ownership:** NOT STARTED. MC's entity list is still authoritative for
-    spawn/despawn; no fail-first test written yet.
+  - **C — entity lifecycle ownership: DONE for despawn reconciliation.** Landed session 58:
+    `reconcileEntityLifecycle` kills any store entry MC no longer reports, every tick, every
+    region. Honest scope: spawn-side is unchanged (still purely reactive — an entity is
+    registered the first tick MC reports it; there is no independent engine-side spawn
+    decision), and the three pre-existing explicit `kill()` call sites (`Despawn`,
+    `MergeDissolved`, void y-bound) are untouched, now redundant-but-harmless duplicates of the
+    general mechanism rather than refactored to use it.
   - **D — scheduled-tick / block-update queue cleanse (§2.5):** generic mechanism (region-owned
     queue, phase-drained via `BLOCK_FX`, position-deterministic firing, partition hook) already
     built and proven in "Phase 6" (`3b2ef1e`/`bd9c44a`/`928d1fb`, well before session 55). What's
@@ -222,16 +280,18 @@ Carried forward from session 55 (all still hold) **plus new ones from session 57
 
 ## Next steps
 
-1. **Deep §2 cleanse, sub-track C or D** — both genuine, open, multi-session engine work with no
-   remaining dependency ordering between them (session 57 closed the one dependency that existed:
-   A no longer blocks on D). Write the 4b.0 fail-first oracle test first, before choosing between
-   them or starting the mechanism.
+1. **Deep §2 cleanse, sub-track D or E** — D (real vanilla mechanics on the existing §2.5 queue)
+   or E (lighting, event bus) are the two remaining open tracks; no dependency ordering between
+   them. Write the 4b.0 fail-first oracle test first, before choosing between them or starting
+   the mechanism. D is explicitly the larger, more open-ended one (porting whole vanilla
+   subsystems — redstone, fluids, fire, pistons — deterministically); don't default into it
+   without deliberately scoping a first slice, per the lesson from choosing C over D this session.
 2. **Mod loader** — discovery, classloading, packaging. Meaningful only after Layer 2 exists.
 3. (Unscheduled, no estimate) Unify `regionForChunk` with live split/merge topology, if ever
    needed — not currently blocking anything.
 
 ## Remaining effort estimate
 
-Deep cleanse (C + D + E): 8–15 · mod loader: 5–10.
-**~13–25 sessions to "done."** (Sub-track A — block storage ownership — is now fully closed,
-session 57; narrowed from the prior 10–20-session undifferentiated estimate.)
+Deep cleanse (D + E): 7–13 · mod loader: 5–10.
+**~12–23 sessions to "done."** (Sub-tracks A — block storage — and C — entity lifecycle
+reconciliation — are now fully closed, sessions 57 and 58 respectively.)
