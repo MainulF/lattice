@@ -1,0 +1,129 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mainul Fahad <mfahad70@stuy.edu>
+Date: Sun, 19 Jul 2026 22:34:13 -0400
+Subject: [PATCH] =?UTF-8?q?feat:=20=C2=A72.5=20sub-track=20D=20=E2=80=94?=
+ =?UTF-8?q?=20Lattice-owned=20falling-block=20scheduled=20tick?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+FallingBlock.onPlace/updateShape suppress vanilla's own scheduleTick registration
+under -Dlattice.fallingBlockCarved, routing into LatticeServer's region-owned
+queue instead. ServerLevel.blockTicks gets a harness-only predicate override
+(latticeShouldTickPosition) since the replayDiff scenario chunk is loaded via
+PLAYER_LOADING without FLAG_SIMULATION, which otherwise makes vanilla's own
+LevelTicks structurally inert (isPositionTickingWithEntitiesLoaded always
+false) -- without this, vanilla could never be a real comparison baseline for
+any scheduled-tick mechanic.
+
+Co-Authored-By: Claude Sonnet 5 <noreply@anthropic.com>
+
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index 7d3c614b500802d51e4458d1566a6eb7e41cbd1f..07f7b86d393a5098698cca2688a99239e993f847 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1476,13 +1476,26 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             if (overworld.addFreshEntity(lifecycleS)) spawned++;
+             if (overworld.addFreshEntity(lifecycleG)) spawned++;
+         }
++        // §2.5 sub-track D oracle: one SAND block placed one above the surface, over open air
++        // (nothing else occupies groundY at this lane), z=sz+4 — a fresh lane clear of every
++        // other fixture (ice/items at sz, merge at sz+2, cactus at ~sz+3, lifecycle at sz+6,
++        // TNT at sz-8). Placing it triggers FallingBlock.onPlace exactly like vanilla; under
++        // -Dlattice.fallingBlockCarved the patch redirects that call into Lattice's own
++        // region-owned queue instead of vanilla's LevelTicks (see LatticeServer.FALLING_BLOCK_CARVED).
++        if (System.getProperty("lattice.fallingBlockScenario") != null) {
++            int ffx = (int) Math.floor(sx);
++            int ffz = (int) Math.floor(sz) + 4;
++            overworld.setBlock(new net.minecraft.core.BlockPos(ffx, groundY + 1, ffz),
++                net.minecraft.world.level.block.Blocks.SAND.defaultBlockState(), 3);
++        }
+         int visible = 0;
+         for (net.minecraft.world.entity.Entity e : overworld.getAllEntities()) visible++;
+-        LOGGER.info("[Lattice] scenario init: spawned={} visible={} chunk={} groundY={} iceItems=0-3 grassItems=4-9 cactusItem=10 tntItem=11 bombItem=12{}{}{}",
++        LOGGER.info("[Lattice] scenario init: spawned={} visible={} chunk={} groundY={} iceItems=0-3 grassItems=4-9 cactusItem=10 tntItem=11 bombItem=12{}{}{}{}",
+             spawned, visible, spawnChunk, groundY,
+             System.getProperty("lattice.mergeScenario") != null ? " mergeItems=13,14" : "",
+             System.getProperty("lattice.multiChunkScenario") != null ? " secondChunkItem=15" : "",
+-            System.getProperty("lattice.lifecycleScenario") != null ? " lifecycleS+G" : "");
++            System.getProperty("lattice.lifecycleScenario") != null ? " lifecycleS+G" : "",
++            System.getProperty("lattice.fallingBlockScenario") != null ? " fallingSand" : "");
+     }
+ 
+     protected void tickChildren(final BooleanSupplier haveTime) {
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index 4ab6eff5706008091d64d092f2c5e537dd392d63..88a35eb902babfc12ae308e24a963873d25e4d24 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -204,7 +204,7 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+     private final SleepStatus sleepStatus;
+     private int emptyTime;
+     private final PortalForcer portalForcer;
+-    private final LevelTicks<Block> blockTicks = new LevelTicks<>(this::isPositionTickingWithEntitiesLoaded);
++    private final LevelTicks<Block> blockTicks = new LevelTicks<>(this::latticeShouldTickPosition);
+     private final LevelTicks<Fluid> fluidTicks = new LevelTicks<>(this::isPositionTickingWithEntitiesLoaded);
+     private final PathTypeCache pathTypesByPosCache = new PathTypeCache();
+     private final Set<Mob> navigatingMobs = new ObjectOpenHashSet<>();
+@@ -1794,6 +1794,25 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+         return this.areEntitiesLoaded(key) && this.chunkSource.isPositionTicking(key);
+     }
+ 
++    /**
++     * §2.5 sub-track D oracle support. The replayDiff harness loads its scenario chunk via a
++     * {@code PLAYER_LOADING} ticket (FLAG_LOADING only, no FLAG_SIMULATION — see
++     * {@code MinecraftServer.latticeInitScenario}), so {@link #isPositionTickingWithEntitiesLoaded}
++     * is always false there and vanilla's own {@code LevelTicks} (scheduled block ticks) would
++     * never fire — making a vanilla-vs-carved comparison for any scheduled-tick mechanic
++     * impossible, the same underlying reason the harness already drives entity ticks with an
++     * explicit manual loop instead of relying on vanilla's entityTickList.
++     *
++     * <p>Under {@code -Dlattice.tickLimit} (the replayDiff harness), always allow scheduled block
++     * ticks to fire regardless of entity-ticking status. Outside that mode (normal server
++     * operation), defers to the real vanilla gate — this method changes no behaviour for a live
++     * server.
++     */
++    private boolean latticeShouldTickPosition(final long key) {
++        if (System.getProperty("lattice.tickLimit") != null) return true;
++        return this.isPositionTickingWithEntitiesLoaded(key);
++    }
++
+     public boolean isPositionEntityTicking(final BlockPos pos) {
+         return this.entityManager.canPositionTick(pos) && this.chunkSource.chunkMap.getDistanceManager().inEntityTickingRange(ChunkPos.pack(pos));
+     }
+diff --git a/net/minecraft/world/level/block/FallingBlock.java b/net/minecraft/world/level/block/FallingBlock.java
+index f42cc2807d6caf3ecf53e5352390ce9ea94e7b16..42384155a829d14d58bc205a9bae0a93d162b699 100644
+--- a/net/minecraft/world/level/block/FallingBlock.java
++++ b/net/minecraft/world/level/block/FallingBlock.java
+@@ -27,6 +27,16 @@ public abstract class FallingBlock extends Block implements Fallable {
+ 
+     @Override
+     protected void onPlace(final BlockState state, final Level level, final BlockPos pos, final BlockState oldState, final boolean movedByPiston) {
++        // §2.5 sub-track D: under the carve flag, Lattice owns this scheduled tick outright —
++        // it is never registered with vanilla's LevelTicks, so FallingBlock.tick() is never
++        // invoked by vanilla for this placement. Lattice's own region-owned queue (see
++        // FallingBlockFxSystem) is the sole driver of fire-timing and eligibility.
++        if (io.github.mainulf.lattice.LatticeServer.FALLING_BLOCK_CARVED) {
++            io.github.mainulf.lattice.LatticeServer.stageFallingBlockSchedule(
++                pos.getX(), pos.getY(), pos.getZ(),
++                net.minecraft.world.level.block.Block.getId(state), this.getDelayAfterPlace());
++            return;
++        }
+         level.scheduleTick(pos, this, this.getDelayAfterPlace());
+     }
+ 
+@@ -41,7 +51,14 @@ public abstract class FallingBlock extends Block implements Fallable {
+         final BlockState neighbourState,
+         final RandomSource random
+     ) {
+-        ticks.scheduleTick(pos, this, this.getDelayAfterPlace());
++        // Same suppression as onPlace() — see the §2.5 sub-track D comment there.
++        if (io.github.mainulf.lattice.LatticeServer.FALLING_BLOCK_CARVED) {
++            io.github.mainulf.lattice.LatticeServer.stageFallingBlockSchedule(
++                pos.getX(), pos.getY(), pos.getZ(),
++                net.minecraft.world.level.block.Block.getId(state), this.getDelayAfterPlace());
++        } else {
++            ticks.scheduleTick(pos, this, this.getDelayAfterPlace());
++        }
+         return super.updateShape(state, level, ticks, pos, directionToNeighbour, neighbourPos, neighbourState, random);
+     }
+ 

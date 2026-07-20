@@ -1,16 +1,29 @@
-# HANDOFF — session 58 (2026-07-19)
+# HANDOFF — session 59 (2026-07-19)
 
-**State: COMMITTED and GREEN.** 192 tests, full 15-gate replayDiff matrix PASS (the session-57
-thirteen plus two new lifecycle gates this session). Branch `feat/block-writes-spatial-regions`.
-Landed §2 sub-track C (entity lifecycle reconciliation — `LatticeServer.reconcileEntityLifecycle`):
-an entity MC stops reporting (player pickup, fire death, projectile impact, any vanilla mechanic
-Lattice doesn't model) is now `kill()`ed from every region's `ComponentStore` the very next
-`syncFromMC`, instead of lingering forever and corrupting systems that scan a region's full store
-(e.g. `MergeSystem.resolve`). Full writeup: DECISIONS.md, 2026-07-19 (session-58 entry, top of
-file). User context this session: asked for the project's honest trajectory toward a mod loader
-(zero mod-loader code after 7 weeks/109 commits) and explicitly chose to keep cleansing rather than
-start the mod loader early — advisor picked sub-track C over D as the contained, well-scoped next
-increment.
+**State: COMMITTED and GREEN.** 196 tests, full 17-gate replayDiff matrix PASS (the session-58
+fifteen plus two new falling-block gates this session). Branch `feat/block-writes-spatial-regions`.
+Landed §2 sub-track D's **first slice**: `FallingBlock`'s scheduled tick is now genuinely owned by
+Lattice (`FallingBlockFxSystem`, region-owned queue) rather than vanilla's `LevelTicks` — vanilla's
+own registration is suppressed under `-Dlattice.fallingBlockCarved`, so vanilla's scheduler never
+fires it at all. Discovered and fixed a harness prerequisite along the way: the replayDiff scenario
+chunk's `PLAYER_LOADING` ticket (no `FLAG_SIMULATION`) made vanilla's own scheduled block ticks
+structurally inert everywhere, not just for this fixture — `ServerLevel.latticeShouldTickPosition`
+fixes that (harness-only, zero live-server behavior change). Full writeup: DECISIONS.md, 2026-07-19
+(session-59 entry, top of file). Advisor consulted three times this session, each catching a real
+design flaw before further work was built on it — see DECISIONS.md for the full sequence.
+
+## Previous session (58, 2026-07-19) — superseded, kept for context
+
+**State at the time: COMMITTED and GREEN.** 192 tests, full 15-gate replayDiff matrix PASS (the
+session-57 thirteen plus two new lifecycle gates). Landed §2 sub-track C (entity lifecycle
+reconciliation — `LatticeServer.reconcileEntityLifecycle`): an entity MC stops reporting (player
+pickup, fire death, projectile impact, any vanilla mechanic Lattice doesn't model) is now
+`kill()`ed from every region's `ComponentStore` the very next `syncFromMC`, instead of lingering
+forever and corrupting systems that scan a region's full store (e.g. `MergeSystem.resolve`). Full
+writeup: DECISIONS.md, 2026-07-19 (session-58 entry). User context that session: asked for the
+project's honest trajectory toward a mod loader (zero mod-loader code after 7 weeks/109 commits)
+and explicitly chose to keep cleansing rather than start the mod loader early — advisor picked
+sub-track C over D as the contained, well-scoped next increment at the time.
 
 ## Previous session (57, 2026-07-19) — superseded, kept for context
 
@@ -47,6 +60,49 @@ not as current guidance — see the sub-track table further down for the correct
 Continued autonomously from session 54's stated next step ("fuller split/merge policy + multi-chunk
 oracle") under the user's standing instruction to work until the entire project is done, checking
 in at natural milestones. Both halves of that roadmap item are now closed.
+
+## What landed (session 59)
+
+### §2 sub-track D, first slice — Lattice-owned falling-block scheduled tick
+
+Full writeup: DECISIONS.md, 2026-07-19 (session-59 entry). Summary:
+
+- **Harness prerequisite (blocks all of §2.5, not just this fixture):** the replayDiff scenario
+  chunk loads via `PLAYER_LOADING` with no `FLAG_SIMULATION`, which gates vanilla's own
+  `LevelTicks` (`ServerLevel.blockTicks`, predicate `isPositionTickingWithEntitiesLoaded`) closed
+  — vanilla's scheduled block ticks structurally never fire in this harness, for any position, at
+  any tick count. Fixed with `ServerLevel.latticeShouldTickPosition(long)`: returns `true`
+  unconditionally under `-Dlattice.tickLimit`, defers to the real gate otherwise (no live-server
+  behavior change). Confirmed via an 8-tick vanilla-only run before the fix (sand never fell) and
+  after (fell at tick 2, matching real vanilla physics once driven).
+- `FallingBlock.onPlace`/`updateShape`, under `-Dlattice.fallingBlockCarved`, call
+  `LatticeServer.stageFallingBlockSchedule(...)` instead of vanilla's `scheduleTick` — vanilla's
+  `LevelTicks` never learns about the position, so `FallingBlock.tick()` is never invoked by
+  vanilla for it. Lattice's own `FallingBlockFxSystem` (new, `Phase.BLOCK_FX`, per region) is the
+  sole driver: decrements a delay countdown, re-checks eligibility ("is air below" — narrowed
+  scope, see honest caveats) against the **frozen** `RegionBlockSnapshot` when it reaches zero.
+  Host-side (`LatticeServer.applyFallingBlockFalls`) calls the real
+  `FallingBlockEntity.fall(level, pos, state)` for each resolved fall (bundles block mutation +
+  entity spawn in one vanilla-identical call), then syncs every region's `blockSnapshots[]`.
+- **A genuine one-tick physics-lag bug caught by the fail-first gate itself:** vanilla's
+  `blockTicks.tick()` fires before that same tick's entity-tick pass, so a freshly-spawned
+  `FallingBlockEntity` gets its own gravity tick the same tick it's created; Lattice's resolution
+  happens after `coordinator.tick()` (after that pass already ran), so the entity permanently
+  lagged vanilla by one tick of physics. Fixed by manually invoking
+  `serverLevel.tickNonPassenger(entity)` once, immediately after creating it. Verified the
+  gravity/drag arithmetic by hand before applying; replayDiff PASS confirmed it.
+- Three advisor consultations this session each rejected a flawed design before code was built on
+  it: (1) "relocate a side effect, vanilla still decides timing" was correctly called a no-op
+  relocation, not a cleanse; (2) a cross-region firing-order oracle for two independent falling
+  blocks was correctly called vacuous/contrived (no physical result depends on their order; a
+  shared-list race tests plumbing, not §2.5, and can false-green); (3) confirmed the harness fix
+  was the right next step once the PLAYER_LOADING/LevelTicks gate was traced empirically.
+- **Honest scope:** eligibility narrowed to "air below" (not vanilla's full `isFree` —
+  fire/liquid/replaceable unmodeled, since `BlockSource` stays MC-free by design); no cross-region
+  firing-order proof attempted (Phase 6's Oracles 6/7 already proved that generic property for
+  synthetic payloads — advisor explicitly de-scoped re-proving it here); the neighbor-update
+  cascade case (vertical block stacks) is untouched — that's the "redstone wall" the design doc
+  already flags as unsolved, not a small extension.
 
 ## What landed (session 58)
 
@@ -140,6 +196,16 @@ Full writeup: DECISIONS.md, 2026-07-12 second entry. Summary:
   (10 new tests) since `DYNAMIC_SPLIT_MERGE` itself is a class-load-time flag that can't be
   toggled per-test.
 
+## Gate results, session 59 (full matrix — all PASS; 2 new falling-block gates)
+
+| Command | Result |
+|---|---|
+| `./gradlew test` | 196 tests GREEN (192 + 4 new `FallingBlockFxSystemTest` cases) |
+| All 15 session-58 gates below | PASS, no regressions (the `ServerLevel` predicate change is always-on under `-Dlattice.tickLimit`, so it touches every gate — specifically re-checked the cactus fixture's own SAND block: now genuinely fires its scheduled tick, correctly stays put since its below-block is solid) |
+| `./gradlew replayDiff -Dlattice.fallingBlockScenario=true -Dlattice.fallingBlockCarved=true -PlatticeTickLimit=10 -Dlattice.hashVerbose=true` | PASS 10/10 — FAILED from tick 2 before the one-tick physics-lag fix |
+| `./gradlew replayDiff -Dlattice.fallingBlockScenario=true -Dlattice.fallingBlockCarved=true` (default 30 ticks) | PASS 30/30 |
+| `./gradlew replayDiff -Dlattice.fallingBlockScenario=true -Dlattice.fallingBlockCarved=true -Dlattice.regions=4 -Dlattice.schedCores=4` | PASS 10/10 (no regression under concurrency — not the primary proof for this slice; see DECISIONS.md on why cross-region ordering was de-scoped) |
+
 ## Gate results, session 58 (full matrix — all PASS; 2 new lifecycle gates)
 
 | Command | Result |
@@ -186,8 +252,26 @@ Full writeup: DECISIONS.md, 2026-07-12 second entry. Summary:
 
 ## Critical invariants (do not break)
 
-Carried forward from session 55 (all still hold) **plus new ones from sessions 57-58:**
+Carried forward from session 55 (all still hold) **plus new ones from sessions 57-59:**
 
+- **A new patched MC file must be added to `patchedMcSourceSet`'s `java.include(...)` list in
+  `build.gradle.kts`, or the patch silently never compiles in.** `FallingBlock.java` was edited
+  and committed in `work/server` this session before this was caught — the patch would have been
+  a no-op. Check this list whenever a new vanilla file gets its first patch.
+- **Vanilla's own scheduled block ticks (`LevelTicks`/`ServerLevel.blockTicks`) are structurally
+  inert in the replayDiff harness unless `ServerLevel.latticeShouldTickPosition` is in place.**
+  The scenario chunk loads via `PLAYER_LOADING` with no `FLAG_SIMULATION`, and `blockTicks`'s
+  predicate (`isPositionTickingWithEntitiesLoaded`) gates on that same entity-ticking set — always
+  false here. This blocks *any* scheduled-tick mechanic from being replayDiff-validated, not just
+  falling blocks. Don't remove this predicate override; it's a harness prerequisite for the rest
+  of §2.5, gated to `-Dlattice.tickLimit` only (zero live-server behavior change).
+- **A freshly host-spawned entity that conceptually existed earlier in the tick (per vanilla's own
+  ordering) needs one manual `tickNonPassenger` call, or it permanently lags vanilla's physics by
+  one tick.** `LatticeServer.applyFallingBlockFalls` calls this immediately after
+  `FallingBlockEntity.fall(...)` — vanilla's `blockTicks.tick()` fires before that same tick's
+  entity-tick pass, but Lattice's resolution happens after `coordinator.tick()` (after the
+  harness's manual entity-tick pass already ran that tick). Any future mechanic that spawns an
+  entity host-side, after `coordinator.tick()`, needs the same one-time catch-up tick.
 - **A new `-Dlattice.*` scenario flag must be added to BOTH `-D`-forwarding allowlists, not just
   one.** `replayDiff`'s `scenarioArgs` builds the outer command line; `runServer`'s own `listOf(...)`
   (a separate list, same file) is what actually lets the flag reach the spawned server JVM. Missing
@@ -270,18 +354,28 @@ Carried forward from session 55 (all still hold) **plus new ones from sessions 5
     decision), and the three pre-existing explicit `kill()` call sites (`Despawn`,
     `MergeDissolved`, void y-bound) are untouched, now redundant-but-harmless duplicates of the
     general mechanism rather than refactored to use it.
-  - **D — scheduled-tick / block-update queue cleanse (§2.5):** generic mechanism (region-owned
-    queue, phase-drained via `BLOCK_FX`, position-deterministic firing, partition hook) already
-    built and proven in "Phase 6" (`3b2ef1e`/`bd9c44a`/`928d1fb`, well before session 55). What's
-    missing is real vanilla block-mutators (explosions, growth, fluids, fire, redstone, pistons)
-    ported onto that existing machinery — this is genuinely open, multi-session work; nothing
-    currently depends on it being done next (A no longer does, now that it's closed).
+  - **D — scheduled-tick / block-update queue cleanse (§2.5): first slice DONE (session 59).**
+    `FallingBlock`'s scheduled tick is genuinely Lattice-owned (`FallingBlockFxSystem` +
+    `stageFallingBlockSchedule`/`applyFallingBlockFalls`), not just relocated — vanilla's own
+    `LevelTicks` registration is suppressed under the carve flag. A harness prerequisite
+    (`ServerLevel.latticeShouldTickPosition`) had to land first — see "Critical invariants."
+    Honest scope, still genuinely open: eligibility narrowed to "air below" (fire/liquid/
+    replaceable unmodeled); no cross-region firing-order proof (de-scoped — Phase 6 already
+    proved that generic property); real vanilla block-mutators beyond falling blocks (explosions,
+    growth, fluids, fire, redstone, pistons) and the neighbor-update cascade case (the actual
+    "redstone wall," vertical block stacks retriggering via `updateShape`) are untouched —
+    genuinely open, multi-session work.
   - **E — lighting (§2.4), event bus (§2.8):** NOT STARTED. Registries (§2.7) already closed.
+    Advisor's read this session: event bus is mod-facing API surface with no vanilla baseline to
+    diff against — it only means something once mods exist, so it belongs next to the mod loader,
+    not in this diff-against-vanilla cleanse phase. Lighting needs a hasher extension first
+    (nothing entity-visible currently depends on light under the no-mob-spawn preconditions).
 
 ## Next steps
 
-1. **Deep §2 cleanse, sub-track D or E** — D (real vanilla mechanics on the existing §2.5 queue)
-   or E (lighting, event bus) are the two remaining open tracks; no dependency ordering between
+1. **Deep §2 cleanse, sub-track D or E** — D (more real vanilla mechanics on the existing §2.5
+   queue: explosions, growth, fluids, fire, redstone, pistons, or the neighbor-update cascade) or
+   E (lighting, event bus) are the two remaining open tracks; no dependency ordering between
    them. Write the 4b.0 fail-first oracle test first, before choosing between them or starting
    the mechanism. D is explicitly the larger, more open-ended one (porting whole vanilla
    subsystems — redstone, fluids, fire, pistons — deterministically); don't default into it
@@ -292,6 +386,7 @@ Carried forward from session 55 (all still hold) **plus new ones from sessions 5
 
 ## Remaining effort estimate
 
-Deep cleanse (D + E): 7–13 · mod loader: 5–10.
-**~12–23 sessions to "done."** (Sub-tracks A — block storage — and C — entity lifecycle
-reconciliation — are now fully closed, sessions 57 and 58 respectively.)
+Deep cleanse (rest of D + E): 6–12 · mod loader: 5–10.
+**~11–22 sessions to "done."** (Sub-tracks A — block storage — and C — entity lifecycle
+reconciliation — are fully closed, sessions 57 and 58; D now has one real mechanic landed,
+session 59, with the harness-level LevelTicks blocker cleared for whatever comes next in D.)

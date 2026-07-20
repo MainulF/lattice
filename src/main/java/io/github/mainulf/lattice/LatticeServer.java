@@ -130,6 +130,22 @@ public final class LatticeServer implements AutoCloseable {
         System.getProperty("lattice.mergeCarved") != null;
 
     /**
+     * Set via {@code -Dlattice.fallingBlockCarved} to enable the §2.5 sub-track D carve:
+     * Lattice owns the {@code FallingBlock} scheduled tick outright, rather than relocating a
+     * side effect out of vanilla's still-authoritative {@code LevelTicks}. The
+     * {@code FallingBlock.java} patch suppresses vanilla's own {@code scheduleTick} registration
+     * under this flag, so vanilla's {@code LevelTicks} never learns about the position and never
+     * calls {@code FallingBlock.tick()} — {@link FallingBlockFxSystem} (registered per region,
+     * {@link Phase#BLOCK_FX}) is the sole driver of fire-timing and eligibility, reading the
+     * frozen per-region {@link RegionBlockSnapshot} rather than a live {@code Level}.
+     *
+     * @see #stageFallingBlockSchedule(int, int, int, int, int)
+     * @see #applyFallingBlockFalls(Level)
+     */
+    public static final boolean FALLING_BLOCK_CARVED =
+        System.getProperty("lattice.fallingBlockCarved") != null;
+
+    /**
      * Set via {@code -Dlattice.dynamicSplitMerge} to install a {@link RegionCoordinator.SplitMergePolicy}
      * that triggers off <em>observed region entity-count thresholds</em>, not a scripted tick
      * number. Requires {@code numRegions >= 2}.
@@ -241,6 +257,15 @@ public final class LatticeServer implements AutoCloseable {
     // entities); that is correct: each snapshot independently reads the same shared block data.
     private final RegionBlockSnapshot[] blockSnapshots;
 
+    // §2.5 sub-track D: per-region falling-block scheduled-tick queues. pendingFalls[i] is
+    // appended to by stageFallingBlockSchedule (host, GlobalTickThread, before coordinator.tick())
+    // and drained by region i's FallingBlockFxSystem (during coordinator.tick()); resolvedFalls[i]
+    // is the reverse channel, appended to by that same system and drained by
+    // applyFallingBlockFalls (host, GlobalTickThread, after coordinator.tick()). The two sides
+    // never touch a given list concurrently — single-owner, not thread-safe (§2).
+    private final List<PendingFall>[] pendingFalls;
+    private final List<ResolvedFall>[] resolvedFalls;
+
     /** Single-region constructor (Phase 0–4 backward-compatible). */
     public LatticeServer() { this(1); }
 
@@ -256,12 +281,20 @@ public final class LatticeServer implements AutoCloseable {
         this.regions       = new Region[numRegions];
         this.blockSnapshots = new RegionBlockSnapshot[numRegions];
         this.coordinator   = new RegionCoordinator();
+        @SuppressWarnings("unchecked")
+        List<PendingFall>[] pendingFallsInit = new List[numRegions];
+        @SuppressWarnings("unchecked")
+        List<ResolvedFall>[] resolvedFallsInit = new List[numRegions];
+        this.pendingFalls  = pendingFallsInit;
+        this.resolvedFalls = resolvedFallsInit;
 
         for (int i = 0; i < numRegions; i++) {
             stores[i]        = new ComponentStore();
             schedulers[i]    = new PhaseScheduler(stores[i]);
             regions[i]       = new Region(i, stores[i], schedulers[i]);
             blockSnapshots[i] = new RegionBlockSnapshot();
+            pendingFalls[i]   = new ArrayList<>();
+            resolvedFalls[i]  = new ArrayList<>();
             coordinator.addRegion(regions[i]);
         }
 
@@ -343,6 +376,16 @@ public final class LatticeServer implements AutoCloseable {
         if (MERGE_CARVED) {
             // Global cross-region resolver, not a per-region system — see MergeSystem javadoc.
             coordinator.setMergeResolver(new MergeSystem());
+        }
+        if (FALLING_BLOCK_CARVED) {
+            // Registered on every region: a carved falling-block placement can land in any
+            // region's chunks (regionForChunk), not just region 0 — unlike BlockCopySystem's
+            // hardcoded oracle position, this mechanism has no single fixed owning region.
+            for (int i = 0; i < numRegions; i++) {
+                schedulers[i].register("falling-block-fx", new FallingBlockFxSystem(pendingFalls[i], resolvedFalls[i]),
+                    FallingBlockFxSystem.ACCESS, Phase.BLOCK_FX, 10);
+                schedulers[i].setBlockSource(blockSnapshots[i]);
+            }
         }
         // Density-driven split/merge policy (§1.6 live gate). Installed only when the flag is
         // set AND numRegions >= 2 so there are at least two pre-existing regions to work with.
@@ -615,6 +658,8 @@ public final class LatticeServer implements AutoCloseable {
         // MC-aware host), keeping the kernel MC-free. Applied in the scheduler's deterministic
         // (priority, systemId, position) order — last writer wins per position.
         applyBlockWrites(level);
+        // §2.5 sub-track D: apply this tick's Lattice-resolved falling-block fires.
+        if (FALLING_BLOCK_CARVED) applyFallingBlockFalls(level);
     }
 
     /**
@@ -663,6 +708,49 @@ public final class LatticeServer implements AutoCloseable {
                     blockSnapshots[ri].applyBlockWrite(p.x(), p.y(), p.z(), w.blockStateId());
                 }
             }
+        }
+    }
+
+    /**
+     * Apply this tick's Lattice-resolved falling-block fires (§2.5 sub-track D): call the real
+     * vanilla {@code FallingBlockEntity.fall} for each position {@link FallingBlockFxSystem}
+     * determined is due and still eligible, then sync every region's owned snapshot to match —
+     * mirrors {@link #applyBlockWrites}, since block state is logically global (a carved
+     * placement's chunk may be captured by more than one region's snapshot).
+     *
+     * <p>{@code FallingBlockEntity.fall(level, pos, state)} is exactly the call vanilla's own
+     * {@code FallingBlock.tick()} makes — it both mutates the source position (to whatever fluid
+     * was there, usually air) and spawns the entity in one call, so the visible effect is
+     * identical to vanilla; only the decision of <em>when</em> and via <em>which thread</em> has
+     * moved to the region-owned queue.
+     */
+    private void applyFallingBlockFalls(Level level) {
+        if (level == null) return;
+        for (int i = 0; i < numRegions; i++) {
+            for (ResolvedFall r : resolvedFalls[i]) {
+                net.minecraft.core.BlockPos pos = new net.minecraft.core.BlockPos(r.x(), r.y(), r.z());
+                net.minecraft.world.level.block.state.BlockState state =
+                    net.minecraft.world.level.block.Block.stateById(r.sourceStateId());
+                net.minecraft.world.entity.item.FallingBlockEntity entity =
+                    net.minecraft.world.entity.item.FallingBlockEntity.fall(level, pos, state);
+                // Vanilla fires FallingBlock.tick() from LevelTicks, which runs (via
+                // ServerLevel.tick()) BEFORE that same tick's entity-tick pass — so a
+                // freshly-spawned FallingBlockEntity already gets one tick of its own gravity
+                // this same tick. This resolution happens after coordinator.tick(), i.e. after
+                // this tick's entity-tick pass already ran, so the entity would otherwise miss
+                // that tick and lag vanilla's position/velocity by exactly one tick forever.
+                // Ticking it once here reproduces the tick it would have received had Lattice's
+                // decision been visible earlier in the pipeline.
+                if (level instanceof net.minecraft.server.level.ServerLevel serverLevel) {
+                    serverLevel.tickNonPassenger(entity);
+                }
+                int newStateId = net.minecraft.world.level.block.Block.getId(
+                    state.getFluidState().createLegacyBlock());
+                for (int ri = 0; ri < numRegions; ri++) {
+                    blockSnapshots[ri].applyBlockWrite(r.x(), r.y(), r.z(), newStateId);
+                }
+            }
+            resolvedFalls[i].clear();
         }
     }
 
@@ -764,6 +852,30 @@ public final class LatticeServer implements AutoCloseable {
         int ri = inst.regionFor(entityId);
         BombDamage prev = inst.stores[ri].get(entityId, BombDamage.class);
         inst.stores[ri].set(entityId, new BombDamage(prev != null ? prev.amount() + amount : amount));
+    }
+
+    /**
+     * Stage a Lattice-owned falling-block scheduled tick (§2.5 sub-track D). Called from the
+     * {@code FallingBlock} patch's {@code onPlace}/{@code updateShape} in place of vanilla's own
+     * {@code scheduleTick} — vanilla's {@code LevelTicks} never learns about this position, so
+     * this queue is the sole driver of when it fires.
+     *
+     * <p>Routes to the region owning the position's chunk via {@link #regionForChunk}, exactly
+     * like block writes (§2.1) — block-position state is region-owned by chunk, not by an
+     * entity id.
+     *
+     * <p><b>Thread safety:</b> only call from the GlobalTickThread, before {@code coordinator.tick()}
+     * — mirrors {@link #stageBombDamage}.
+     *
+     * @param sourceStateId opaque block-state ID of the block being scheduled to fall (the state
+     *                      passed to vanilla's {@code onPlace}/{@code updateShape})
+     * @param delay         ticks until due, exactly as vanilla's {@code getDelayAfterPlace()}
+     */
+    public static void stageFallingBlockSchedule(int blockX, int blockY, int blockZ, int sourceStateId, int delay) {
+        LatticeServer inst = INSTANCE;
+        if (!FALLING_BLOCK_CARVED || inst == null) return;
+        int ri = inst.regionForChunk(Math.floorDiv(blockX, 16), Math.floorDiv(blockZ, 16));
+        inst.pendingFalls[ri].add(new PendingFall(blockX, blockY, blockZ, sourceStateId, delay));
     }
 
     /**

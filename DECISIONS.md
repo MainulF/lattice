@@ -4,6 +4,108 @@ Lightweight ADR log. Append a dated entry for every pinned choice.
 
 ---
 
+## 2026-07-19 (session 59) — §2 sub-track D first slice: Lattice-owned falling-block scheduled tick
+
+**Context:** continuing sub-track C's "keep cleansing" direction. HANDOFF's own session-58 note
+flagged D as "the larger, more open-ended [track]... don't default into it without deliberately
+scoping a first slice." Advisor was consulted three times this session before/during
+implementation — each call caught a real design flaw before code was built on top of it:
+
+1. **First plan rejected:** relocating a real vanilla scheduled-tick mechanic's *side effect*
+   (TNT explosion, or falling block resolved after `coordinator.tick()`) into a phase, while
+   vanilla's `LevelTicks` still decides *when*/*whether* it fires, is "a no-op relocation with a
+   regression test, not a §2 cleanse." Also rejected: a "prove cross-region ordering" oracle for
+   two independent falling blocks — no genuine physical result depends on their relative order;
+   forcing a hazard required inventing a shared-list race, which tests plumbing, not §2.5, and is
+   non-deterministic (can false-green). Real scope: **Lattice must own the scheduling decision
+   outright** — vanilla's own `LevelTicks` registration must never fire for a carved position.
+2. **Second flaw, caught empirically before it could invalidate the whole oracle:** the
+   replayDiff harness loads its scenario chunk via a `PLAYER_LOADING` ticket with **no
+   `FLAG_SIMULATION`** (deliberate, so oracle entities don't double-tick through vanilla's real
+   `entityTickList` — the harness already works around this with an explicit manual
+   `tickNonPassenger` loop). Traced `ChunkMap.forEachBlockTickingChunk` →
+   `DistanceManager.forEachEntityTickingChunk`, and `ServerLevel`'s `blockTicks` field:
+   `new LevelTicks<>(this::isPositionTickingWithEntitiesLoaded)` — scheduled block ticks
+   (`LevelTicks`) are gated on the **same** entity-ticking set, which is empty here. **Vanilla's
+   own `FallingBlock.tick()` structurally never fires in this harness, for any position, at any
+   tick count** — confirmed by an 8-tick vanilla-only run where a placed sand block never fell.
+   This isn't specific to falling blocks — it blocks *any* scheduled-tick mechanic from ever being
+   replayDiff-validated until fixed, making it a harness prerequisite for all of §2.5, not a
+   fixture detail.
+
+**The fix, in two independent parts (see "Files changed" below):**
+
+- **Harness prerequisite:** `ServerLevel.latticeShouldTickPosition(long)` — returns `true`
+  unconditionally under `-Dlattice.tickLimit` (bypassing the entity-ticking gate), falling back to
+  the real `isPositionTickingWithEntitiesLoaded` otherwise (zero behavior change for a live
+  server). Wired as `blockTicks`'s predicate. This is what makes vanilla a genuine comparison
+  baseline at all for this class of mechanic.
+- **The actual cleanse:** `FallingBlock.onPlace`/`updateShape`, under
+  `-Dlattice.fallingBlockCarved`, call `LatticeServer.stageFallingBlockSchedule(...)` instead of
+  `level.scheduleTick(...)`/`ticks.scheduleTick(...)` — vanilla's `LevelTicks` never learns about
+  the position, so `FallingBlock.tick()` is never invoked by vanilla for it.
+  `FallingBlockFxSystem` (new, `ecs/`, `Phase.BLOCK_FX`, opaque access) is registered per region,
+  holding that region's `pendingFalls`/`resolvedFalls` lists (constructor-injected, mirroring
+  `BlockCopySystem`'s style): each tick it decrements every pending entry's delay and, on reaching
+  zero, re-checks eligibility against the **frozen** `RegionBlockSnapshot` (not a live `Level`) —
+  narrowed to "is the position below air" (`blockStateId == 0`); vanilla's full `isFree` (air,
+  fire, liquid, replaceable) is out of scope, `BlockSource` stays MC-free by design (§2.1). Host
+  side (`LatticeServer.applyFallingBlockFalls`, called from `applyToMC` alongside
+  `applyBlockWrites`) calls the real `FallingBlockEntity.fall(level, pos, state)` for each
+  resolved fall — bundles both the block mutation and the entity spawn in one vanilla-identical
+  call — then syncs every region's `blockSnapshots[]` (block state is logically global, same
+  reasoning as `applyBlockWrites`).
+
+**A third bug, caught by the fail-first gate itself (not advisor):** first replayDiff attempt
+mismatched from tick 2 onward. `hashVerbose` showed both runs' `FallingBlockEntity` (id=14)
+appearing at the same tick, but vanilla already had one tick of gravity applied
+(`y=-59.04, vy=-0.0392`) while carved was still at exact spawn (`y=-59.0, vy=0`). Root cause:
+vanilla's `blockTicks.tick()` fires (creating the entity) **before** that same tick's entity-tick
+pass, inside `ServerLevel.tick()` — so a freshly-spawned `FallingBlockEntity` gets its own gravity
+tick the same tick it's created. Lattice's resolution happens *after* `coordinator.tick()`, i.e.
+after this tick's entity-tick pass (the harness's manual loop) already ran — the entity would
+permanently lag vanilla by exactly one tick of physics, forever (not a converging error). Fixed by
+manually invoking `serverLevel.tickNonPassenger(entity)` once, immediately after
+`FallingBlockEntity.fall(...)` creates it — reproducing the tick it conceptually already "had" from
+vanilla's perspective. Verified the arithmetic by hand (gravity −0.04, then ×0.98 drag) before
+applying: matches vanilla's observed values exactly. Confirmed via hashVerbose, then replayDiff
+PASS.
+
+**Honest scope:**
+- Eligibility narrowed to "air below," not vanilla's full `isFree` (fire/liquid/replaceable
+  variants unmodeled).
+- No cross-region firing-order proof attempted — advisor explicitly de-scoped this ("no
+  concurrency theater"): Phase 6 (Oracles 6/7) already proved position-sorted + multi-region
+  parallel drain for synthetic payloads; a second real mechanic re-proving the same generic
+  property adds nothing that a shared-list race wouldn't fake. What's new and load-bearing here is
+  narrower and different: Lattice genuinely owns the fire decision for a real vanilla mechanic,
+  verified by suppression (no double-fire) and by fail-first/fixed vanilla parity.
+- The neighbor-update cascade case (a vertical block stack, where the bottom block falling
+  retriggers the one above via `updateShape`) is explicitly NOT attempted — that's the
+  synchronous-cascade "redstone wall" the design doc already flags as unsolved, not a small
+  extension of this slice.
+
+**Gate results:** all 13 session-57 gates + both session-58 lifecycle gates re-verified green
+(the `ServerLevel` predicate change is always-on under `-Dlattice.tickLimit`, so it touches every
+existing gate — specifically checked the cactus fixture's own SAND block, which also now
+genuinely fires its scheduled tick but correctly stays put since its below-block is solid). New
+gates: `replayDiff -Dlattice.fallingBlockScenario=true -Dlattice.fallingBlockCarved=true`
+(10-tick and default 30-tick) PASS; `-Dlattice.regions=4 -Dlattice.schedCores=4` variant PASS (no
+regression under concurrency, not the primary proof). 4 new `FallingBlockFxSystemTest` unit
+tests. 196 tests total.
+
+**Files changed:** `work/server/net/minecraft/world/level/block/FallingBlock.java` (patch),
+`work/server/net/minecraft/server/level/ServerLevel.java` (patch, new
+`latticeShouldTickPosition`), `work/server/net/minecraft/server/MinecraftServer.java` (patch,
+scenario fixture), `patches/server/0033-*.patch`, `build.gradle.kts` (added `FallingBlock.java` +
+`ServerLevel.java` to `patchedMcSourceSet` — they weren't included, so the `FallingBlock.java`
+patch would not have compiled in at all; also the two-allowlist wiring for the new flags),
+`ecs/PendingFall.java`, `ecs/ResolvedFall.java`, `ecs/FallingBlockFxSystem.java` (new),
+`ecs/FallingBlockFxSystemTest.java` (new), `LatticeServer.java` (`FALLING_BLOCK_CARVED`,
+per-region queues, `stageFallingBlockSchedule`, `applyFallingBlockFalls`).
+
+---
+
 ## 2026-07-19 (session 58) — §2 sub-track C landed: entity lifecycle reconciliation
 
 **Context:** user asked for the project's honest trajectory toward an actual mod loader (still

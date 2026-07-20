@@ -131,7 +131,9 @@ val patchedMcSourceSet = sourceSets.create("patchedMc") {
     java.include(
         "net/minecraft/server/MinecraftServer.java",
         "net/minecraft/world/entity/item/ItemEntity.java",
-        "net/minecraft/server/level/ChunkMap.java"
+        "net/minecraft/server/level/ChunkMap.java",
+        "net/minecraft/world/level/block/FallingBlock.java",
+        "net/minecraft/server/level/ServerLevel.java"
         // Add more files here as we patch them (one per line, comma-separated).
     )
     compileClasspath += sourceSets.main.get().compileClasspath + sourceSets.main.get().output
@@ -198,7 +200,7 @@ tasks.named<JavaExec>("runServer") {
     // Multi-region / parallelism flags: accept via -Dlattice.* on the Gradle command line.
     // Gradle sets -D args as JVM properties on the build JVM; we read them here and forward
     // to the server JVM so the syntax ./gradlew runServer -Dlattice.regions=4 works as written.
-    listOf("lattice.regions", "lattice.coordCores", "lattice.schedCores", "lattice.hashVerbose", "lattice.spatialRegions", "lattice.blockWriteCarved", "lattice.dynamicSplitMerge", "lattice.mergeCarved", "lattice.mergeScenario", "lattice.multiChunkScenario", "lattice.lifecycleScenario").forEach { key ->
+    listOf("lattice.regions", "lattice.coordCores", "lattice.schedCores", "lattice.hashVerbose", "lattice.spatialRegions", "lattice.blockWriteCarved", "lattice.dynamicSplitMerge", "lattice.mergeCarved", "lattice.mergeScenario", "lattice.multiChunkScenario", "lattice.lifecycleScenario", "lattice.fallingBlockCarved", "lattice.fallingBlockScenario").forEach { key ->
         val v = System.getProperty(key)
         if (v != null) jvmArgs("-D$key=$v")
     }
@@ -322,7 +324,7 @@ tasks.register("replayDiff") {
         // Usage: ./gradlew replayDiff -Dlattice.regions=4 -Dlattice.schedCores=4
         // Vanilla always runs without parallelism flags (it is the 1-core reference).
         val parallelArgs = buildList {
-            listOf("lattice.regions", "lattice.coordCores", "lattice.schedCores", "lattice.spatialRegions", "lattice.blockWriteCarved", "lattice.dynamicSplitMerge", "lattice.mergeCarved").forEach { key ->
+            listOf("lattice.regions", "lattice.coordCores", "lattice.schedCores", "lattice.spatialRegions", "lattice.blockWriteCarved", "lattice.dynamicSplitMerge", "lattice.mergeCarved", "lattice.fallingBlockCarved").forEach { key ->
                 System.getProperty(key)?.let { add("-D$key=$it") }
             }
         }
@@ -341,6 +343,7 @@ tasks.register("replayDiff") {
             System.getProperty("lattice.mergeScenario")?.let { add("-Dlattice.mergeScenario=$it") }
             System.getProperty("lattice.multiChunkScenario")?.let { add("-Dlattice.multiChunkScenario=$it") }
             System.getProperty("lattice.lifecycleScenario")?.let { add("-Dlattice.lifecycleScenario=$it") }
+            System.getProperty("lattice.fallingBlockScenario")?.let { add("-Dlattice.fallingBlockScenario=$it") }
         }
 
         val vanilla = captureHashes("vanilla", scenarioArgs + verboseArgs)
