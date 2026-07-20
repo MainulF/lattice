@@ -202,9 +202,8 @@ Full writeup: DECISIONS.md, 2026-07-12 second entry. Summary:
 |---|---|
 | `./gradlew test` | 196 tests GREEN (192 + 4 new `FallingBlockFxSystemTest` cases) |
 | All 15 session-58 gates below | PASS, no regressions (the `ServerLevel` predicate change is always-on under `-Dlattice.tickLimit`, so it touches every gate — specifically re-checked the cactus fixture's own SAND block: now genuinely fires its scheduled tick, correctly stays put since its below-block is solid) |
-| `./gradlew replayDiff -Dlattice.fallingBlockScenario=true -Dlattice.fallingBlockCarved=true -PlatticeTickLimit=10 -Dlattice.hashVerbose=true` | PASS 10/10 — FAILED from tick 2 before the one-tick physics-lag fix |
-| `./gradlew replayDiff -Dlattice.fallingBlockScenario=true -Dlattice.fallingBlockCarved=true` (default 30 ticks) | PASS 30/30 |
-| `./gradlew replayDiff -Dlattice.fallingBlockScenario=true -Dlattice.fallingBlockCarved=true -Dlattice.regions=4 -Dlattice.schedCores=4` | PASS 10/10 (no regression under concurrency — not the primary proof for this slice; see DECISIONS.md on why cross-region ordering was de-scoped) |
+| **New gate 1:** `./gradlew replayDiff -Dlattice.fallingBlockScenario=true -Dlattice.fallingBlockCarved=true` (default 30 ticks) | PASS 30/30 — diagnosed at `-PlatticeTickLimit=10 -Dlattice.hashVerbose=true` first: FAILED from tick 2 before the one-tick physics-lag fix, and again exposed the position-dedup gap on advisor review (fixture-masked, not gate-visible — see DECISIONS.md) |
+| **New gate 2:** `./gradlew replayDiff -Dlattice.fallingBlockScenario=true -Dlattice.fallingBlockCarved=true -Dlattice.regions=4 -Dlattice.schedCores=4` | PASS 10/10 (no regression under concurrency — not the primary proof for this slice; see DECISIONS.md on why cross-region ordering was de-scoped) |
 
 ## Gate results, session 58 (full matrix — all PASS; 2 new lifecycle gates)
 
@@ -254,6 +253,13 @@ Full writeup: DECISIONS.md, 2026-07-12 second entry. Summary:
 
 Carried forward from session 55 (all still hold) **plus new ones from sessions 57-59:**
 
+- **`LatticeServer.stageFallingBlockSchedule` must dedup by position before appending to
+  `pendingFalls`**, mirroring vanilla `LevelChunkTicks.schedule`'s `(type, pos)` dedup
+  (`ticksPerPosition` set, first-scheduled wins). Caught by advisor review, not the gate: the
+  cactus fixture's own SAND fires both `onPlace` and `updateShape` for one placement (placing
+  CACTUS on top is a neighbor change), staging two entries for the same position — silently
+  masked because that position's below-block is never eligible to fall. Any future §2.5 mechanic
+  that stages into a per-region queue from more than one vanilla call site needs the same guard.
 - **A new patched MC file must be added to `patchedMcSourceSet`'s `java.include(...)` list in
   `build.gradle.kts`, or the patch silently never compiles in.** `FallingBlock.java` was edited
   and committed in `work/server` this session before this was caught — the patch would have been

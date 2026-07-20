@@ -875,6 +875,15 @@ public final class LatticeServer implements AutoCloseable {
         LatticeServer inst = INSTANCE;
         if (!FALLING_BLOCK_CARVED || inst == null) return;
         int ri = inst.regionForChunk(Math.floorDiv(blockX, 16), Math.floorDiv(blockZ, 16));
+        // Dedup by position, mirroring vanilla LevelChunkTicks.schedule (ticksPerPosition, a
+        // Set keyed on ScheduledTick.UNIQUE_TICK_HASH = type+pos): a second scheduleTick for a
+        // position already pending is a silent no-op — the original's trigger time wins.
+        // Without this, onPlace (on placement) and updateShape (on a subsequent neighbor
+        // change, e.g. a block placed on top) can both schedule the same position, staging two
+        // PendingFall entries that would both resolve on the same tick.
+        for (PendingFall existing : inst.pendingFalls[ri]) {
+            if (existing.x == blockX && existing.y == blockY && existing.z == blockZ) return;
+        }
         inst.pendingFalls[ri].add(new PendingFall(blockX, blockY, blockZ, sourceStateId, delay));
     }
 

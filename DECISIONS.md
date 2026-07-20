@@ -71,6 +71,21 @@ vanilla's perspective. Verified the arithmetic by hand (gravity −0.04, then ×
 applying: matches vanilla's observed values exactly. Confirmed via hashVerbose, then replayDiff
 PASS.
 
+**A fourth bug, caught by advisor review after the gate was already green (fixture-masked, not
+gate-visible):** vanilla's `LevelChunkTicks.schedule` dedups by `(type, pos)`
+(`ticksPerPosition`, a `Set` keyed on `ScheduledTick.UNIQUE_TICK_HASH`) — a second `scheduleTick`
+call for a position already pending is a silent no-op, first-scheduled wins.
+`stageFallingBlockSchedule` unconditionally appended, with no such guard. The cactus fixture's own
+SAND block (placed, then CACTUS placed on top of it — a neighbor change) fires **both**
+`onPlace` and `updateShape`, staging two `PendingFall` entries for the same position; confirmed via
+a temporary debug log (`pendingSizeBefore=1` on the second call for the same `(x,y,z)`). The gate
+stayed green throughout because that particular position's below-block is solid (never eligible to
+fall), so the duplicate silently never resolved — a real divergence hidden by the specific fixture,
+exactly the "loaded ≠ load-bearing" trap this project has hit before. Fixed with a linear
+dedup-by-position scan in `stageFallingBlockSchedule` (mirrors vanilla's first-wins semantics).
+Re-verified: default 30-tick and `-Dlattice.regions=4 -Dlattice.schedCores=4` gates both still
+PASS after the fix.
+
 **Honest scope:**
 - Eligibility narrowed to "air below," not vanilla's full `isFree` (fire/liquid/replaceable
   variants unmodeled).
