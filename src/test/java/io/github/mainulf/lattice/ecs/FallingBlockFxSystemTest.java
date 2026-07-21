@@ -100,6 +100,47 @@ class FallingBlockFxSystemTest {
     }
 
     @Test
+    void cascadesWithinTheSameTick_whenAnEarlierEntryVacatesALaterEntrysBelowPosition() {
+        // Two stacked falling blocks, both due on the same tick: bottom at (5,64,9) checks below
+        // at y=63 (open air); top at (5,65,9) checks below at y=64 -- the bottom block's own
+        // position, still SOLID in the frozen snapshot. Vanilla's live mid-tick re-read lets the
+        // top block see the bottom's vacated position within the same drain; this test is the
+        // 4b.0 discriminator for that same-tick cascade (see DECISIONS.md, session 60/61).
+        ComponentStore store = new ComponentStore();
+        store.spawn(1L, new Position(0.0, 0.0, 0.0), new Velocity(0.0, 0.0, 0.0));
+
+        List<PendingFall> pending = new ArrayList<>();
+        List<ResolvedFall> resolved = new ArrayList<>();
+        pending.add(new PendingFall(5, 64, 9, 42, 1));  // bottom
+        pending.add(new PendingFall(5, 65, 9, 42, 1));  // top
+
+        BlockSource stackWorld = new BlockSource() {
+            @Override public int surfaceHeight(int x, int z) { return 0; }
+            @Override public float frictionBelow(int x, int y, int z) { return 0.6f; }
+            @Override public int blockStateId(int bx, int by, int bz) {
+                if (bx == 5 && bz == 9 && by == 63) return AIR;   // below the bottom block
+                if (bx == 5 && bz == 9 && by == 64) return SOLID; // below the top block == bottom's own position
+                return SOLID;
+            }
+        };
+
+        try (PhaseScheduler scheduler = new PhaseScheduler(store)) {
+            scheduler.setBlockSource(stackWorld);
+            scheduler.register("falling-block-fx", new FallingBlockFxSystem(pending, resolved),
+                FallingBlockFxSystem.ACCESS, Phase.BLOCK_FX, 10);
+
+            scheduler.tick(); // both due this tick
+
+            assertEquals(2, resolved.size(),
+                "both blocks must resolve the same tick -- the top block's below position was "
+                    + "vacated by the bottom block's own resolution earlier in this same pass");
+            assertEquals(64, resolved.get(0).y());
+            assertEquals(65, resolved.get(1).y());
+            assertTrue(pending.isEmpty());
+        }
+    }
+
+    @Test
     void accessIsOpaque() {
         assertTrue(FallingBlockFxSystem.ACCESS.isOpaque(),
             "FallingBlockFxSystem must use OPAQUE access -- pending/resolved are position-keyed host state, not ECS components");

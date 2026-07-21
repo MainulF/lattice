@@ -884,6 +884,18 @@ public final class LatticeServer implements AutoCloseable {
         for (PendingFall existing : inst.pendingFalls[ri]) {
             if (existing.x == blockX && existing.y == blockY && existing.z == blockZ) return;
         }
+        // Session 61: also dedup against this tick's already-resolved-but-not-yet-cleared falls.
+        // applyFallingBlockFalls (host, GlobalTickThread) calls the real FallingBlockEntity.fall
+        // for each resolved position in turn; that call's own level.setBlock(..., flag=3) fires
+        // vanilla's still-live neighbor-update propagation, which can call back into this same
+        // patch hook for a position that this same tick's FallingBlockFxSystem fixpoint already
+        // resolved but whose real Level mutation (and thus visible removal) hasn't happened yet
+        // (it's still earlier/later in the same applyFallingBlockFalls loop). Without this guard,
+        // that stale re-trigger stages a phantom duplicate fall for a position already becoming a
+        // FallingBlockEntity — confirmed via the two-stacked-blocks cascade probe (session 61).
+        for (ResolvedFall already : inst.resolvedFalls[ri]) {
+            if (already.x() == blockX && already.y() == blockY && already.z() == blockZ) return;
+        }
         inst.pendingFalls[ri].add(new PendingFall(blockX, blockY, blockZ, sourceStateId, delay));
     }
 

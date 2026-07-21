@@ -4,6 +4,83 @@ Lightweight ADR log. Append a dated entry for every pinned choice.
 
 ---
 
+## 2026-07-21 (session 61) — §2.5 neighbor-update cascade: closed, single-region. Supersedes session 60's "defer" decision
+
+**Context:** session 60 left `-Dlattice.fallingStackScenario` as a deliberately-failing
+discriminating probe and framed the fix as multi-session work, forking between (1) owning
+propagation or (2) pivoting to sub-track E. Advisor's read this session: the 4b.0 prerequisite (a
+test that fails for the right reason) was already satisfied by that probe — no new probe needed,
+build the mechanism against it directly. Advisor also flagged that a *cross-region* cascade probe
+would be a second consecutive non-discriminating failing test (cross-region is strictly harder than
+single-region, which already failed for a known, overlapping reason) and steered away from it.
+
+**What was built, in two steps because the first attempt exposed a second bug:**
+
+1. **Same-tick fixpoint in `FallingBlockFxSystem.run()`.** After the once-per-tick delay countdown,
+   entries due this tick are re-scanned against a local "vacated this tick" overlay (positions
+   resolved earlier in the same pass, layered over the frozen snapshot) and re-tried until a full
+   pass resolves nothing new — reproducing vanilla's live mid-tick re-read drain without touching
+   the shared `BlockSource` (other systems in the phase still see only the frozen pre-tick
+   snapshot; §1's compute/commit split is untouched). New unit test
+   (`FallingBlockFxSystemTest.cascadesWithinTheSameTick_...`) drives this directly with a fake
+   `BlockSource`, written and confirmed failing before the fix, per 4b.0.
+2. **A second, genuine bug the first fix's own gate run surfaced:** with the fixpoint alone,
+   `replayDiff -Dlattice.fallingStackScenario` moved from failing at tick 2 to failing at tick 4 — a
+   **phantom third `FallingBlockEntity`** (`id=16` in `hashVerbose` output) that vanilla never
+   spawns. Root cause: `applyFallingBlockFalls` (host, GlobalTickThread, after
+   `coordinator.tick()`) calls the real `FallingBlockEntity.fall` for the bottom block first; that
+   call's own `level.setBlock(pos, air, 3)` fires vanilla's still-live neighbor-update propagation,
+   which re-enters the `FallingBlock` patch's `updateShape` hook for the block above — whose real
+   Level state is still solid SAND at that instant, because *its own* resolved-fall conversion
+   hasn't run yet (it's later in the same `applyFallingBlockFalls` loop). That re-entry called
+   `stageFallingBlockSchedule` again for a position already resolved this tick via the ECS
+   fixpoint, and the existing (session 60) `pendingFalls` dedup guard couldn't catch it — the
+   original entry was already removed from `pendingFalls` when it fired. Fixed by adding a second
+   dedup check in `stageFallingBlockSchedule` against `resolvedFalls[ri]` (not yet cleared until
+   the end of that region's `applyFallingBlockFalls` pass), which correctly no-ops the phantom
+   re-stage.
+
+**Verification:** `-Dlattice.fallingStackScenario=true -Dlattice.fallingBlockCarved=true` now PASSES
+30/30 (was failing tick 2 onward). The full pre-existing 17-gate matrix (sessions 55-60) re-ran
+clean with no regressions, including the region-0-only lifecycle swap-test and both falling-block
+gates from session 59 (the regression check for this session's `FallingBlockFxSystem.run()`
+restructure). `./gradlew test`: 197 unit tests green (196 + the new cascade discriminator).
+
+**Correctness claim, stated honestly:** the `resolvedFalls` dedup guard's correctness rests on the
+30/30 gate matching vanilla bit-for-bit, not on a first-principles re-derivation of vanilla's exact
+neighbor-update reschedule semantics (those are genuinely subtle — see session 60's trace). The
+integration gate is the authority here; that's the honest claim, not a stronger one.
+
+**Cross-region reasoning, confirmed at the design level (no probe needed, and none should be
+built):** a falling-block cascade is always vertical — the block-below and block-above at any
+point in a stack share the same `(x, z)`, hence the same chunk, hence the same region via the
+chunk-ownership invariant (`regionForChunk`: "a chunk is never split across regions"). Both
+entries in any vertical stack always route to and resolve within **one** region's
+`FallingBlockFxSystem`. The only cross-region-shaped aspect of this mechanic is where the spawned
+*entity* subsequently ticks (`entityId % numRegions` for movement) — that's ordinary entity
+migration, unrelated to the block-schedule cascade itself. **This makes a cross-region
+falling-block cascade structurally unreachable, not merely untested** — building a probe for it
+would be a futile fixture with no code path to discriminate. Gate 17
+(`fallingStackScenario -Dlattice.regions=4 -Dlattice.schedCores=4`) is relabeled accordingly: it
+proves the intra-region cascade holds under N-core scheduling concurrency, not cross-region
+behavior — see "Gate results, session 61" in HANDOFF. The real cross-region frontier for the rest
+of §2.5 is *horizontal*-propagation mechanics (redstone, fluids, fire), where neighbor updates
+cross chunk boundaries by construction; that is genuinely open and untested.
+
+**New invariant (do not collapse):** `stageFallingBlockSchedule` now has two dedup guards —
+`pendingFalls[ri]` (session 60, catches a second schedule while the original is still pending) and
+`resolvedFalls[ri]` (session 61, catches a re-entrant schedule for a position already resolved this
+tick but not yet cleared). They cover different, non-overlapping windows. A future cleanup that
+"simplifies" these into one guard will silently reintroduce the phantom-entity bug this session
+fixed — see HANDOFF "Critical invariants."
+
+**Decision:** promote `-Dlattice.fallingStackScenario` from "known-failing probe" to a must-pass
+gate (both the regions=1 and regions=4/schedCores=4 variants). §2.5 sub-track D's neighbor-update
+cascade is now closed for the case that can occur (intra-region, vertical). The remaining D scope
+is real vanilla mutators beyond falling blocks (fluids, fire, redstone, pistons) — horizontal
+propagation, genuinely untouched, and the actual place a future cross-region probe would be
+meaningful.
+
 ## 2026-07-21 (session 60) — §2.5 cascade probe: confirmed the neighbor-update propagation gap is real, not hypothetical
 
 **Context:** continuing sub-track D past the falling-block slice (session 59). HANDOFF flagged the
