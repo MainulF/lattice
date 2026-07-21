@@ -1,16 +1,40 @@
-# HANDOFF — session 59 (2026-07-19)
+# HANDOFF — session 60 (2026-07-21)
+
+**State: COMMITTED and GREEN on everything except one deliberately-left-failing probe.** 196
+tests, full 17-gate replayDiff matrix still PASS (unchanged from session 59 — no `src/main` code
+changed this session). Branch `feat/block-writes-spatial-regions`. This session did **not** land a
+new slice — it ran the discriminating probe for the next slice of sub-track D (the neighbor-update
+cascade / "the actual redstone wall") *before* building anything, per the 4b.0 method, and the
+probe came back genuinely failing rather than trivially green. That failure is itself the
+deliverable: it confirms, empirically, where §2.5's remaining boundary actually is. Full writeup:
+DECISIONS.md, 2026-07-21 (session-60 entry, top of file).
+
+**The one non-green thing, and it's intentional:** `-Dlattice.fallingStackScenario` (two SAND
+blocks stacked over open air) diverges from tick 2 and never reconverges through tick 15 under
+`-Dlattice.fallingBlockCarved`. This is a **known-failing discriminating probe**, not a regression —
+do not "fix" it by tweaking the fixture to hide the divergence, and do not add it to any must-pass
+gate list until the underlying propagation-ownership work (see below) actually lands. Root cause:
+vanilla drains scheduled ticks with live, mid-tick block-state re-reads (so a stacked block can fall
+the same tick as the one that just vacated below it); Lattice's `FallingBlockFxSystem` evaluates
+every entry against one frozen pre-tick snapshot (by design, §1's compute/commit split), so the
+already-independently-scheduled top block sees stale state, gets dropped, and only gets
+rescheduled — a full delay-period late — when the resolved bottom block's real `level.setBlock`
+call fires vanilla's still-live neighbor-update path back into the carve hook. See DECISIONS.md for
+the full trace.
+
+## Previous session (59, 2026-07-19) — superseded, kept for context
 
 **State: COMMITTED and GREEN.** 196 tests, full 17-gate replayDiff matrix PASS (the session-58
-fifteen plus two new falling-block gates this session). Branch `feat/block-writes-spatial-regions`.
-Landed §2 sub-track D's **first slice**: `FallingBlock`'s scheduled tick is now genuinely owned by
-Lattice (`FallingBlockFxSystem`, region-owned queue) rather than vanilla's `LevelTicks` — vanilla's
-own registration is suppressed under `-Dlattice.fallingBlockCarved`, so vanilla's scheduler never
-fires it at all. Discovered and fixed a harness prerequisite along the way: the replayDiff scenario
-chunk's `PLAYER_LOADING` ticket (no `FLAG_SIMULATION`) made vanilla's own scheduled block ticks
-structurally inert everywhere, not just for this fixture — `ServerLevel.latticeShouldTickPosition`
-fixes that (harness-only, zero live-server behavior change). Full writeup: DECISIONS.md, 2026-07-19
-(session-59 entry, top of file). Advisor consulted three times this session, each catching a real
-design flaw before further work was built on it — see DECISIONS.md for the full sequence.
+fifteen plus two new falling-block gates this session). Landed §2 sub-track D's **first slice**:
+`FallingBlock`'s scheduled tick is now genuinely owned by Lattice (`FallingBlockFxSystem`,
+region-owned queue) rather than vanilla's `LevelTicks` — vanilla's own registration is suppressed
+under `-Dlattice.fallingBlockCarved`, so vanilla's scheduler never fires it at all. Discovered and
+fixed a harness prerequisite along the way: the replayDiff scenario chunk's `PLAYER_LOADING` ticket
+(no `FLAG_SIMULATION`) made vanilla's own scheduled block ticks structurally inert everywhere, not
+just for this fixture — `ServerLevel.latticeShouldTickPosition` fixes that (harness-only, zero
+live-server behavior change). Full writeup: DECISIONS.md, 2026-07-19 (session-59 entry). Advisor
+consulted three times this session, each catching a real design flaw before further work was built
+on it — see DECISIONS.md for the full sequence.
 
 ## Previous session (58, 2026-07-19) — superseded, kept for context
 
@@ -360,7 +384,8 @@ Carried forward from session 55 (all still hold) **plus new ones from sessions 5
     decision), and the three pre-existing explicit `kill()` call sites (`Despawn`,
     `MergeDissolved`, void y-bound) are untouched, now redundant-but-harmless duplicates of the
     general mechanism rather than refactored to use it.
-  - **D — scheduled-tick / block-update queue cleanse (§2.5): first slice DONE (session 59).**
+  - **D — scheduled-tick / block-update queue cleanse (§2.5): first slice DONE (session 59); the
+    queue vs. propagation boundary confirmed empirically (session 60).**
     `FallingBlock`'s scheduled tick is genuinely Lattice-owned (`FallingBlockFxSystem` +
     `stageFallingBlockSchedule`/`applyFallingBlockFalls`), not just relocated — vanilla's own
     `LevelTicks` registration is suppressed under the carve flag. A harness prerequisite
@@ -368,9 +393,14 @@ Carried forward from session 55 (all still hold) **plus new ones from sessions 5
     Honest scope, still genuinely open: eligibility narrowed to "air below" (fire/liquid/
     replaceable unmodeled); no cross-region firing-order proof (de-scoped — Phase 6 already
     proved that generic property); real vanilla block-mutators beyond falling blocks (explosions,
-    growth, fluids, fire, redstone, pistons) and the neighbor-update cascade case (the actual
-    "redstone wall," vertical block stacks retriggering via `updateShape`) are untouched —
-    genuinely open, multi-session work.
+    growth, fluids, fire, redstone, pistons) are untouched. The neighbor-update cascade case (the
+    actual "redstone wall") was **probed, not solved, this session**: `-Dlattice.fallingStackScenario`
+    (two stacked SAND blocks) fails replayDiff outright from tick 2 onward — confirmed root cause is
+    the frozen-pre-tick-snapshot eligibility check missing a same-tick reschedule that vanilla's
+    live mid-tick re-read semantics produces for free. This is a real, now-quantified boundary, not
+    a hypothetical — see DECISIONS.md 2026-07-21 for the full trace. The probe is left in the
+    fixture set deliberately failing (not wired to any must-pass gate) as the discriminating test
+    for whoever picks this up next.
   - **E — lighting (§2.4), event bus (§2.8):** NOT STARTED. Registries (§2.7) already closed.
     Advisor's read this session: event bus is mod-facing API surface with no vanilla baseline to
     diff against — it only means something once mods exist, so it belongs next to the mod loader,
@@ -379,15 +409,26 @@ Carried forward from session 55 (all still hold) **plus new ones from sessions 5
 
 ## Next steps
 
-1. **Deep §2 cleanse, sub-track D or E** — D (more real vanilla mechanics on the existing §2.5
-   queue: explosions, growth, fluids, fire, redstone, pistons, or the neighbor-update cascade) or
-   E (lighting, event bus) are the two remaining open tracks; no dependency ordering between
-   them. Write the 4b.0 fail-first oracle test first, before choosing between them or starting
-   the mechanism. D is explicitly the larger, more open-ended one (porting whole vanilla
-   subsystems — redstone, fluids, fire, pistons — deterministically); don't default into it
-   without deliberately scoping a first slice, per the lesson from choosing C over D this session.
-2. **Mod loader** — discovery, classloading, packaging. Meaningful only after Layer 2 exists.
-3. (Unscheduled, no estimate) Unify `regionForChunk` with live split/merge topology, if ever
+**D's easy slices are exhausted.** Session 59 landed the one scheduled-tick mechanic
+(`FallingBlock`) that has no upstream propagation dependency. Every remaining D mechanic — the
+cascade case itself, plus fluids/fire/redstone/pistons — is propagation-heavy: they all depend on
+neighbor-update ordering, which session 60 confirmed is *not yet deterministic under the
+frozen-snapshot compute/commit split* (`-Dlattice.fallingStackScenario` fails outright, see above).
+This is a genuine fork, not a routing choice — surface it rather than picking silently:
+
+1. **Own neighbor-update propagation (§2.5, real scope now).** Make the cascade probe pass without
+   faking the fixture. Likely needs a same-tick fixpoint pass in `BLOCK_FX` (re-evaluate
+   newly-air'd positions until no more resolve that tick) or a rethink of when block writes commit
+   relative to the phase — genuinely multi-session, and the cross-region case (falling block and
+   the block above it owned by different regions/threads) hasn't even been probed yet. Write the
+   4b.0 oracle for the region-split case before generalizing the single-region fix.
+2. **Pivot to sub-track E** — lighting needs a hasher extension first (nothing entity-visible
+   currently depends on light); event bus is mod-facing API with no vanilla baseline to diff
+   against, so advisor's read is it belongs next to the mod loader, not this phase. Neither has an
+   obvious small first slice either — scope one deliberately before starting.
+3. **Mod loader** — discovery, classloading, packaging. Meaningful only after Layer 2 exists; sub-
+   track D's remaining scope doesn't block it.
+4. (Unscheduled, no estimate) Unify `regionForChunk` with live split/merge topology, if ever
    needed — not currently blocking anything.
 
 ## Remaining effort estimate

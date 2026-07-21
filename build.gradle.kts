@@ -200,7 +200,7 @@ tasks.named<JavaExec>("runServer") {
     // Multi-region / parallelism flags: accept via -Dlattice.* on the Gradle command line.
     // Gradle sets -D args as JVM properties on the build JVM; we read them here and forward
     // to the server JVM so the syntax ./gradlew runServer -Dlattice.regions=4 works as written.
-    listOf("lattice.regions", "lattice.coordCores", "lattice.schedCores", "lattice.hashVerbose", "lattice.spatialRegions", "lattice.blockWriteCarved", "lattice.dynamicSplitMerge", "lattice.mergeCarved", "lattice.mergeScenario", "lattice.multiChunkScenario", "lattice.lifecycleScenario", "lattice.fallingBlockCarved", "lattice.fallingBlockScenario").forEach { key ->
+    listOf("lattice.regions", "lattice.coordCores", "lattice.schedCores", "lattice.hashVerbose", "lattice.spatialRegions", "lattice.blockWriteCarved", "lattice.dynamicSplitMerge", "lattice.mergeCarved", "lattice.mergeScenario", "lattice.multiChunkScenario", "lattice.lifecycleScenario", "lattice.fallingBlockCarved", "lattice.fallingBlockScenario", "lattice.fallingStackScenario").forEach { key ->
         val v = System.getProperty(key)
         if (v != null) jvmArgs("-D$key=$v")
     }
@@ -344,6 +344,7 @@ tasks.register("replayDiff") {
             System.getProperty("lattice.multiChunkScenario")?.let { add("-Dlattice.multiChunkScenario=$it") }
             System.getProperty("lattice.lifecycleScenario")?.let { add("-Dlattice.lifecycleScenario=$it") }
             System.getProperty("lattice.fallingBlockScenario")?.let { add("-Dlattice.fallingBlockScenario=$it") }
+            System.getProperty("lattice.fallingStackScenario")?.let { add("-Dlattice.fallingStackScenario=$it") }
         }
 
         val vanilla = captureHashes("vanilla", scenarioArgs + verboseArgs)

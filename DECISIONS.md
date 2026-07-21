@@ -4,6 +4,79 @@ Lightweight ADR log. Append a dated entry for every pinned choice.
 
 ---
 
+## 2026-07-21 (session 60) — §2.5 cascade probe: confirmed the neighbor-update propagation gap is real, not hypothetical
+
+**Context:** continuing sub-track D past the falling-block slice (session 59). HANDOFF flagged the
+neighbor-update cascade (stacked blocks retriggering via `updateShape`) as "the actual redstone
+wall... genuinely open, multi-session work" and warned against defaulting into it without a
+deliberately scoped probe. Advisor was consulted before writing any code.
+
+**Advisor's read:** don't call the cascade "well-scoped" just because it stays inside the
+`FallingBlock` class — scope is about how open-ended the *behavior* is, not which class it touches.
+Advisor also predicted, from tracing `FallingBlockEntity.fall`'s `level.setBlock(pos, air, 3)`
+(flag 3 = `UPDATE_NEIGHBORS | UPDATE_CLIENTS`), that a two-block vertical stack would likely turn
+green *for free* — because vanilla's still-live `Block.updateNeighbourShapes` → `updateShape` path
+would fire the top block's reschedule synchronously, meaning "Lattice owns the cascade" would be a
+false reading of a passing gate (the same fixture-masked trap as the position-dedup bug last
+session). Advisor's instruction: verify empirically before building anything, and don't call a
+green result "done" without checking who actually did the work.
+
+**What was built:** a probe fixture only — two SAND blocks stacked vertically (`groundY+1`,
+`groundY+2`) over open air, at a fresh z-lane (`sz+5`), gated behind
+`-Dlattice.fallingStackScenario` (added to both `build.gradle.kts` allowlists per the two-allowlist
+gotcha). No new mechanism code — this reuses the existing `FallingBlockFxSystem` /
+`stageFallingBlockSchedule` / `applyFallingBlockFalls` machinery from session 59 as-is.
+
+**Result: the prediction was wrong in a more informative way.** The probe does not pass for free —
+it **fails outright**, diverging from tick 2 and never reconverging through tick 15
+(`replayDiff -Dlattice.fallingBlockCarved=true -Dlattice.fallingStackScenario=true`, 15 ticks, 14/15
+mismatched). Root cause, traced via `hashVerbose`:
+
+- **Vanilla's real behavior:** both blocks are scheduled at world-init with the same delay. Vanilla
+  drains `LevelTicks` for a given tick by re-reading *live* block state as each `ScheduledTick` in
+  that tick's batch is processed. When the bottom block's tick fires first (position-ordered
+  drain), it calls `FallingBlock.tick()` → `isFree(level.getBlockState(pos.below()))`, converts to
+  an entity, and removes the block. The top block's *own* independently-scheduled tick for that
+  *same* game tick then fires later in the same drain pass, re-reads live state, sees air where the
+  bottom block used to be, and falls **in the same tick** as the one below it.
+- **Lattice's current behavior:** `FallingBlockFxSystem` evaluates every pending entry against the
+  single frozen pre-tick block snapshot (the compute/commit split, §1, working as designed). The
+  top block's own independently-staged entry (from its own `onPlace` at world-init) is checked
+  against that frozen snapshot, sees the bottom block still solid (block writes are only applied in
+  `applyFallingBlockFalls`, which runs *after* the whole `coordinator.tick()`), finds itself
+  ineligible, and is **dropped** (per the drop-not-retry semantics ported from vanilla in session
+  59). The top block only gets rescheduled when `applyFallingBlockFalls`'s real `level.setBlock`
+  call fires vanilla's still-live neighbor-update path into `stageFallingBlockSchedule` — but that
+  happens *after* this tick's `FallingBlockFxSystem` pass already ran, so the top block's fall is
+  staged with a **fresh full delay**, landing roughly one delay-period later than vanilla.
+
+**This is the real §2.5 boundary, now empirically confirmed rather than theorized:** the
+scheduled-tick *queue* is single-owner (session 59's slice is real and correct for the case it
+covers — a lone falling block with no upstream cascade). But *neighbor-update propagation* is not
+Lattice's yet — it still runs through vanilla's live, mid-tick, re-read semantics, which is
+fundamentally incompatible with the frozen-snapshot compute/commit split as currently structured.
+Making this deterministic under the split (and under region parallelism, where the falling block
+and the block above it could be owned by different regions/threads) is genuinely multi-session
+work: it requires either (a) a same-tick fixpoint iteration in `BLOCK_FX` that re-evaluates newly
+air'd positions until no more resolve, matching vanilla's live-drain effect while staying
+deterministic under any thread count, or (b) reordering when block writes commit relative to the
+phase, or some other redesign — not something to improvise mid-session.
+
+**Decision:** do not attempt the fix this session. Per advisor's checkpoint: leave
+`-Dlattice.fallingStackScenario` in place as a **known-failing discriminating probe** (not wired
+into any "must pass" gate) for whoever picks up the propagation-ownership work next. Documented
+honestly in HANDOFF rather than silently left for a future session to rediscover. This is a
+deliberate fork point, not an oversight — see HANDOFF "Next steps" for the two live options (attempt
+propagation ownership as its own scoped multi-session track, or pivot to sub-track E / mod loader
+given D's easy slices are now exhausted).
+
+**Files changed:** `work/server/net/minecraft/server/MinecraftServer.java` (probe fixture, commit
+`c25e005d`), `patches/server/0034-*.patch` (regenerated), `build.gradle.kts` (two allowlist
+additions for `lattice.fallingStackScenario`). No `src/main` changes — no new mechanism was
+justified without first confirming the probe could fail for the right reason.
+
+---
+
 ## 2026-07-19 (session 59) — §2 sub-track D first slice: Lattice-owned falling-block scheduled tick
 
 **Context:** continuing sub-track C's "keep cleansing" direction. HANDOFF's own session-58 note

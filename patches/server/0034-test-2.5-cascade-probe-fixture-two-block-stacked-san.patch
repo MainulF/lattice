@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mainul Fahad <mfahad70@stuy.edu>
+Date: Tue, 21 Jul 2026 18:19:53 -0400
+Subject: [PATCH] =?UTF-8?q?test:=20=C2=A72.5=20cascade=20probe=20fixture?=
+ =?UTF-8?q?=20--=20two-block=20stacked=20sand=20scenario?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+
+diff --git a/.claude-flow/data/pending-insights.jsonl b/.claude-flow/data/pending-insights.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..b451038c6e155f1467685c03ed588d2f9742e173
+--- /dev/null
++++ b/.claude-flow/data/pending-insights.jsonl
+@@ -0,0 +1,5 @@
++{"type":"edit","file":"/home/Kelime/Projects/Lattice/work/server/net/minecraft/world/level/block/FallingBlock.java","timestamp":1784513205210,"sessionId":null}
++{"type":"edit","file":"/home/Kelime/Projects/Lattice/build.gradle.kts","timestamp":1784513912223,"sessionId":null}
++{"type":"edit","file":"/home/Kelime/Projects/Lattice/work/server/net/minecraft/server/level/ServerLevel.java","timestamp":1784513923535,"sessionId":null}
++{"type":"edit","file":"/home/Kelime/Projects/Lattice/work/server/net/minecraft/server/level/ServerLevel.java","timestamp":1784513946567,"sessionId":null}
++{"type":"edit","file":"/home/Kelime/Projects/Lattice/src/main/java/io/github/mainulf/lattice/LatticeServer.java","timestamp":1784515432452,"sessionId":null}
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index 07f7b86d393a5098698cca2688a99239e993f847..10a7a697f8b7595f4e6840b303bc2c84045c8fae 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1488,14 +1488,31 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             overworld.setBlock(new net.minecraft.core.BlockPos(ffx, groundY + 1, ffz),
+                 net.minecraft.world.level.block.Blocks.SAND.defaultBlockState(), 3);
+         }
++        // §2.5 sub-track D cascade probe (NOT a claimed slice -- see DECISIONS.md): two SAND
++        // blocks stacked vertically, one above the other, over open air, z=sz+5 (fresh lane).
++        // Placing the bottom block schedules its fall via FallingBlock.onPlace exactly like the
++        // single-block fixture above. The question this probes: when the bottom block's entity
++        // spawn removes it (FallingBlockEntity.fall -> level.setBlock(pos, air, 3), flag 3
++        // includes UPDATE_NEIGHBORS), does the top block get scheduled too -- and if so, is that
++        // because Lattice owns the cascade, or because vanilla's still-live neighbor-update
++        // propagation (Block.updateNeighbourShapes -> updateShape) is doing it for free?
++        if (System.getProperty("lattice.fallingStackScenario") != null) {
++            int fsx = (int) Math.floor(sx);
++            int fsz = (int) Math.floor(sz) + 5;
++            overworld.setBlock(new net.minecraft.core.BlockPos(fsx, groundY + 1, fsz),
++                net.minecraft.world.level.block.Blocks.SAND.defaultBlockState(), 3);
++            overworld.setBlock(new net.minecraft.core.BlockPos(fsx, groundY + 2, fsz),
++                net.minecraft.world.level.block.Blocks.SAND.defaultBlockState(), 3);
++        }
+         int visible = 0;
+         for (net.minecraft.world.entity.Entity e : overworld.getAllEntities()) visible++;
+-        LOGGER.info("[Lattice] scenario init: spawned={} visible={} chunk={} groundY={} iceItems=0-3 grassItems=4-9 cactusItem=10 tntItem=11 bombItem=12{}{}{}{}",
++        LOGGER.info("[Lattice] scenario init: spawned={} visible={} chunk={} groundY={} iceItems=0-3 grassItems=4-9 cactusItem=10 tntItem=11 bombItem=12{}{}{}{}{}",
+             spawned, visible, spawnChunk, groundY,
+             System.getProperty("lattice.mergeScenario") != null ? " mergeItems=13,14" : "",
+             System.getProperty("lattice.multiChunkScenario") != null ? " secondChunkItem=15" : "",
+             System.getProperty("lattice.lifecycleScenario") != null ? " lifecycleS+G" : "",
+-            System.getProperty("lattice.fallingBlockScenario") != null ? " fallingSand" : "");
++            System.getProperty("lattice.fallingBlockScenario") != null ? " fallingSand" : "",
++            System.getProperty("lattice.fallingStackScenario") != null ? " fallingStack" : "");
+     }
+ 
+     protected void tickChildren(final BooleanSupplier haveTime) {
