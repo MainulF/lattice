@@ -4,6 +4,26 @@ Lightweight ADR log. Append a dated entry for every pinned choice.
 
 ---
 
+## 2026-10-01 (session 62c) — §2.4 lighting: oracle gate, no carve
+
+**Decision:** vanilla 26.1 light data already lives on chunk sections (Starlight-style level
+propagation, §2.4's target). Propagation is mod policy (CLAUDE.md), so the engine deliverable is the
+proof that Lattice's region scheduling cannot change light: `-Dlattice.hashLight` folds block+sky
+light of the scenario chunks into the hash, after waiting (`waitForPendingTasks` +
+`managedBlock`) for that chunk's queued light work — the settled field is an order-independent
+fixpoint. Added to both blockTickScenario gates (lamp + fire change light over the run).
+`-Dlattice.hashLight` alone is stable vanilla-vs-vanilla; the drop control still FAILs.
+
+**Gap (determinism, not parity):** mid-tick light *reads* (mob spawning, crop growth) see whatever
+the async light executor has finished — wall-clock dependent in vanilla too. Fix when a carved
+mechanic reads light: an end-of-tick light settle barrier (mechanism), so reads are a function of
+tick number only.
+
+Also: replayDiff now shares every `lattice.hash*` key with the vanilla run (hashLight first ran
+on the carved side only).
+
+---
+
 ## 2026-10-01 (session 62b) — §2.5 closed: engine owns every scheduled-tick and block-event queue
 
 **Decision:** under `-Dlattice.blockTicksCarved` all block scheduled ticks (`ServerLevel.blockTicks`

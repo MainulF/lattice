@@ -1,6 +1,10 @@
 package io.github.mainulf.lattice;
 
+import net.minecraft.core.SectionPos;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ThreadedLevelLightEngine;
+import net.minecraft.world.level.LightLayer;
+import net.minecraft.world.level.chunk.DataLayer;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.chunk.LevelChunk;
@@ -126,6 +130,7 @@ public final class VanillaStateHasher {
                         for (int x = 0; x < 16; x++)
                             ch = fnv(ch, Block.getId(section.getBlockState(x, y, z)));
             }
+            if (HASH_LIGHT) ch = hashLight(level, ChunkPos.getX(key), ChunkPos.getZ(key), ch, verbose);
             if (verbose) {
                 System.out.printf("[LatticeV] chunk=%d,%d blocks=%016x%n",
                     ChunkPos.getX(key), ChunkPos.getZ(key), ch);
@@ -134,6 +139,34 @@ public final class VanillaStateHasher {
             h = fnv(h, ch);
         }
         return h;
+    }
+
+    /**
+     * {@code -Dlattice.hashLight} (with {@code hashBlocks}): fold block + sky light of the scenario
+     * chunks into the chunk hash (§2.4 oracle). Vanilla propagates light on a background executor,
+     * so first wait (running main-thread tasks meanwhile) until every light task queued for the
+     * chunk so far has run — the settled light field is a fixpoint, independent of update order.
+     */
+    static final boolean HASH_LIGHT = System.getProperty("lattice.hashLight") != null;
+
+    private static long hashLight(ServerLevel level, int cx, int cz, long h, boolean verbose) {
+        ThreadedLevelLightEngine engine = (ThreadedLevelLightEngine) level.getLightEngine();
+        java.util.concurrent.CompletableFuture<?> settled = engine.waitForPendingTasks(cx, cz);
+        engine.tryScheduleUpdate();
+        level.getServer().managedBlock(settled::isDone);
+        long lh = FNV_OFFSET;
+        for (LightLayer layer : LightLayer.values()) {
+            for (int sy = engine.getMinLightSection(); sy < engine.getMaxLightSection(); sy++) {
+                DataLayer d = engine.getLayerListener(layer).getDataLayerData(SectionPos.of(cx, sy, cz));
+                if (d == null) { lh = fnv(lh, -1L - sy); continue; }
+                for (int y = 0; y < 16; y++)
+                    for (int z = 0; z < 16; z++)
+                        for (int x = 0; x < 16; x++)
+                            lh = fnv(lh, d.get(x, y, z));
+            }
+        }
+        if (verbose) System.out.printf("[LatticeV] chunk=%d,%d light=%016x%n", cx, cz, lh);
+        return fnv(h, lh);
     }
 
     private static long fnv(long hash, long value) {

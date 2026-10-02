@@ -328,7 +328,7 @@ tasks.register("replayDiff") {
         // Scenario/hash keys go to BOTH runs; every other lattice.* key (carve, region, debug
         // flags) goes to the carved run only — a carve flag reaching vanilla would make every
         // gate pass trivially.
-        fun isSharedKey(k: String) = k.endsWith("Scenario") || k == "lattice.hashBlocks" || k == "lattice.hashVerbose"
+        fun isSharedKey(k: String) = k.endsWith("Scenario") || k.startsWith("lattice.hash")
         val latticeKeys = System.getProperties().stringPropertyNames().filter { it.startsWith("lattice.") }.sorted()
         val parallelArgs = latticeKeys.filter { !isSharedKey(it) }.map { "-D$it=${System.getProperty(it)}" }
 

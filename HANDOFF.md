@@ -1,4 +1,4 @@
-# HANDOFF — session 62b (2026-10-01)
+# HANDOFF — session 62c (2026-10-01)
 
 **State: COMMITTED and GREEN.** 213 tests, full matrix 24 gates PASS. **§2.5 (sub-track D) CLOSED:**
 every vanilla scheduled-tick and block-event queue is Lattice-owned under
@@ -15,8 +15,8 @@ regions=1 and `-Dlattice.regions=4 -Dlattice.schedCores=4`. Negative controls
 matrix. Both are local (build/ is gitignored).
 
 **Next (scope-triaged against lattice-design.md):**
-1. E-lighting: add light data to the block hash, gate at regions=1/4. Vanilla 26.1 light data is
-   already chunk-owned (Starlight-style §2.4); propagation is mod policy. Expect a gate, not a carve.
+1. ~~E-lighting~~ DONE 62c: `-Dlattice.hashLight` in both blockTick gates (DECISIONS 62c). Open:
+   end-of-tick light settle barrier once a carved mechanic reads light.
 2. B2 GameRules freeze (§2.7 enforcement).
 3. Mod loader + event bus (§2.8) + redstone partition hook (§2.5b) — one track, mod-facing API.
 4. Honest-scope gaps: regionForChunk vs split/merge, density split partition, MergeSystem.
@@ -480,7 +480,7 @@ Carried forward from session 55 (all still hold) **plus new ones from sessions 5
     overworld only; modelled states are air, water and inert full blocks — anything else falls
     back per component. Fire, redstone, pistons still untouched.
   - **D — CLOSED (session 62b):** all scheduled ticks + block events engine-owned; see top.
-  - **E — lighting (§2.4), event bus (§2.8):** NOT STARTED. Registries (§2.7) already closed.
+  - **E — lighting (§2.4): DONE as oracle gate (62c).** Event bus (§2.8): with the mod loader. Registries (§2.7) already closed.
     Advisor's read this session: event bus is mod-facing API surface with no vanilla baseline to
     diff against — it only means something once mods exist, so it belongs next to the mod loader,
     not in this diff-against-vanilla cleanse phase. Lighting needs a hasher extension first
