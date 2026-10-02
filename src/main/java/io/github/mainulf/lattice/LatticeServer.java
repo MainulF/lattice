@@ -294,6 +294,9 @@ public final class LatticeServer implements AutoCloseable {
     // given dimension; no drift concern. Initialised to Integer.MIN_VALUE as sentinel.
     private int cachedMinY = Integer.MIN_VALUE;
 
+    /** §3 mods loaded from {@code -Dlattice.modsDir}; {@link io.github.mainulf.lattice.mod.LoadedMods#EMPTY} if unset. */
+    private final io.github.mainulf.lattice.mod.LoadedMods mods;
+
     // Dynamic split/merge policy state (used only when DYNAMIC_SPLIT_MERGE is set).
     // All fields are only written/read on the GlobalTickThread (the thread that calls tick()),
     // so no synchronisation is needed.
@@ -525,6 +528,19 @@ public final class LatticeServer implements AutoCloseable {
                 }
                 return java.util.List.of();
             });
+        }
+        // §3 mods: registered after every engine system, one fresh instance per region, then
+        // validated against the engine set (an intra-phase conflict is a startup error). Unset
+        // flag → nothing loaded, so every existing gate is untouched.
+        String modsDir = System.getProperty("lattice.modsDir");
+        this.mods = modsDir == null ? io.github.mainulf.lattice.mod.LoadedMods.EMPTY
+            : io.github.mainulf.lattice.mod.ModLoader.load(java.nio.file.Path.of(modsDir), LatticeServer.class.getClassLoader());
+        if (modsDir != null) {
+            for (PhaseScheduler s : schedulers) mods.install(s);
+            System.out.println("[Lattice] mods loaded: "
+                + mods.mods().stream().map(io.github.mainulf.lattice.mod.ModManifest::id).toList()
+                + " systems=" + mods.systems().stream().map(io.github.mainulf.lattice.mod.ModSystemSpec::id).toList()
+                + " regions=" + numRegions);
         }
         INSTANCE = this;
     }

@@ -50,7 +50,8 @@ public final class PhaseScheduler implements AutoCloseable {
         LatticeSystem system,
         Access access,
         Phase phase,
-        int priority
+        int priority,
+        boolean once
     ) {}
 
     private final List<Registration> registrations = new ArrayList<>();
@@ -249,7 +250,17 @@ public final class PhaseScheduler implements AutoCloseable {
      * Systems registered with {@link Access#OPAQUE} run serial with full store access.
      */
     public void register(String id, LatticeSystem system, Access access, Phase phase, int priority) {
-        registrations.add(new Registration(id, system, access, phase, priority));
+        registrations.add(new Registration(id, system, access, phase, priority, false));
+    }
+
+    /**
+     * Register a declared system that runs exactly once per tick even in parallel mode — never
+     * split into entity chunks. For systems driven by the inbox rather than by an entity query
+     * (§2.8 observation handlers): chunking would deliver each event once per chunk, or not at
+     * all when no entity matches the read set.
+     */
+    public void registerOnce(String id, LatticeSystem system, Access access, Phase phase, int priority) {
+        registrations.add(new Registration(id, system, access, phase, priority, true));
     }
 
     /**
@@ -262,15 +273,41 @@ public final class PhaseScheduler implements AutoCloseable {
         if (def == null) {
             throw new IllegalArgumentException(cls.getName() + " is missing @SystemDef");
         }
-        Access access;
+        register(id, system, accessOf(cls), def.phase(), def.priority());
+    }
+
+    /**
+     * The class's public static {@code ACCESS}, or {@link Access#OPAQUE} if it declares none
+     * (§3.3 enforcement gradient). An {@code ACCESS} that exists but is not public static — a
+     * Kotlin companion {@code val} without {@code @JvmField} — is an error, not a silent opaque.
+     */
+    public static Access accessOf(Class<?> cls) {
         try {
-            access = (Access) cls.getField("ACCESS").get(null);
+            return (Access) cls.getField("ACCESS").get(null);
         } catch (NoSuchFieldException e) {
-            access = Access.OPAQUE;
+            boolean declared;
+            try { cls.getDeclaredField("ACCESS"); declared = true; }
+            catch (NoSuchFieldException e2) { declared = false; }
+            if (declared) {
+                throw new IllegalStateException(cls.getName() + ".ACCESS is not public static"
+                    + " (Kotlin: annotate the companion val with @JvmField)");
+            }
+            return Access.OPAQUE;
         } catch (IllegalAccessException e) {
             throw new IllegalStateException("Cannot read ACCESS field on " + cls.getName(), e);
         }
-        register(id, system, access, def.phase(), def.priority());
+    }
+
+    /**
+     * Check every phase for unresolved intra-phase conflicts now, instead of at the first tick.
+     * The mod loader calls this after installing mod systems so a conflict is a startup error.
+     */
+    public void validate() {
+        for (Phase phase : Phase.values()) {
+            validateNoAmbiguities(registrations.stream().filter(r -> r.phase() == phase)
+                .sorted(Comparator.comparingInt(Registration::priority).thenComparing(Registration::id))
+                .toList());
+        }
     }
 
     /** Run one full tick: every phase in enum order, followed by BLOCK_FX cascade sub-phases. */
@@ -369,6 +406,8 @@ public final class PhaseScheduler implements AutoCloseable {
         for (Registration reg : inPhase) {
             if (reg.access().isOpaque()) {
                 futures.add(CompletableFuture.completedFuture(executeSystem(reg, inbox)));
+            } else if (reg.once()) {
+                futures.add(pool.submit(() -> executeSystem(reg, inbox)));
             } else {
                 // Hoist entity-type intersection to caller thread.
                 long[] matching = precomputeMatchingEntities(reg);

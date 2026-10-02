@@ -452,3 +452,25 @@ tasks.register("rebuildPatches") {
         logger.lifecycle("Rebuilt $count patch(es) in patches/server/")
     }
 }
+
+// ── Test mods (§3 mod loader) ─────────────────────────────────────────────────
+// Two real mod jars built from src/testmod, deliberately NOT on the test classpath: tests load
+// them from the jar files through ModLoader, so packaging + the shared mod class loader are
+// exercised for real. `drift` (Java) depends on `wind` (Kotlin) and uses wind's component class.
+val testmodSourceSet = sourceSets.create("testmod") {
+    compileClasspath += sourceSets.main.get().compileClasspath + sourceSets.main.get().output
+}
+fun testModJar(name: String, dir: String = "testmods") = tasks.register<Jar>("${name}ModJar") {
+    archiveFileName.set("$name.jar")
+    destinationDirectory.set(layout.buildDirectory.dir(dir))
+    from(testmodSourceSet.output) { include("io/github/mainulf/lattice/testmods/$name/**") }
+    from("src/testmod/manifests/$name")
+}
+val testModJars = listOf("wind", "drift").map { testModJar(it) }
+// Read-only live probe for replayDiff: -Dlattice.modsDir=<abs>/build/mods-probe must still PASS.
+val probeModJar = testModJar("probe", "mods-probe")
+tasks.named("runServer") { dependsOn(probeModJar) }
+tasks.test {
+    dependsOn(testModJars)
+    systemProperty("lattice.test.modJarDir", layout.buildDirectory.dir("testmods").get().asFile.absolutePath)
+}

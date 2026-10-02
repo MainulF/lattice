@@ -9,7 +9,8 @@ import java.util.TreeMap;
  * global thread before the tick; systems read it through {@link View#gameRules()}. A rule changed
  * mid-tick (a command block, a mod) is seen by systems from the next tick on — never half-way
  * through a phase, and identically in every region. MC-free: booleans are 0/1 ints, keys are the
- * rules' serialized ids.
+ * rules' ids from {@code GameRule.id()}: bare snake_case for vanilla ({@code "random_tick_speed"}),
+ * {@code "namespace:path"} for a modded rule.
  */
 public final class GameRuleSnapshot {
 

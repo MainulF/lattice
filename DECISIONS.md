@@ -4,6 +4,28 @@ Lightweight ADR log. Append a dated entry for every pinned choice.
 
 ---
 
+## 2026-10-01 (session 63a) — §3 mod loader
+
+**Decision:** `-Dlattice.modsDir` loads every jar carrying `lattice.mod.properties`
+(`id`, `version`, `entrypoint`, `depends`). Discovery order never reaches world state:
+- init order is a topological sort with ties broken by mod id;
+- system ids are `modId:name`, and the RNG key and same-priority tie-break both use the id (verified before building).
+
+**Mechanics:**
+- All mod jars share one `URLClassLoader`, so one mod's component class is the same `Class` in every mod.
+- `registerSystem` takes a factory, giving one instance per region.
+- Startup errors: a duplicate mod or system id, a missing dependency, a cycle, an intra-phase conflict (mod/mod or mod/engine, checked through the new `PhaseScheduler.validate()`), registration after init, and an `ACCESS` that isn't public static (a Kotlin companion missing `@JvmField`). That last case used to run silently opaque.
+- Mods register after engine systems, and the flag is unset by default, so existing gates are untouched.
+- Split regions reuse the pre-built `regions[]`, so mod systems survive split and merge.
+
+**Tests:** 9 in `ModLoaderTest`. Real `wind` (Kotlin) and `drift` (Java, uses wind's component) jars come from the `testmod` source set, deliberately kept off the test classpath. Per-tick hashes are identical across jar order × 1/4 cores. Negative control: flipping the id tie-break fails the ordering test.
+
+**Gates:** two new replayDiff gates: the read-only `probe` mod at regions=4 (ran 292×) and an empty mods dir. Full matrix: 26/26 PASS, 225 tests.
+
+**Also:** game-rule keys are `GameRule.id()`, i.e. bare snake_case (`random_tick_speed`); the B2 test and javadoc are fixed.
+
+---
+
 ## 2026-10-01 (session 62d) — B2: game rules frozen per tick
 
 **Decision:** systems read game rules only through `View.gameRules()`, an immutable MC-free
