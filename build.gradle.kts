@@ -1,3 +1,4 @@
+import java.security.MessageDigest
 import java.util.zip.ZipInputStream
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
@@ -344,7 +345,41 @@ tasks.register("replayDiff") {
         // (§2 sub-track C entity-lifecycle-ownership oracle).
         val scenarioArgs = latticeKeys.filter { isSharedKey(it) && it != "lattice.hashVerbose" }.map { "-D$it=${System.getProperty(it)}" }
 
-        val vanilla = captureHashes("vanilla", scenarioArgs + verboseArgs)
+        // Vanilla baseline cache: the vanilla run is a pure function of the compiled server (main
+        // + patchedMc classes, main resources), this script, the tick count and its own flags —
+        // runServer deletes the world first. Keyed on all of them, so any rebuild misses.
+        // -PreplayDiffFresh ignores (and refreshes) the cache.
+        fun vanillaKey(args: List<String>): String {
+            val md = MessageDigest.getInstance("SHA-256")
+            md.update("ticks=$ticks args=$args\n".toByteArray())
+            md.update(buildFile.readBytes())
+            val buildDir = layout.buildDirectory.get().asFile
+            listOf("classes/java/main", "classes/kotlin/main", "classes/java/patchedMc", "resources/main").forEach { rel ->
+                val root = buildDir.resolve(rel)
+                if (root.exists()) root.walkTopDown().filter { it.isFile }
+                    .sortedBy { it.relativeTo(root).invariantSeparatorsPath }
+                    .forEach { f ->
+                        md.update("$rel/${f.relativeTo(root).invariantSeparatorsPath}\n".toByteArray())
+                        md.update(f.readBytes())
+                    }
+            }
+            return md.digest().joinToString("") { "%02x".format(it) }
+        }
+        val vanillaArgs = scenarioArgs + verboseArgs
+        val cacheFile = File(outputDir, "cache/vanilla-${vanillaKey(vanillaArgs)}.log")
+        val vanilla = if (cacheFile.exists() && !project.hasProperty("replayDiffFresh")) {
+            logger.lifecycle("[replayDiff] ▶ vanilla: cached baseline ${cacheFile.name}")
+            cacheFile.copyTo(File(outputDir, "vanilla.log"), overwrite = true)
+            cacheFile.readLines().filter { "[Lattice] tick=" in it && "hash=" in it }
+                .map { it.substringAfter("[Lattice] ").trim() }
+        } else {
+            captureHashes("vanilla", vanillaArgs).also { hashes ->
+                if (hashes.size.toString() == ticks) {
+                    cacheFile.parentFile.mkdirs()
+                    File(outputDir, "vanilla.log").copyTo(cacheFile, overwrite = true)
+                }
+            }
+        }
         val carved  = captureHashes("carved",  listOf("-PlatticeMoveCarve", "-PlatticeAgeCarve", "-PlatticePickupCarve", "-PlatticeFireCarve", "-PlatticeHealthCarve") + parallelArgs + scenarioArgs + verboseArgs)
 
         check(vanilla.isNotEmpty()) {
