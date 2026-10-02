@@ -55,14 +55,53 @@ are not public static fields in JVM bytecode. The scheduler's reflection registr
 harness hash is still flat (opaque systems are deterministic), so the regression is
 invisible without an explicit `assertFalse(MySystem.ACCESS.isOpaque)` check.
 
-### 3. Register with the scheduler
+### 3. Package as a mod
+
+A mod is a jar with `lattice.mod.properties` at its root:
+
+```properties
+id=mymod                       # [a-z][a-z0-9_]*
+version=1.0.0
+entrypoint=com.example.MyMod   # implements LatticeMod (class or Kotlin object)
+depends=othermod               # optional, comma-separated
+```
 
 ```kotlin
-// Reflection path (reads @SystemDef + ACCESS field):
-scheduler.register("MySystem", MySystem())
+class MyMod : LatticeMod {
+    override fun init(ctx: ModContext) {
+        ctx.registerSystem("my_system") { MySystem() }   // id becomes "mymod:my_system"
+    }
+}
+```
 
-// Or explicit path (bypasses reflection, same result):
-scheduler.register("MySystem", MySystem(), MySystem.ACCESS, Phase.MOVEMENT, 50)
+Start the server with `-Dlattice.modsDir=<dir>`. Rules the loader enforces at startup:
+- Init order is dependency order, ties by mod id — never jar/file order. System ids are
+  namespaced, and the RNG stream and same-priority order key on them.
+- The factory is called once per region; don't share mutable state between instances.
+- An intra-phase access conflict with another mod or an engine system is a startup error.
+- `ACCESS` without `@JvmField` is an error (it would otherwise silently run opaque).
+- Anything registered after `init` returns throws.
+- All mod jars share one class loader: depend on another mod's component classes directly.
+
+### Events (§2.8) — no synchronous world mutation
+
+This is a deliberate break from Forge/Fabric buses:
+- **Decision events** (`ctx.onDecision(DecisionEvent.of("ns:name"), priority) { view, context, value -> newValue }`):
+  handlers fold over a value in `(priority, mod id)` order and return a value — no writes.
+  Publishers call `ctx.events.decide(event, view, context, initial)` from a system.
+- **Observation events** (`ctx.onObservation(name, MyEvent::class.java, access, phase, priority) { view, commit, e -> }`):
+  any payload sent with `commit.message(region, event)` is delivered next tick, once per region,
+  sorted by the event's natural order (`MyEvent : Comparable<MyEvent>`). The handler may stage
+  writes through `commit`, nothing else.
+- **Partition hook (§2.5b):** `ctx.setBlockUpdatePartitioner(p)` splits BLOCK_FX cascades into
+  independent networks. At most one mod may set one; the engine checks it is a true partition,
+  but independence is your contract.
+
+Without the loader (tests, tools), register directly:
+
+```kotlin
+scheduler.register("MySystem", MySystem())                                    // reflection path
+scheduler.register("MySystem", MySystem(), MySystem.ACCESS, Phase.MOVEMENT, 50) // explicit
 ```
 
 ---

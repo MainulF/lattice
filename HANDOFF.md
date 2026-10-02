@@ -1,4 +1,22 @@
-# HANDOFF — session 62d (2026-10-01)
+# HANDOFF — session 63 (2026-10-01)
+
+**State: COMMITTED and GREEN.** 230 tests; full matrix 26 gates PASS at 63b. Done this session:
+§3 mod loader (63a: deterministic jar discovery, shared class loader, startup validation; gates
+`-Dlattice.modsDir=build/mods-probe|mods-empty -Dlattice.regions=4 -Dlattice.schedCores=4`) and
+§2.8 event bus + §2.5(b) partition hook (63b: decision events fold in (priority, mod id,
+subscription order); observation events via per-region `registerOnce`; at most one mod
+partitioner, checked to be a true partition). DECISIONS 63a/63b.
+
+**Tooling:** `build/rd.sh <flags> [-- pattern]` = one targeted replayDiff + carved-log grep;
+`build/gates.sh` = full matrix (local, build/ is gitignored). Full matrix only at milestones.
+
+**Next:**
+1. Chunk ownership unification: split/merge moves chunks, never entities (`ecs/ChunkOwnership`).
+2. Falls apply order across regions (cross-chunk falls scenario + seq merge).
+3. Vanilla-baseline cache for replayDiff — validate cached vs fresh once.
+4. MergeSystem: `ItemEntity.target` (MergeTarget); scan order argued out of scope.
+
+## Previous session (62d, 2026-10-01) — superseded, kept for context
 
 **State: COMMITTED and GREEN.** 216 tests; full matrix 24 gates PASS at 62b (62c/62d ran targeted gates — rerun the full matrix at the next milestone). **§2.5 (sub-track D) CLOSED:**
 every vanilla scheduled-tick and block-event queue is Lattice-owned under

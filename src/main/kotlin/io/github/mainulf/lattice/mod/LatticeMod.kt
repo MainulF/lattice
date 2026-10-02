@@ -1,6 +1,7 @@
 package io.github.mainulf.lattice.mod
 
 import io.github.mainulf.lattice.ecs.Access
+import io.github.mainulf.lattice.ecs.BlockUpdatePartitioner
 import io.github.mainulf.lattice.ecs.LatticeSystem
 import io.github.mainulf.lattice.ecs.Phase
 import java.util.function.Supplier
@@ -32,4 +33,31 @@ interface ModContext {
 
     /** As above, reading phase/priority from `@SystemDef` and access from the static `ACCESS`. */
     fun registerSystem(name: String, factory: Supplier<LatticeSystem>)
+
+    /**
+     * §2.8 decision event: [handler] transforms the value whenever any system calls
+     * [EventBus.decide] for [event]. Handlers run in (priority, mod id, subscription order) —
+     * independent of load order.
+     */
+    fun <C, T> onDecision(event: DecisionEvent<C, T>, priority: Int, handler: DecisionHandler<C, T>)
+
+    /**
+     * §2.8 observation event: every inbox payload of [type] (sent with `commit.message`) is
+     * handed to [handler] in [phase], once per region per tick — never once per entity chunk —
+     * in the payloads' natural order, so delivery order does not depend on which region sent
+     * them. [access] declares what the handler reads and writes, like a system.
+     */
+    fun <E : Comparable<E>> onObservation(name: String, type: Class<E>, access: Access, phase: Phase,
+                                          priority: Int, handler: ObservationHandler<E>)
+
+    /** The decision bus, for publishing from this mod's systems at tick time (frozen after init). */
+    val events: EventBus
+
+    /**
+     * §2.5(b) redstone wall: split each BLOCK_FX cascade batch into independent networks that may
+     * run in parallel. The engine checks every update lands in exactly one partition; it cannot
+     * check that partitions are truly independent — that is the mod's contract. At most one mod
+     * may install a partitioner.
+     */
+    fun setBlockUpdatePartitioner(partitioner: BlockUpdatePartitioner)
 }

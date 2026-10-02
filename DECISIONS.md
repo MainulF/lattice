@@ -4,6 +4,26 @@ Lightweight ADR log. Append a dated entry for every pinned choice.
 
 ---
 
+## 2026-10-01 (session 63b) — §2.8 event bus + §2.5(b) partition hook
+
+**Decision:** both event kinds go through `ModContext`, and both are frozen at the end of init.
+- **Decision events** (`DecisionEvent<C,T>`, id `ns:name`): `EventBus.decide` folds the handlers in (priority, mod id, subscription order), never in init or jar order. Subscribing after init, or deciding before the freeze, throws.
+- **Observation events** are inbox payloads of a `Comparable` type. The handler is a system registered with `PhaseScheduler.registerOnce`, so it runs once per region per tick, not once per entity chunk under parallelism, and it receives payloads sorted naturally (independent of the sending region). It needs a non-opaque `Access`, like any system.
+- **Partition hook:** `setBlockUpdatePartitioner`, at most one mod; a second mod throws naming both. Every partition is checked (an identity multiset plus a per-part position sort), and a dropped, duplicated or invented update throws. Independence of the parts can't be checked; that is the mod's contract.
+
+**Tests:** 5 in `EventBusTest`:
+- the decision fold equals 18, not the init-order 19, for every discovery order;
+- observation across 2 regions at parallelism 4, where the order is visible and each event is handled exactly once;
+- partition validation.
+
+Negative control: removing the sort in `EventBus.freeze` fails the decision test.
+
+**Gaps (honest scope):**
+- The engine publishes no decision events of its own yet; the bus is mod-to-mod until a carved mechanic needs a hook.
+- There is no live gate for a mod partitioner on a real BLOCK_FX cascade, only unit coverage of the partition check.
+
+---
+
 ## 2026-10-01 (session 63a) — §3 mod loader
 
 **Decision:** `-Dlattice.modsDir` loads every jar carrying `lattice.mod.properties`

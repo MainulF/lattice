@@ -1,6 +1,7 @@
 package io.github.mainulf.lattice.mod;
 
 import io.github.mainulf.lattice.ecs.Access;
+import io.github.mainulf.lattice.ecs.BlockUpdatePartitioner;
 import io.github.mainulf.lattice.ecs.ComponentStore;
 import io.github.mainulf.lattice.ecs.LatticeRng;
 import io.github.mainulf.lattice.ecs.LatticeSystem;
@@ -123,17 +124,17 @@ public final class ModLoader {
     public static LoadedMods initialize(Collection<ModManifest> manifests, ClassLoader cl, AutoCloseable owned) {
         LatticeRng.assertNotInSystemThread();
         List<ModManifest> ordered = resolveOrder(manifests);
-        List<ModSystemSpec> systems = new ArrayList<>();
-        Set<String> ids = new HashSet<>();
+        Shared shared = new Shared();
         List<Registrar> registrars = new ArrayList<>();
         for (ModManifest m : ordered) {
             LatticeMod mod = instantiate(m, cl);
-            Registrar ctx = new Registrar(m.id(), systems, ids);
+            Registrar ctx = new Registrar(m.id(), shared);
             registrars.add(ctx);
             mod.init(ctx);
         }
         registrars.forEach(Registrar::freeze);
-        LoadedMods loaded = new LoadedMods(ordered, systems, owned);
+        shared.bus.freeze();
+        LoadedMods loaded = new LoadedMods(ordered, shared.systems, shared.bus, shared.partitioner, owned);
         // Mod-vs-mod conflicts fail here, naming both namespaced ids; mod-vs-engine conflicts
         // fail when the host installs into a scheduler that already holds engine systems.
         try (PhaseScheduler probe = new PhaseScheduler(new ComponentStore())) {
@@ -160,35 +161,52 @@ public final class ModLoader {
         }
     }
 
+    /** State every mod's {@link Registrar} writes into during init. */
+    private static final class Shared {
+        final List<ModSystemSpec> systems = new ArrayList<>();
+        final Set<String> ids = new HashSet<>();
+        final EventBus bus = new EventBus();
+        BlockUpdatePartitioner partitioner;
+        String partitionerMod;
+    }
+
     /** The {@link ModContext} handed to one mod's init; frozen afterwards. */
     static final class Registrar implements ModContext {
         private final String modId;
-        private final List<ModSystemSpec> systems;
-        private final Set<String> ids;
+        private final Shared shared;
         private boolean frozen;
 
-        Registrar(String modId, List<ModSystemSpec> systems, Set<String> ids) {
+        Registrar(String modId, Shared shared) {
             this.modId = modId;
-            this.systems = systems;
-            this.ids = ids;
+            this.shared = shared;
         }
 
         void freeze() { frozen = true; }
 
+        private void checkOpen(String what) {
+            if (frozen) {
+                throw new IllegalStateException("Mod '" + modId + "' " + what
+                    + " after init — registries are frozen (§2.7)");
+            }
+        }
+
         @Override public String getModId() { return modId; }
+
+        @Override public EventBus getEvents() { return shared.bus; }
 
         @Override
         public void registerSystem(String name, Supplier<LatticeSystem> factory, Access access, Phase phase, int priority) {
-            if (frozen) {
-                throw new IllegalStateException("Mod '" + modId + "' registered system '" + name
-                    + "' after init — registries are frozen (§2.7)");
-            }
+            add(name, factory, access, phase, priority, false);
+        }
+
+        private void add(String name, Supplier<LatticeSystem> factory, Access access, Phase phase, int priority, boolean once) {
+            checkOpen("registered system '" + name + "'");
             if (!ModManifest.ID.matcher(name).matches()) {
                 throw new IllegalArgumentException("Mod '" + modId + "': bad system name '" + name + "'");
             }
             String id = modId + ":" + name;
-            if (!ids.add(id)) throw new IllegalStateException("Duplicate system id '" + id + "'");
-            systems.add(new ModSystemSpec(id, modId, factory, access, phase, priority));
+            if (!shared.ids.add(id)) throw new IllegalStateException("Duplicate system id '" + id + "'");
+            shared.systems.add(new ModSystemSpec(id, modId, factory, access, phase, priority, once));
         }
 
         @Override
@@ -205,6 +223,38 @@ public final class ModLoader {
                 throw new IllegalStateException("Mod '" + modId + "': " + e.getMessage(), e);
             }
             registerSystem(name, factory, access, def.phase(), def.priority());
+        }
+
+        @Override
+        public <C, T> void onDecision(DecisionEvent<C, T> event, int priority, DecisionHandler<C, T> handler) {
+            checkOpen("subscribed to " + event.id());
+            shared.bus.subscribe(modId, event, priority, handler);
+        }
+
+        @Override
+        public <E extends Comparable<? super E>> void onObservation(String name, Class<E> type, Access access, Phase phase,
+                                                           int priority, ObservationHandler<E> handler) {
+            if (access.isOpaque()) {
+                throw new IllegalArgumentException("Mod '" + modId + "': observation handler '" + name
+                    + "' must declare its access");
+            }
+            add(name, () -> (view, commit) -> {
+                List<E> events = new ArrayList<>();
+                for (Object o : view.inbox()) if (type.isInstance(o)) events.add(type.cast(o));
+                events.sort(null);
+                for (E e : events) handler.observe(view, commit, e);
+            }, access, phase, priority, true);
+        }
+
+        @Override
+        public void setBlockUpdatePartitioner(BlockUpdatePartitioner partitioner) {
+            checkOpen("set a block-update partitioner");
+            if (shared.partitioner != null) {
+                throw new IllegalStateException("Mods '" + shared.partitionerMod + "' and '" + modId
+                    + "' both set a block-update partitioner; at most one may");
+            }
+            shared.partitioner = partitioner;
+            shared.partitionerMod = modId;
         }
     }
 }

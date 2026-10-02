@@ -6,6 +6,9 @@ import io.github.mainulf.lattice.ecs.Phase;
 
 import java.util.function.Supplier;
 
-/** A mod system registration: {@code factory} makes one instance per region scheduler. */
+/**
+ * A mod system registration: {@code factory} makes one instance per region scheduler.
+ * {@code once} systems (observation handlers) are never split into entity chunks.
+ */
 public record ModSystemSpec(String id, String modId, Supplier<LatticeSystem> factory,
-                            Access access, Phase phase, int priority) {}
+                            Access access, Phase phase, int priority, boolean once) {}
