@@ -7,10 +7,10 @@ package io.github.mainulf.lattice.ecs;
  *
  * <p>{@code triggerTick} and {@code seq} are copied verbatim from the {@code ScheduledTick}
  * vanilla built for the call ({@code gameTime + delay} and the level's global sub-tick counter),
- * so the drain order {@code (triggerTick, seq)} is vanilla's own {@code DRAIN_ORDER} — fluid
- * ticks all share {@code TickPriority.NORMAL}, so priority never breaks a tie.
+ * and {@code priority} is the {@code TickPriority} value, so the drain order
+ * {@code (triggerTick, priority, seq)} is vanilla's own {@code ScheduledTick.DRAIN_ORDER}.
  *
  * @param fluidTypeId opaque fluid registry ID (water source vs flowing water are distinct
  *                    types, and vanilla dedups per {@code (pos, type)}, not per position)
  */
-public record PendingFluidTick(int x, int y, int z, int fluidTypeId, long triggerTick, long seq) {}
+public record PendingFluidTick(int x, int y, int z, int fluidTypeId, long triggerTick, int priority, long seq) {}

@@ -152,10 +152,26 @@ public final class LatticeServer implements AutoCloseable {
      * vanilla's {@code LevelTicks}, so vanilla never fires a water tick; {@link FluidTickResolver}
      * decides when each is due and what it does, from engine-owned block storage.
      *
-     * @see #resolveFluidTicks(Level)
+     * @see #resolveFluidTicks
      */
     public static final boolean FLUID_CARVED =
         System.getProperty("lattice.fluidCarved") != null;
+
+    /**
+     * {@code -Dlattice.fluidStrict}: throw if any due water tick is handed back to vanilla —
+     * an unmodelled/uncaptured component, or a read-set mismatch at commit. Gate mode: proves
+     * the oracle's water ran through {@link FluidTickResolver}, not through the fallback.
+     */
+    public static final boolean FLUID_STRICT =
+        System.getProperty("lattice.fluidStrict") != null;
+
+    /**
+     * {@code -Dlattice.fluidForceFallback}: resolve nothing — hand every due water tick to
+     * vanilla's {@code tickFluid}, in Lattice's drain order. Isolates the host plumbing (queue,
+     * dedup, drain order, chunk predicate) from the water model.
+     */
+    public static final boolean FLUID_FORCE_FALLBACK =
+        System.getProperty("lattice.fluidForceFallback") != null;
 
     /**
      * Set via {@code -Dlattice.dynamicSplitMerge} to install a {@link RegionCoordinator.SplitMergePolicy}
@@ -283,6 +299,12 @@ public final class LatticeServer implements AutoCloseable {
     // including re-entrantly while resolveFluidTicks applies its results through vanilla
     // setBlock) and drained only by resolveFluidTicks on that same thread — single-owner.
     private final List<PendingFluidTick>[] pendingFluids;
+    // Vanilla's LevelChunkTicks.ticksPerPosition: the (pos, type) keys of pendingFluids[i].
+    private final Set<FluidTickKey>[] pendingFluidKeys;
+    // Built from vanilla's registries on the first resolve, then frozen (§2.7).
+    private FluidProps fluidProps;
+
+    private record FluidTickKey(int x, int y, int z, int fluidTypeId) {}
 
     /** Single-region constructor (Phase 0–4 backward-compatible). */
     public LatticeServer() { this(1); }
@@ -308,6 +330,9 @@ public final class LatticeServer implements AutoCloseable {
         @SuppressWarnings("unchecked")
         List<PendingFluidTick>[] pendingFluidsInit = new List[numRegions];
         this.pendingFluids = pendingFluidsInit;
+        @SuppressWarnings("unchecked")
+        Set<FluidTickKey>[] pendingFluidKeysInit = new Set[numRegions];
+        this.pendingFluidKeys = pendingFluidKeysInit;
 
         for (int i = 0; i < numRegions; i++) {
             stores[i]        = new ComponentStore();
@@ -317,6 +342,7 @@ public final class LatticeServer implements AutoCloseable {
             pendingFalls[i]   = new ArrayList<>();
             resolvedFalls[i]  = new ArrayList<>();
             pendingFluids[i]  = new ArrayList<>();
+            pendingFluidKeys[i] = new HashSet<>();
             coordinator.addRegion(regions[i]);
         }
 
@@ -768,8 +794,13 @@ public final class LatticeServer implements AutoCloseable {
                 }
                 int newStateId = net.minecraft.world.level.block.Block.getId(
                     state.getFluidState().createLegacyBlock());
+                // Only snapshots that captured the chunk: a write into an uncaptured one would
+                // create an all-air section that its later capture (putIfAbsent) keeps.
+                int fcx = Math.floorDiv(r.x(), 16), fcz = Math.floorDiv(r.z(), 16);
                 for (int ri = 0; ri < numRegions; ri++) {
-                    blockSnapshots[ri].applyBlockWrite(r.x(), r.y(), r.z(), newStateId);
+                    if (blockSnapshots[ri].hasChunk(fcx, fcz)) {
+                        blockSnapshots[ri].applyBlockWrite(r.x(), r.y(), r.z(), newStateId);
+                    }
                 }
             }
             resolvedFalls[i].clear();
@@ -934,24 +965,190 @@ public final class LatticeServer implements AutoCloseable {
      *
      * <p><b>Thread safety:</b> GlobalTickThread only.
      */
-    public static void stageFluidSchedule(int x, int y, int z, int fluidTypeId, long triggerTick, long seq) {
+    public static void stageFluidSchedule(int x, int y, int z, int fluidTypeId, long triggerTick,
+                                          int priority, long seq) {
         LatticeServer inst = INSTANCE;
         if (!FLUID_CARVED || inst == null) return;
-        List<PendingFluidTick> q = inst.pendingFluids[inst.regionForChunk(Math.floorDiv(x, 16), Math.floorDiv(z, 16))];
-        for (PendingFluidTick p : q) {
-            if (p.x() == x && p.y() == y && p.z() == z && p.fluidTypeId() == fluidTypeId) return;
+        int ri = inst.regionForChunk(Math.floorDiv(x, 16), Math.floorDiv(z, 16));
+        if (inst.pendingFluidKeys[ri].add(new FluidTickKey(x, y, z, fluidTypeId))) {
+            inst.pendingFluids[ri].add(new PendingFluidTick(x, y, z, fluidTypeId, triggerTick, priority, seq));
         }
-        q.add(new PendingFluidTick(x, y, z, fluidTypeId, triggerTick, seq));
     }
 
     /** Lattice-side answer to {@code LevelTicks.hasScheduledTick} for carved water ticks. */
     public static boolean hasPendingFluidTick(int x, int y, int z, int fluidTypeId) {
         LatticeServer inst = INSTANCE;
         if (!FLUID_CARVED || inst == null) return false;
-        for (PendingFluidTick p : inst.pendingFluids[inst.regionForChunk(Math.floorDiv(x, 16), Math.floorDiv(z, 16))]) {
-            if (p.x() == x && p.y() == y && p.z() == z && p.fluidTypeId() == fluidTypeId) return true;
+        int ri = inst.regionForChunk(Math.floorDiv(x, 16), Math.floorDiv(z, 16));
+        return inst.pendingFluidKeys[ri].contains(new FluidTickKey(x, y, z, fluidTypeId));
+    }
+
+    /**
+     * The patch-only half of the water carve. {@code src/} compiles against unpatched vanilla,
+     * where these are private or protected; the {@code ServerLevel} patch implements this with
+     * the {@code FlowingFluid} accessors it adds.
+     */
+    public interface FluidHost {
+        /** {@code FlowingFluid.canHoldAnyFluid} (private static in vanilla). */
+        boolean canHoldAnyFluid(net.minecraft.world.level.block.state.BlockState state);
+        int waterTickDelay();
+        int waterDropOff();
+        int waterSlopeFindDistance();
+        /** {@code WaterFluid.canConvertToSource} — the {@code WATER_SOURCE_CONVERSION} game rule. */
+        boolean waterCanConvertToSource();
+        /** Vanilla's own {@code ServerLevel.tickFluid} — the fallback. */
+        void tickFluid(net.minecraft.core.BlockPos pos, net.minecraft.world.level.material.Fluid type);
+        /**
+         * {@code FlowingFluid.spreadTo(level, pos, level.getBlockState(pos), direction, target)}
+         * on {@code ticking}.
+         */
+        void spreadTo(net.minecraft.core.BlockPos pos, net.minecraft.core.Direction direction,
+                      net.minecraft.world.level.material.FluidState target,
+                      net.minecraft.world.level.material.Fluid ticking);
+    }
+
+    /**
+     * Run this tick's Lattice-owned water ticks (§2.5 sub-track D, fluids). Called by the
+     * {@code ServerLevel.tick} patch at vanilla's own fluid-drain point, right after
+     * {@code fluidTicks.tick} (which no longer holds any water), overworld only, on the
+     * GlobalTickThread.
+     *
+     * <p>Compute: {@link FluidTickResolver} resolves every due tick against the region
+     * snapshots, routed by {@link #regionForChunk}. Commit: each resolved tick's read set is
+     * checked against the live level first; if it matches, its ops are applied through the real
+     * vanilla calls (so neighbour updates and the re-entrant schedules they trigger happen in
+     * vanilla order); if not — or if the resolver could not model the tick — vanilla's own
+     * {@code tickFluid} runs it, and every later tick of that component too. Snapshots are then
+     * brought up to date from the level at every position the tick could have written.
+     *
+     * @param tickable         vanilla's chunk-level tick predicate
+     * @param visibleChunkKeys every FULL chunk; any not yet captured is captured first, so the
+     *                         snapshots cover every chunk a due tick could read
+     */
+    public static void resolveFluidTicks(Level level, long gameTime, FluidTickResolver.ChunkTickable tickable,
+                                         long[] visibleChunkKeys, FluidHost host) {
+        LatticeServer inst = INSTANCE;
+        if (!FLUID_CARVED || inst == null) return;
+        inst.resolveFluidTicksImpl(level, gameTime, tickable, visibleChunkKeys, host);
+    }
+
+    private void resolveFluidTicksImpl(Level level, long gameTime, FluidTickResolver.ChunkTickable tickable,
+                                       long[] visibleChunkKeys, FluidHost host) {
+        if (fluidProps == null) {
+            fluidProps = LatticeFluidProps.build(host::canHoldAnyFluid, host.waterTickDelay(),
+                host.waterDropOff(), host.waterSlopeFindDistance());
         }
-        return false;
+        for (long key : visibleChunkKeys) {
+            int cx = ChunkPos.getX(key), cz = ChunkPos.getZ(key);
+            RegionBlockSnapshot snap = blockSnapshots[regionForChunk(cx, cz)];
+            if (!snap.hasChunk(cx, cz)) snap.capture(level, Set.of(key));
+        }
+
+        List<PendingFluidTick> due = FluidTickResolver.drainDue(pendingFluids, gameTime, tickable,
+            FluidTickResolver.MAX_TICKS);
+        if (due.isEmpty()) return;
+        for (PendingFluidTick p : due) {
+            pendingFluidKeys[regionForChunk(Math.floorDiv(p.x(), 16), Math.floorDiv(p.z(), 16))]
+                .remove(new FluidTickKey(p.x(), p.y(), p.z(), p.fluidTypeId()));
+        }
+
+        int minY = level.getMinY(), maxY = level.getMaxY();
+        FluidBlockView view = (x, y, z) -> {
+            if (y < minY || y > maxY) return FluidBlockView.UNCAPTURED;
+            int cx = Math.floorDiv(x, 16), cz = Math.floorDiv(z, 16);
+            RegionBlockSnapshot snap = blockSnapshots[regionForChunk(cx, cz)];
+            return snap.hasChunk(cx, cz) ? snap.blockStateId(x, y, z) : FluidBlockView.UNCAPTURED;
+        };
+        FluidTickResolver.Result r = FluidTickResolver.resolve(due, view, fluidProps,
+            host.waterCanConvertToSource(), FLUID_FORCE_FALLBACK, false);
+
+        boolean[] desynced = new boolean[r.components()];
+        int applied = 0, fallback = 0, desync = 0;
+        String firstDesync = null;
+        net.minecraft.core.BlockPos.MutableBlockPos m = new net.minecraft.core.BlockPos.MutableBlockPos();
+        for (FluidTickResolver.ResolvedTick t : r.ticks()) {
+            PendingFluidTick e = t.entry();
+            if (t.modelled() && !desynced[t.component()]) {
+                int[] reads = t.reads();
+                int bad = -1;
+                for (int i = 0; i < reads.length && bad < 0; i += 4) {
+                    m.set(reads[i], reads[i + 1], reads[i + 2]);
+                    if (net.minecraft.world.level.block.Block.getId(level.getBlockState(m)) != reads[i + 3]) bad = i;
+                }
+                if (bad < 0) {
+                    for (FluidOp op : t.ops()) applyFluidOp(level, op, host);
+                    for (FluidOp op : t.ops()) {
+                        if (op.kind() == FluidOp.SET || op.kind() == FluidOp.SPREAD) {
+                            mirrorBlockToSnapshots(level, op.x(), op.y(), op.z());
+                        }
+                    }
+                    applied++;
+                    continue;
+                }
+                desynced[t.component()] = true;
+                desync++;
+                if (firstDesync == null) {
+                    firstDesync = reads[bad] + "," + reads[bad + 1] + "," + reads[bad + 2]
+                        + " assumed " + reads[bad + 3];
+                }
+                // Self-heal: whatever made the snapshot stale, re-read everything this tick read.
+                for (int i = 0; i < reads.length; i += 4) {
+                    mirrorBlockToSnapshots(level, reads[i], reads[i + 1], reads[i + 2]);
+                }
+            }
+            host.tickFluid(new net.minecraft.core.BlockPos(e.x(), e.y(), e.z()),
+                BuiltInRegistries.FLUID.byId(e.fluidTypeId()));
+            fallback++;
+            // Vanilla's water tick writes at most the position, below it and its four sides.
+            mirrorBlockToSnapshots(level, e.x(), e.y(), e.z());
+            mirrorBlockToSnapshots(level, e.x(), e.y() - 1, e.z());
+            mirrorBlockToSnapshots(level, e.x(), e.y(), e.z() - 1);
+            mirrorBlockToSnapshots(level, e.x(), e.y(), e.z() + 1);
+            mirrorBlockToSnapshots(level, e.x() - 1, e.y(), e.z());
+            mirrorBlockToSnapshots(level, e.x() + 1, e.y(), e.z());
+        }
+
+        int[] queued = new int[numRegions];
+        for (int i = 0; i < numRegions; i++) queued[i] = pendingFluids[i].size();
+        System.out.println("[Lattice] fluid gameTime=" + gameTime + " due=" + due.size()
+            + " applied=" + applied + " fallback=" + fallback + " desync=" + desync
+            + " components=" + r.components() + " queued=" + Arrays.toString(queued)
+            + (r.firstBail() != null ? " bail=" + r.firstBail() : "")
+            + (firstDesync != null ? " firstDesync=" + firstDesync : ""));
+        if (FLUID_STRICT && fallback > 0) {
+            throw new IllegalStateException("[Lattice] fluidStrict: " + fallback + " of " + due.size()
+                + " water ticks fell back to vanilla at gameTime=" + gameTime
+                + " (bail=" + r.firstBail() + ", firstDesync=" + firstDesync + ")");
+        }
+    }
+
+    private static void applyFluidOp(Level level, FluidOp op, FluidHost host) {
+        net.minecraft.core.BlockPos pos = new net.minecraft.core.BlockPos(op.x(), op.y(), op.z());
+        switch (op.kind()) {
+            case FluidOp.SET -> level.setBlock(pos,
+                net.minecraft.world.level.block.Block.stateById(op.stateId()), 3);
+            case FluidOp.SCHEDULE -> level.scheduleTick(pos,
+                BuiltInRegistries.FLUID.byId(op.fluidTypeId()), op.delay());
+            case FluidOp.SPREAD -> host.spreadTo(pos, net.minecraft.core.Direction.from3DDataValue(op.direction()),
+                net.minecraft.world.level.block.Block.stateById(op.stateId()).getFluidState(),
+                BuiltInRegistries.FLUID.byId(op.fluidTypeId()));
+            default -> throw new IllegalStateException("unexpected fluid op " + op);
+        }
+    }
+
+    /**
+     * Copy the level's block at a position into every region snapshot that has captured its
+     * chunk (a snapshot that has not is left alone: a write would create an all-air section
+     * that its later capture would then refuse to replace).
+     */
+    private void mirrorBlockToSnapshots(Level level, int x, int y, int z) {
+        if (y < level.getMinY() || y > level.getMaxY()) return;
+        int cx = Math.floorDiv(x, 16), cz = Math.floorDiv(z, 16);
+        int id = net.minecraft.world.level.block.Block.getId(
+            level.getBlockState(new net.minecraft.core.BlockPos(x, y, z)));
+        for (RegionBlockSnapshot snap : blockSnapshots) {
+            if (snap.hasChunk(cx, cz) && snap.blockStateId(x, y, z) != id) snap.applyBlockWrite(x, y, z, id);
+        }
     }
 
     /**

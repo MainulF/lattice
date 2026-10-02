@@ -4,6 +4,40 @@ Lightweight ADR log. Append a dated entry for every pinned choice.
 
 ---
 
+## 2026-10-01 (session 62) — §2.5 water carve: optimistic compute, validated commit, per-component fallback
+
+**Decision:** water scheduled ticks are Lattice-owned. `ServerLevel.fluidTicks.schedule` /
+`hasScheduledTick` route WATER/FLOWING_WATER (overworld only) to region queues keyed by
+`regionForChunk`, deduped on `(pos, type)` like `LevelChunkTicks`. At vanilla's own drain point
+(right after `fluidTicks.tick`) `LatticeServer.resolveFluidTicks` drains every due entry across
+regions, sorted `(triggerTick, priority, subTickOrder)` — equal to vanilla's per-container
+DRAIN_ORDER + cross-container INTRA_TICK_DRAIN_ORDER for water — capped at 65536.
+
+**Compute:** `ecs/FluidTickResolver` (MC-free) partitions due ticks into connected components
+(Chebyshev xz ≤ 6, |dy| ≤ 3 — a superset of one tick's read/write reach), simulates each in drain
+order with a private overlay, and emits `FluidOp`s in the exact order vanilla's
+`FlowingFluid.tick` makes its calls. Components are independent, so region partition/order cannot
+change results (unit-tested: partition + reverse-order invariance).
+
+**Commit:** each modelled tick carries its entry-start read set. The host checks it against the
+live level; match → apply ops through the real vanilla `setBlock` / `scheduleTick` /
+`FlowingFluid.spreadTo` (so neighbour updates and re-entrant schedules happen in vanilla order);
+mismatch or unmodelled → vanilla `tickFluid` for that tick and the rest of its component, and the
+affected positions are re-read into the snapshots (self-heal).
+
+**Why optimistic+validated, not "model everything":** neighbour updates from SET/SPREAD reach
+arbitrary blocks. Restricting the model to air/water/inert full blocks (`LatticeFluidProps`:
+collision `== Shapes.block()`, no dynamic shape, no shape/update hook override) keeps it exact
+where it claims to be; validation makes any residual mismatch cost speed, never correctness.
+
+**Known gaps:** lava drains in vanilla (interleaving + shared budget differ when both present);
+saved-chunk ticks bypass the intercept; overworld only; fixture is a single straight channel.
+Also fixed: `applyFallingBlockFalls` wrote into snapshots that had not captured the chunk,
+creating all-air sections that a later `capture` (putIfAbsent) would keep —
+`RegionBlockSnapshot.hasChunk` now guards both that and the fluid mirror.
+
+---
+
 ## 2026-07-21 (session 61) — §2.5 neighbor-update cascade: closed, single-region. Supersedes session 60's "defer" decision
 
 **Context:** session 60 left `-Dlattice.fallingStackScenario` as a deliberately-failing

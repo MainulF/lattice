@@ -14,6 +14,7 @@ import net.minecraft.world.level.chunk.Strategy;
 import net.minecraft.world.level.levelgen.Heightmap;
 
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 
@@ -57,6 +58,11 @@ public final class RegionBlockSnapshot implements BlockSource {
      * Key = {@link ChunkPos#pack(int, int)}.
      */
     private final Map<Long, int[]> heightMap = new HashMap<>();
+    /**
+     * Chunks {@link #capture}d since the last {@link #clear()} (key = {@link ChunkPos#pack}).
+     * Distinguishes "captured, all-air section" from "never captured" — both read as air.
+     */
+    private final Set<Long> capturedChunks = new HashSet<>();
 
     /**
      * Discard all owned block data and height data. After this call the snapshot is empty
@@ -70,6 +76,12 @@ public final class RegionBlockSnapshot implements BlockSource {
     public void clear() {
         sections.clear();
         heightMap.clear();
+        capturedChunks.clear();
+    }
+
+    /** Whether {@link #capture} has seeded this chunk's sections (since the last {@link #clear()}). */
+    public boolean hasChunk(int cx, int cz) {
+        return capturedChunks.contains(ChunkPos.pack(cx, cz));
     }
 
     /**
@@ -160,6 +172,7 @@ public final class RegionBlockSnapshot implements BlockSource {
             int cx = ChunkPos.getX(chunkKey);
             int cz = ChunkPos.getZ(chunkKey);
             LevelChunk chunk = level.getChunk(cx, cz);
+            capturedChunks.add(chunkKey);
 
             // Snapshot WORLD_SURFACE heightmap using Level.getHeight() for semantic parity.
             int[] h = new int[256];

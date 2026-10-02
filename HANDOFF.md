@@ -1,4 +1,19 @@
-# HANDOFF — session 61 (2026-07-21)
+# HANDOFF — session 62 (2026-10-01)
+
+**State: COMMITTED and GREEN.** 213 tests, full matrix 22 gates PASS (the session-61 nineteen plus
+three water gates). §2.5 sub-track D **water carve landed**: water scheduled ticks are owned by
+Lattice end to end — intercepted at `ServerLevel.fluidTicks.schedule` into region queues
+(vanilla `(pos,type)` dedup + `(triggerTick, priority, subTickOrder)` drain order), resolved by the
+MC-free `ecs/FluidTickResolver` (line-by-line `FlowingFluid` port over region snapshots, per
+connected component), committed through the real vanilla calls after each tick's read set is
+validated against the live level. Unmodelled/uncaptured/desynced components fall back to
+vanilla `tickFluid` in the same drain slot, so exactness never depends on the model's coverage.
+Gates (`-Dlattice.fluidScenario=true -Dlattice.hashBlocks=true -Dlattice.fluidCarved=true
+-PlatticeTickLimit=60` +): `-Dlattice.fluidForceFallback=true`; `-Dlattice.fluidStrict=true`
+(0 fallback/desync, else throws); strict at `-Dlattice.regions=4 -Dlattice.schedCores=4` (the
+channel crosses chunk 0→1, which are different regions). Full writeup: DECISIONS.md session-62.
+
+## Previous session (61, 2026-07-21) — superseded, kept for context
 
 **State: COMMITTED and GREEN, no known-failing probes remaining.** 197 tests (196 + 1 new cascade
 discriminator), full matrix now 19 gates PASS (the session-60 seventeen, plus `fallingStackScenario`
@@ -435,6 +450,11 @@ Carried forward from session 55 (all still hold) **plus new ones from sessions 5
     blocks (explosions, growth, fluids, fire, redstone, pistons) are untouched — these are
     horizontal-propagation mechanics where neighbor updates genuinely cross chunk boundaries, and
     that's the actual remaining "redstone wall" plus the real cross-region frontier for §2.5.
+  - **D (cont.) — fluids: water DONE (session 62).** Honest scope: lava still drains in vanilla
+    (water/lava interleaving within a tick and the shared 65536 budget are not reproduced when
+    both are present); ticks loaded from saved chunks (`addContainer`) bypass the intercept;
+    overworld only; modelled states are air, water and inert full blocks — anything else falls
+    back per component. Fire, redstone, pistons still untouched.
   - **E — lighting (§2.4), event bus (§2.8):** NOT STARTED. Registries (§2.7) already closed.
     Advisor's read this session: event bus is mod-facing API surface with no vanilla baseline to
     diff against — it only means something once mods exist, so it belongs next to the mod loader,
@@ -449,7 +469,9 @@ crosses chunk (and therefore potentially region) boundaries by construction, unl
 always-intra-region vertical falling-block cascade. This is a genuine fork, not a routing choice —
 surface it rather than picking silently:
 
-1. **Pick the next D mechanic (fluids is the natural next candidate — simplest horizontal
+0. **Session 62: fluids (water) done.** Next D candidates: lava (same resolver, different
+   constants + water/lava interaction), then fire/redstone/pistons — or argue them out of scope.
+1. **(Superseded by 0) Pick the next D mechanic (fluids is the natural next candidate — simplest horizontal
    propagation, and the first case where cross-region neighbor-update actually needs a design,
    not just a probe).** Write the 4b.0 oracle first: a fixture with two adjacent chunks in
    different regions where a fluid spread would cross the boundary. This is the first genuinely
@@ -467,7 +489,7 @@ surface it rather than picking silently:
 ## Remaining effort estimate
 
 Deep cleanse (rest of D + E): 5–11 · mod loader: 5–10.
-**~10–21 sessions to "done."** (Sub-tracks A — block storage — and C — entity lifecycle
+**~9–20 sessions to "done"** (session 62: water carve closed one D mechanic). (Sub-tracks A — block storage — and C — entity lifecycle
 reconciliation — are fully closed, sessions 57 and 58; D now has one real mechanic fully landed
 including its intra-region cascade, sessions 59+61, with the harness-level LevelTicks blocker
 cleared and the falling-block case closed for good. Remaining D scope is horizontal-propagation

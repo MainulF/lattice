@@ -133,7 +133,8 @@ val patchedMcSourceSet = sourceSets.create("patchedMc") {
         "net/minecraft/world/entity/item/ItemEntity.java",
         "net/minecraft/server/level/ChunkMap.java",
         "net/minecraft/world/level/block/FallingBlock.java",
-        "net/minecraft/server/level/ServerLevel.java"
+        "net/minecraft/server/level/ServerLevel.java",
+        "net/minecraft/world/level/material/FlowingFluid.java"
         // Add more files here as we patch them (one per line, comma-separated).
     )
     compileClasspath += sourceSets.main.get().compileClasspath + sourceSets.main.get().output
@@ -200,7 +201,7 @@ tasks.named<JavaExec>("runServer") {
     // Multi-region / parallelism flags: accept via -Dlattice.* on the Gradle command line.
     // Gradle sets -D args as JVM properties on the build JVM; we read them here and forward
     // to the server JVM so the syntax ./gradlew runServer -Dlattice.regions=4 works as written.
-    listOf("lattice.regions", "lattice.coordCores", "lattice.schedCores", "lattice.hashVerbose", "lattice.spatialRegions", "lattice.blockWriteCarved", "lattice.dynamicSplitMerge", "lattice.mergeCarved", "lattice.mergeScenario", "lattice.multiChunkScenario", "lattice.lifecycleScenario", "lattice.fallingBlockCarved", "lattice.fallingBlockScenario", "lattice.fallingStackScenario", "lattice.fluidCarved", "lattice.fluidScenario", "lattice.hashBlocks").forEach { key ->
+    listOf("lattice.regions", "lattice.coordCores", "lattice.schedCores", "lattice.hashVerbose", "lattice.spatialRegions", "lattice.blockWriteCarved", "lattice.dynamicSplitMerge", "lattice.mergeCarved", "lattice.mergeScenario", "lattice.multiChunkScenario", "lattice.lifecycleScenario", "lattice.fallingBlockCarved", "lattice.fallingBlockScenario", "lattice.fallingStackScenario", "lattice.fluidCarved", "lattice.fluidStrict", "lattice.fluidForceFallback", "lattice.fluidScenario", "lattice.hashBlocks").forEach { key ->
         val v = System.getProperty(key)
         if (v != null) jvmArgs("-D$key=$v")
     }
@@ -324,7 +325,7 @@ tasks.register("replayDiff") {
         // Usage: ./gradlew replayDiff -Dlattice.regions=4 -Dlattice.schedCores=4
         // Vanilla always runs without parallelism flags (it is the 1-core reference).
         val parallelArgs = buildList {
-            listOf("lattice.regions", "lattice.coordCores", "lattice.schedCores", "lattice.spatialRegions", "lattice.blockWriteCarved", "lattice.dynamicSplitMerge", "lattice.mergeCarved", "lattice.fallingBlockCarved", "lattice.fluidCarved").forEach { key ->
+            listOf("lattice.regions", "lattice.coordCores", "lattice.schedCores", "lattice.spatialRegions", "lattice.blockWriteCarved", "lattice.dynamicSplitMerge", "lattice.mergeCarved", "lattice.fallingBlockCarved", "lattice.fluidCarved", "lattice.fluidStrict", "lattice.fluidForceFallback").forEach { key ->
                 System.getProperty(key)?.let { add("-D$key=$it") }
             }
         }

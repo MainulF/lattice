@@ -1,0 +1,151 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mainul Fahad <mfahad70@stuy.edu>
+Date: Thu, 1 Oct 2026 21:15:02 -0400
+Subject: [PATCH] =?UTF-8?q?Lattice:=20=C2=A72.5=20water=20carve=20?=
+ =?UTF-8?q?=E2=80=94=20resolve=20hook,=20FlowingFluid=20accessors,=20fixtu?=
+ =?UTF-8?q?re=20floor?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index 0df608a301e1e7844c36007ec8dde16e638c0b54..2e3a8a38c8d6806c5e9219ad5c20d706b93624e1 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1534,7 +1534,14 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             int cx = ox + 14;
+             net.minecraft.world.level.block.state.BlockState wall =
+                 net.minecraft.world.level.block.Blocks.STONE.defaultBlockState();
++            // Stone floor and air channel: the water's whole read neighbourhood is then made of
++            // states the §2.5 water model covers (natural grass/dirt would bail to vanilla).
+             for (int z = oz + 14; z <= oz + 23; z++) {
++                for (int x = cx - 1; x <= cx + 1; x++) {
++                    overworld.setBlock(new net.minecraft.core.BlockPos(x, groundY - 1, z), wall, 3);
++                }
++                overworld.setBlock(new net.minecraft.core.BlockPos(cx, groundY, z),
++                    net.minecraft.world.level.block.Blocks.AIR.defaultBlockState(), 3);
+                 overworld.setBlock(new net.minecraft.core.BlockPos(cx - 1, groundY, z), wall, 3);
+                 overworld.setBlock(new net.minecraft.core.BlockPos(cx + 1, groundY, z), wall, 3);
+             }
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index 5290e71f01d2a21d05f2a31cc0ac489dca64f2b7..6a485beb1dcbc3000496138812e22866e2f1e985 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -214,12 +214,12 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+     private final LevelTicks<Fluid> fluidTicks = new LevelTicks<>(this::latticeShouldTickPosition) {
+         @Override
+         public void schedule(final net.minecraft.world.ticks.ScheduledTick<Fluid> tick) {
+-            if (io.github.mainulf.lattice.LatticeServer.FLUID_CARVED
++            if (ServerLevel.this.latticeFluidCarved()
+                     && tick.type().isSame(net.minecraft.world.level.material.Fluids.WATER)) {
+                 io.github.mainulf.lattice.LatticeServer.stageFluidSchedule(
+                     tick.pos().getX(), tick.pos().getY(), tick.pos().getZ(),
+                     net.minecraft.core.registries.BuiltInRegistries.FLUID.getId(tick.type()),
+-                    tick.triggerTick(), tick.subTickOrder());
++                    tick.triggerTick(), tick.priority().getValue(), tick.subTickOrder());
+                 return;
+             }
+             super.schedule(tick);
+@@ -227,7 +227,7 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+ 
+         @Override
+         public boolean hasScheduledTick(final BlockPos pos, final Fluid type) {
+-            if (io.github.mainulf.lattice.LatticeServer.FLUID_CARVED
++            if (ServerLevel.this.latticeFluidCarved()
+                     && type.isSame(net.minecraft.world.level.material.Fluids.WATER)) {
+                 return io.github.mainulf.lattice.LatticeServer.hasPendingFluidTick(
+                     pos.getX(), pos.getY(), pos.getZ(),
+@@ -405,6 +405,13 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+             this.blockTicks.tick(tick, 65536, this::tickBlock);
+             profiler.popPush("fluidTicks");
+             this.fluidTicks.tick(tick, 65536, this::tickFluid);
++            if (this.latticeFluidCarved()) {
++                // §2.5 water carve: Lattice's water ticks drain at vanilla's own fluid-drain point.
++                io.github.mainulf.lattice.LatticeServer.resolveFluidTicks(this, tick,
++                    (cx, cz) -> this.latticeShouldTickPosition(ChunkPos.pack(cx, cz)),
++                    this.chunkSource.chunkMap.latticeVisibleChunkKeys().toLongArray(),
++                    this.latticeFluidHost);
++            }
+             profiler.pop();
+         }
+ 
+@@ -1840,6 +1847,53 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+      * operation), defers to the real vanilla gate — this method changes no behaviour for a live
+      * server.
+      */
++    // §2.5 water carve: overworld only (Lattice's region snapshots cover the overworld).
++    private boolean latticeFluidCarved() {
++        return io.github.mainulf.lattice.LatticeServer.FLUID_CARVED && this.dimension() == Level.OVERWORLD;
++    }
++
++    private final io.github.mainulf.lattice.LatticeServer.FluidHost latticeFluidHost =
++        new io.github.mainulf.lattice.LatticeServer.FluidHost() {
++            private net.minecraft.world.level.material.FlowingFluid water() {
++                return (net.minecraft.world.level.material.FlowingFluid) net.minecraft.world.level.material.Fluids.WATER;
++            }
++
++            @Override
++            public boolean canHoldAnyFluid(final BlockState state) {
++                return net.minecraft.world.level.material.FlowingFluid.latticeCanHoldAnyFluid(state);
++            }
++
++            @Override
++            public int waterTickDelay() {
++                return this.water().getTickDelay(ServerLevel.this);
++            }
++
++            @Override
++            public int waterDropOff() {
++                return ((net.minecraft.world.level.material.WaterFluid) this.water()).getDropOff(ServerLevel.this);
++            }
++
++            @Override
++            public int waterSlopeFindDistance() {
++                return ((net.minecraft.world.level.material.WaterFluid) this.water()).getSlopeFindDistance(ServerLevel.this);
++            }
++
++            @Override
++            public boolean waterCanConvertToSource() {
++                return this.water().latticeCanConvertToSource(ServerLevel.this);
++            }
++
++            @Override
++            public void tickFluid(final BlockPos pos, final Fluid type) {
++                ServerLevel.this.tickFluid(pos, type);
++            }
++
++            @Override
++            public void spreadTo(final BlockPos pos, final net.minecraft.core.Direction direction, final FluidState target, final Fluid ticking) {
++                ((net.minecraft.world.level.material.FlowingFluid) ticking).latticeSpreadTo(ServerLevel.this, pos, direction, target);
++            }
++        };
++
+     private boolean latticeShouldTickPosition(final long key) {
+         if (System.getProperty("lattice.tickLimit") != null) return true;
+         return this.isPositionTickingWithEntitiesLoaded(key);
+diff --git a/net/minecraft/world/level/material/FlowingFluid.java b/net/minecraft/world/level/material/FlowingFluid.java
+index 4f810d71858c0651484b7b71a3b0cd07e98da63d..ddd72f518fda7b7af7e6383f359525a80e521b3e 100644
+--- a/net/minecraft/world/level/material/FlowingFluid.java
++++ b/net/minecraft/world/level/material/FlowingFluid.java
+@@ -405,6 +405,20 @@ public abstract class FlowingFluid extends Fluid {
+         return result;
+     }
+ 
++    // Lattice §2.5 water carve: public accessors for LatticeServer.FluidHost (src/ compiles
++    // against unpatched vanilla, where these are private/protected).
++    public static boolean latticeCanHoldAnyFluid(final BlockState state) {
++        return canHoldAnyFluid(state);
++    }
++
++    public boolean latticeCanConvertToSource(final ServerLevel level) {
++        return this.canConvertToSource(level);
++    }
++
++    public void latticeSpreadTo(final LevelAccessor level, final BlockPos pos, final Direction direction, final FluidState target) {
++        this.spreadTo(level, pos, level.getBlockState(pos), direction, target);
++    }
++
+     private static boolean canHoldAnyFluid(final BlockState state) {
+         Block block = state.getBlock();
+         if (block instanceof LiquidBlockContainer) {
