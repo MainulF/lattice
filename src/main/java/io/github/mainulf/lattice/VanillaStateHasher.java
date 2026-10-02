@@ -1,6 +1,10 @@
 package io.github.mainulf.lattice;
 
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.phys.Vec3;
 
@@ -33,6 +37,17 @@ public final class VanillaStateHasher {
      * Hash entity state across all supplied levels.
      */
     public static long hash(Iterable<? extends ServerLevel> levels) {
+        return hash(levels, null);
+    }
+
+    /**
+     * As {@link #hash(Iterable)}, additionally folding block state when
+     * {@code -Dlattice.hashBlocks} is set. {@code chunkKeys} supplies each level's FULL chunk
+     * keys; it is passed in by the patched host because the accessor
+     * ({@code ChunkMap.latticeVisibleChunkKeys}) is patch-only and invisible to {@code src/}.
+     */
+    public static long hash(Iterable<? extends ServerLevel> levels,
+                            java.util.function.Function<ServerLevel, long[]> chunkKeys) {
         List<Entity> entities = new ArrayList<>();
         for (ServerLevel level : levels) {
             for (Entity e : level.getAllEntities()) {
@@ -68,6 +83,51 @@ public final class VanillaStateHasher {
             h = fnv(h, Double.doubleToRawLongBits(v.x));
             h = fnv(h, Double.doubleToRawLongBits(v.y));
             h = fnv(h, Double.doubleToRawLongBits(v.z));
+        }
+        if (HASH_BLOCKS && chunkKeys != null) {
+            for (ServerLevel level : levels) h = hashBlocks(level, chunkKeys.apply(level), h, verbose);
+        }
+        return h;
+    }
+
+    /**
+     * Set via {@code -Dlattice.hashBlocks} to extend the hash with every block state in every
+     * FULL-loaded chunk (§2.5 sub-track D). Entity-only hashing cannot see a mechanic whose
+     * whole observable effect is block state — fluid spread changes no entity — so a fluid
+     * carve gated on entity hashes alone would be an inert discriminator. Opt-in so the
+     * pre-existing gate matrix keeps hashing exactly what it always has.
+     */
+    static final boolean HASH_BLOCKS = System.getProperty("lattice.hashBlocks") != null;
+
+    /**
+     * Fold every block state of every FULL chunk into {@code h}, chunks in ascending
+     * {@code ChunkPos.pack} order and blocks in section/y/z/x order — deterministic, no
+     * HashMap iteration order dependence.
+     */
+    private static long hashBlocks(ServerLevel level, long[] chunkKeys, long h, boolean verbose) {
+        long[] keys = chunkKeys.clone();
+        java.util.Arrays.sort(keys);
+        for (long key : keys) {
+            LevelChunk chunk = level.getChunk(ChunkPos.getX(key), ChunkPos.getZ(key));
+            long ch = FNV_OFFSET;
+            LevelChunkSection[] sections = chunk.getSections();
+            for (int si = 0; si < sections.length; si++) {
+                LevelChunkSection section = sections[si];
+                if (section == null || section.hasOnlyAir()) {
+                    ch = fnv(ch, -1L - si); // all-air marker, distinct per section index
+                    continue;
+                }
+                for (int y = 0; y < 16; y++)
+                    for (int z = 0; z < 16; z++)
+                        for (int x = 0; x < 16; x++)
+                            ch = fnv(ch, Block.getId(section.getBlockState(x, y, z)));
+            }
+            if (verbose) {
+                System.out.printf("[LatticeV] chunk=%d,%d blocks=%016x%n",
+                    ChunkPos.getX(key), ChunkPos.getZ(key), ch);
+            }
+            h = fnv(h, key);
+            h = fnv(h, ch);
         }
         return h;
     }

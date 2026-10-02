@@ -146,6 +146,18 @@ public final class LatticeServer implements AutoCloseable {
         System.getProperty("lattice.fallingBlockCarved") != null;
 
     /**
+     * Set via {@code -Dlattice.fluidCarved} to enable the §2.5 sub-track D fluid carve: Lattice
+     * owns water's scheduled ticks outright. The {@code ServerLevel.fluidTicks} patch routes
+     * every WATER/FLOWING_WATER {@code schedule} call into {@link #stageFluidSchedule} instead of
+     * vanilla's {@code LevelTicks}, so vanilla never fires a water tick; {@link FluidTickResolver}
+     * decides when each is due and what it does, from engine-owned block storage.
+     *
+     * @see #resolveFluidTicks(Level)
+     */
+    public static final boolean FLUID_CARVED =
+        System.getProperty("lattice.fluidCarved") != null;
+
+    /**
      * Set via {@code -Dlattice.dynamicSplitMerge} to install a {@link RegionCoordinator.SplitMergePolicy}
      * that triggers off <em>observed region entity-count thresholds</em>, not a scripted tick
      * number. Requires {@code numRegions >= 2}.
@@ -266,6 +278,12 @@ public final class LatticeServer implements AutoCloseable {
     private final List<PendingFall>[] pendingFalls;
     private final List<ResolvedFall>[] resolvedFalls;
 
+    // §2.5 sub-track D (fluids): per-region pending water ticks, routed by the chunk that owns
+    // the position (regionForChunk). Staged on the GlobalTickThread (from the fluidTicks patch,
+    // including re-entrantly while resolveFluidTicks applies its results through vanilla
+    // setBlock) and drained only by resolveFluidTicks on that same thread — single-owner.
+    private final List<PendingFluidTick>[] pendingFluids;
+
     /** Single-region constructor (Phase 0–4 backward-compatible). */
     public LatticeServer() { this(1); }
 
@@ -287,6 +305,9 @@ public final class LatticeServer implements AutoCloseable {
         List<ResolvedFall>[] resolvedFallsInit = new List[numRegions];
         this.pendingFalls  = pendingFallsInit;
         this.resolvedFalls = resolvedFallsInit;
+        @SuppressWarnings("unchecked")
+        List<PendingFluidTick>[] pendingFluidsInit = new List[numRegions];
+        this.pendingFluids = pendingFluidsInit;
 
         for (int i = 0; i < numRegions; i++) {
             stores[i]        = new ComponentStore();
@@ -295,6 +316,7 @@ public final class LatticeServer implements AutoCloseable {
             blockSnapshots[i] = new RegionBlockSnapshot();
             pendingFalls[i]   = new ArrayList<>();
             resolvedFalls[i]  = new ArrayList<>();
+            pendingFluids[i]  = new ArrayList<>();
             coordinator.addRegion(regions[i]);
         }
 
@@ -897,6 +919,39 @@ public final class LatticeServer implements AutoCloseable {
             if (already.x() == blockX && already.y() == blockY && already.z() == blockZ) return;
         }
         inst.pendingFalls[ri].add(new PendingFall(blockX, blockY, blockZ, sourceStateId, delay));
+    }
+
+    /**
+     * Stage a Lattice-owned water scheduled tick (§2.5 sub-track D, fluids). Called from the
+     * {@code ServerLevel.fluidTicks.schedule} patch in place of vanilla's own registration.
+     *
+     * <p>Routes to the region owning the position's chunk ({@link #regionForChunk}). Dedups on
+     * {@code (pos, fluidType)} exactly like vanilla's {@code LevelChunkTicks.ticksPerPosition}:
+     * a second schedule for a still-pending {@code (pos, type)} is a silent no-op and the
+     * original's trigger time and order win. An entry stops being "pending" the moment the
+     * resolver collects it as due — again matching vanilla, whose {@code poll()} removes it from
+     * {@code ticksPerPosition} before it runs — so a tick may re-schedule its own position.
+     *
+     * <p><b>Thread safety:</b> GlobalTickThread only.
+     */
+    public static void stageFluidSchedule(int x, int y, int z, int fluidTypeId, long triggerTick, long seq) {
+        LatticeServer inst = INSTANCE;
+        if (!FLUID_CARVED || inst == null) return;
+        List<PendingFluidTick> q = inst.pendingFluids[inst.regionForChunk(Math.floorDiv(x, 16), Math.floorDiv(z, 16))];
+        for (PendingFluidTick p : q) {
+            if (p.x() == x && p.y() == y && p.z() == z && p.fluidTypeId() == fluidTypeId) return;
+        }
+        q.add(new PendingFluidTick(x, y, z, fluidTypeId, triggerTick, seq));
+    }
+
+    /** Lattice-side answer to {@code LevelTicks.hasScheduledTick} for carved water ticks. */
+    public static boolean hasPendingFluidTick(int x, int y, int z, int fluidTypeId) {
+        LatticeServer inst = INSTANCE;
+        if (!FLUID_CARVED || inst == null) return false;
+        for (PendingFluidTick p : inst.pendingFluids[inst.regionForChunk(Math.floorDiv(x, 16), Math.floorDiv(z, 16))]) {
+            if (p.x() == x && p.y() == y && p.z() == z && p.fluidTypeId() == fluidTypeId) return true;
+        }
+        return false;
     }
 
     /**
