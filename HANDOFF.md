@@ -10,8 +10,9 @@
   scope (policy fidelity, not determinism). replayDiff caches the vanilla baseline
   (`-PreplayDiffFresh` to bypass). DECISIONS 63c.
 
-**Tooling:** `build/rd.sh <flags> [-- pattern]` = one targeted replayDiff + carved-log grep;
-`build/gates.sh` = full matrix (local, build/ is gitignored). Full matrix only at milestones.
+**Tooling:** `scripts/rd.sh <flags> [-- pattern]` = one targeted replayDiff + carved-log grep;
+`scripts/gates.sh` = full matrix (tests + 31 replayDiff gates = 32). Full matrix only at milestones. README has
+the user-facing testing/usage guide.
 
 **Open (conditional, nothing to do until triggered):** end-of-tick light settle barrier once a
 carved mechanic reads light (DECISIONS 62c); porting vanilla's merge section-walk order with the
@@ -30,9 +31,9 @@ regions=1 and `-Dlattice.regions=4 -Dlattice.schedCores=4`. Negative controls
 (`-Dlattice.blockTicksDrop`, `-Dlattice.blockEventsDrop`) must FAIL. DECISIONS.md session-62b.
 
 **Tooling:** all `-Dlattice.*` flags forward automatically (no per-flag lists in
-`build.gradle.kts`). `build/rd.sh <flags> [-- pattern]` = one targeted replayDiff + carved-log grep
-(server stdout is in `build/replayDiff/carved.log`, not the Gradle log). `build/gates.sh` = full
-matrix. Both are local (build/ is gitignored).
+`build.gradle.kts`). `scripts/rd.sh <flags> [-- pattern]` = one targeted replayDiff + carved-log grep
+(server stdout is in `build/replayDiff/carved.log`, not the Gradle log). `scripts/gates.sh` = full
+matrix.
 
 **Next (scope-triaged against lattice-design.md):**
 1. ~~E-lighting~~ DONE 62c: `-Dlattice.hashLight` in both blockTick gates (DECISIONS 62c). Open:

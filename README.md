@@ -17,32 +17,24 @@ See [`lattice-design.md`](lattice-design.md) for the full architecture.
 
 ---
 
-## Honest status (2026-07-12)
+## Status (2026-10-02)
 
-**What exists and works:**
+The kernel, the cleansed-host carves and the mod loader are done; every item on the current
+roadmap is closed or argued out of scope (see `HANDOFF.md`, `DECISIONS.md`). a 32-gate matrix passes (236 unit tests + 31 live
+replayDiff gates).
 
-| Layer | State |
+| Area | State |
 |---|---|
-| ECS kernel (`PhaseScheduler`, `Commit`, `RegionCoordinator`, `LatticeRng`, `WorldStateHasher`, `DeterminismHarness`) | ✅ Real, solid, 187 tests green |
-| Java + Kotlin mod authoring API (`Component`, `Access` DSL, `View`, reified extensions, `lattice.math.*`) | ✅ Cross-language hash equivalence gated |
-| Live server seam (`LatticeServer`, `replayDiff` oracle) | ✅ Eleven item-entity subsystems carved (§2.1–§2.9, B1): movement/friction, lifetime, pickup delay, fluid movement, fire ticks, fire/lava/explosion/cactus damage, void kill, block-write (`BlockCopySystem`), item-stack merge (`MergeSystem`) — all PASS 30/30 at 1-core and 4-regions/4-schedCores |
-| Per-region frozen block snapshots (`RegionBlockSnapshot`, `BlockSource`) | ✅ Each region captures only its owned chunks; `applyBlockWrite` keeps engine storage consistent with block writes; `beginTick()` preserves owned section data across ticks; `BlockSource` is MC-free in the kernel |
-| §2.3 Position + Velocity authority flip | ✅ `seedPositionOnce`/`seedVelocityOnce` guard prevents MC re-sync overwriting ECS-committed values; ECS owns both components after first tick |
-| §3.3/§3.4 scheduler enforcement | ✅ `Access.OPAQUE` → serial-on-caller-thread fallback; intra-phase declared conflict = hard error at tick time |
-| Phase 5 worldgen PoC (scalar Perlin oracle + Vector API FMA shim) | ✅ Numbers only; not wired to chunk output |
-| Phase 6 block cascade toy (`HeatLevel`, `ConnectedComponentPartitioner`) | ✅ Synthetic; no real `BlockState` |
-| Phase 7 PoC benchmark | ✅ 10k entities, 1.62× single-region / 3.58× multi-region; flat hash `af101c41295ec22d` across all configs including §1.6 partition-invariance |
-| Dynamic split/merge (live) | ✅ production `SplitMergePolicy` behind `-Dlattice.dynamicSplitMerge`; density-triggered (region entity-count thresholds, not scripted ticks) merge+re-split, hash-flat vs vanilla; does NOT compose with `-Dlattice.spatialRegions` (see DECISIONS.md 2026-07-12) |
-| B1 item-stack merging (`MergeSystem`) | ✅ `ItemEntity.mergeWithNeighbours()` carved behind `-Dlattice.mergeCarved`; resolved by a global `RegionCoordinator.MergeResolver` (not a per-region system — see DECISIONS.md 2026-07-11), hash-identical to vanilla at 1 region and across regions (§1.6 live-proven) |
-| Multi-chunk oracle | ✅ `-Dlattice.multiChunkScenario` loads a second chunk (beyond the spawn chunk) to real `FullChunkStatus.FULL` and simulates an item in it, hash-identical to vanilla at 1 region and at 4 regions where the second chunk provably owns a different region than the spawn chunk (see DECISIONS.md 2026-07-12) |
+| ECS kernel (`PhaseScheduler`, `Commit`, `RegionCoordinator`, `LatticeRng`, `DeterminismHarness`) | ✅ |
+| Live carves on a real MC 26.1 server, bit-identical to vanilla at 1 and N cores | ✅ item movement/lifetime/fire/damage/merge, block writes, falling blocks, fluids, block scheduled ticks + block events, frozen game rules |
+| Lighting (§2.4) | ✅ proven unaffected by region scheduling (`-Dlattice.hashLight` gate); propagation stays vanilla (mod policy) |
+| §1.6 spatial regions | ✅ one chunk→region authority (`ChunkOwnership`); density-driven split/merge moves chunks, and their entities + queued state follow |
+| §3 mod loader | ✅ jar discovery (`lattice.mod.properties`), deterministic init order, shared class loader, startup validation, event bus, block-update partition hook |
+| Worldgen noise kernel / GPU shim, cascade toy | ⚠️ PoC against synthetic stand-ins (Layer 3 reference mods) |
 
-**What does NOT yet exist:**
-
-- Deeper §2 host cleanse: `Level` dissolution, real entity SoA columns from MC, stateless-lighting substrate — still aspirational. Vanilla still does all real work; carved systems shadow it.
-- Spatial regions: chunk-ownership assignment, auto-drive, ownership-based snapshot capture, multi-chunk loading, and density-triggered dynamic split/merge are all done (as two decoupled mechanisms — see DECISIONS.md 2026-07-12 for why they don't yet compose); remaining: unify `regionForChunk` with live split/merge topology, and the full Folia scheduling-safety geometry (growth limits, perimeter buffer, no-begin-adjacent).
-- Mod loader: no discovery, no classloading, no manifest, no packaging. A "mod" is a class compiled into the engine jar.
-
-**Honest bottom line:** Lattice is a deterministic multicore ECS engine with eleven live carved subsystems on a real MC server (including item-stack merging and dynamic region split/merge), all hash-identical at 1 and N cores. The kernel is done; region-owned chunk storage, Position/Velocity authority flip, and dynamic split/merge have landed. The remaining hard work is the deep Level dissolution and the mod loader itself.
+**Deferred until something needs them** (DECISIONS 62c/63b/63c): an end-of-tick light settle
+barrier (once a carved mechanic reads light), vanilla's merge section-walk order (with the item
+policy port), engine-published decision events and a live mod-partitioner gate.
 
 ---
 
@@ -58,14 +50,11 @@ The engine/mod boundary is **mechanism vs. policy**. §2 cleanses are engine wor
 
 ---
 
-## Critical path to a real mod loader
+## Roadmap
 
-1. ~~**`view.blocks().blockState(x,y,z)`**~~ ✅ Done — `BlockSource` + `RegionBlockSnapshot`, MC-free in the kernel.
-2. ~~**Block writes via `Commit`**~~ ✅ Complete end-to-end — `Commit.setBlock(pos, opaqueId)` stages thread-locally; `PhaseScheduler.drainBlockWrites()` returns them in deterministic `(priority, systemId, pos)` order; `LatticeServer.applyToMC` translates the opaque ID back to a `BlockState` and calls `Level.setBlock`. Kernel stays MC-free (opaque IDs, public `BlockWrite` record). `BlockCopySystem` is a live carved system that reads a marker ICE block's opaque state ID at trigger tick 5 and stages a `Commit.setBlock` write to the target position, exercising the full pipeline against vanilla. All three replayDiff gates PASS 30/30: plain, `-Dlattice.blockWriteCarved=true`, and `-Dlattice.blockWriteCarved=true -Dlattice.regions=4 -Dlattice.schedCores=4`.
-3. **Spatial regions** — ✅ chunk-ownership assignment + auto-drive + ownership-based snapshot capture: `LatticeServer.regionForChunk(cx,cz)` (deterministic, whole-chunk) + `repartitionBySpatialChunk()` (migrates entities + components to owning region) + auto-driven from server loop (`-Dlattice.spatialRegions`) + `RegionBlockSnapshot.applyBlockWrite`/`beginTick` for region-owned storage + Position/Velocity authority flip (`seedPositionOnce`/`seedVelocityOnce`) + live density-triggered dynamic split/merge (`-Dlattice.dynamicSplitMerge`) + multi-chunk oracle (`-Dlattice.multiChunkScenario`, loads a second FULL chunk, not just the spawn chunk). Eleven replayDiff gates PASS 30/30. Remaining: unify `regionForChunk` with live split/merge topology (currently separate, non-composing mechanisms — see DECISIONS.md), full Folia scheduling-safety geometry.
-4. **Deeper §2 host cleanse** — region-owned chunk storage, real entity SoA from MC, dissolve `Level` coupling. Hard, high variance (~10–20 sessions).
-5. **Phase 7 PoC** — 10k entities, MSPT-vs-core-count + flat-hash-vs-core-count. The flat hash is the thesis.
-6. **Mod loader** — discovery, classloading, packaging. Meaningful only after Layer 2 exists.
+The original critical path — block reads/writes through the kernel, spatial regions, the §2 host
+cleanse, the Phase 7 PoC benchmark, and the mod loader — is complete. Per-step history and every
+pinned choice live in `DECISIONS.md`; the current state and next step in `HANDOFF.md`.
 
 ---
 
@@ -77,7 +66,7 @@ The engine/mod boundary is **mechanism vs. policy**. §2 cleanses are engine wor
 ./gradlew decompile              # download + decompile MC 26.1 (~2 min first run, cached)
 ./gradlew applyPatches           # extract decompiled sources + apply patches to work/server/
 ./gradlew build                  # compile Lattice source
-./gradlew test                   # run all 177 tests
+./gradlew test                   # run all unit tests (~10s)
 ./gradlew runServer              # run live server (edit run/runServer/eula.txt → eula=true first)
 ./gradlew replayDiff             # vanilla vs carved oracle (30 ticks, PASS = bit-identical)
 ./gradlew replayDiff -Dlattice.spatialRegions=true           # spatial auto-drive gate
@@ -89,6 +78,96 @@ The engine/mod boundary is **mechanism vs. policy**. §2 cleanses are engine wor
 ./gradlew runWorldgenBenchmark   # worldgen noise throughput bench
 ./gradlew rebuildPatches         # regenerate patches/server/*.patch from work/server git log
 ```
+
+---
+
+## Testing it yourself
+
+**One-time setup.** Install JDK 26. If it isn't in a standard location, tell Gradle where it is in
+`~/.gradle/gradle.properties` (`org.gradle.java.installations.paths=/path/to/jdk-26`). Then:
+
+```bash
+./gradlew decompile applyPatches   # fetch + decompile MC 26.1, apply patches (~2 min, once)
+./gradlew test                     # 236 unit tests, ~10s
+```
+
+**The oracle.** `replayDiff` runs the server twice — pure vanilla, then with Lattice's carved
+systems — and compares a world-state hash every tick. `PASS — 30/30 ticks` means bit-identical.
+
+```bash
+./gradlew replayDiff                                              # baseline, 1 region
+./gradlew replayDiff -Dlattice.regions=4 -Dlattice.schedCores=4   # 4 regions on 4 cores
+scripts/rd.sh -Dlattice.fallingBlockScenario=true -Dlattice.fallingBlockCarved=true -- fired
+                                          # one gate + grep the carved server log for a pattern
+scripts/gates.sh                          # everything: unit tests + 31 gates, ~15 min
+```
+
+Logs land in `build/replayDiff/{vanilla,carved}.log`. The vanilla run is cached by build
+content; add `-PreplayDiffFresh` to force it. Don't edit sources while `gates.sh` runs (each
+gate recompiles).
+
+**Prove the oracle bites.** Break something on purpose and watch it fail: in
+`LiveMovementSystem`, change `onGround ? -0.0 :` to `onGround ? 0.0 :` (vanilla produces a
+negative zero there), then `./gradlew replayDiff` → `FAIL — hash sequences differ`. Revert.
+(Gravity/friction tweaks pass the default run: its items rest on the ground, where neither applies —
+use a moving fixture such as `-Dlattice.fallingBlockScenario=true` for those.)
+
+**Flags** (`-Dlattice.*`, forwarded to `runServer` and the carved replay run):
+
+| Flag | Effect |
+|---|---|
+| `regions=N`, `schedCores=N` | region count / scheduler threads |
+| `spatialRegions` | regions own chunks; entities follow their chunk |
+| `dynamicSplitMerge` | density-driven region split/merge (with `spatialRegions`: moves chunks) |
+| `mergeCarved`, `fallingBlockCarved`, `fluidCarved`, `blockTicksCarved`, `blockEventsCarved`, `blockWriteCarved` | hand that mechanic to Lattice instead of vanilla |
+| `modsDir=/abs/path` | load mod jars from a directory |
+| `checkOwnership` | assert the §1.6 ownership invariant every repartition (debug) |
+| `*Scenario`, `hashBlocks`, `hashLight` | oracle fixtures / extra hash coverage (testing only) |
+
+## Using it
+
+**Run a server.** `./gradlew runServer` once, set `eula=true` in `run/runServer/eula.txt`, run it
+again, and connect a vanilla 26.1 client to `localhost`. Add carve and region flags to run the
+game on Lattice, e.g.
+
+```bash
+./gradlew runServer -Dlattice.regions=4 -Dlattice.schedCores=4 -Dlattice.spatialRegions=true \
+  -Dlattice.mergeCarved=true -Dlattice.fallingBlockCarved=true -Dlattice.fluidCarved=true
+```
+
+Leave the `*Scenario` flags off for play — they build test fixtures in the world.
+
+**Write a mod.** A mod is a jar with a `lattice.mod.properties` at its root:
+
+```properties
+id=mymod
+version=1.0.0
+entrypoint=com.example.MyMod
+depends=wind          # optional, comma-separated mod ids
+```
+
+The entrypoint implements `LatticeMod` and registers systems in `init`:
+
+```java
+public final class MyMod implements LatticeMod {
+    @Override public void init(ModContext ctx) {
+        ctx.registerSystem("push", () -> (view, commit) -> {
+            for (long e : view.query(Position.class)) {
+                Position p = view.get(e, Position.class);
+                commit.set(e, new Position(p.x(), p.y(), p.z() + 0.01));
+            }
+        }, Access.builder().reads(Position.class).writes(Position.class).build(), Phase.MOVEMENT, 0);
+    }
+}
+```
+
+Compile against this project's classes, drop the jar in a directory and start with
+`-Dlattice.modsDir=/abs/path/to/dir`. Systems read a frozen snapshot and write only through
+`commit`; declare every component you touch in `Access` (two systems in one phase writing the same
+thing is a startup error). Use `StrictMath`/`lattice.math.*`, never `Math`/`kotlin.math`, and the
+`View`'s RNG, never your own. Working examples: `src/testmod/` (`./gradlew windModJar
+driftModJar` builds them into `build/testmods/`); Kotlin specifics in `KOTLIN_MODDING.md`; the
+contract in `lattice-design.md` §3.
 
 ---
 
