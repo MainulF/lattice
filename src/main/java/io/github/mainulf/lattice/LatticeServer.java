@@ -512,13 +512,15 @@ public final class LatticeServer implements AutoCloseable {
                 if (densityMergeShouldFire(counts, dynamicMergeFired)) {
                     dynamicMergeFired = true;
                     indexRebuildNeeded = true;
+                    int rehomed = 0;
                     if (SPATIAL_REGIONS) {
                         ownership.merge(1, 0);
-                        rehomeChunkState();
+                        rehomed = rehomeChunkState();
+                        if (CHECK_OWNERSHIP) checkChunkState();
                     }
                     System.out.println("[Lattice] density split/merge: MERGE fired at tick="
                         + dynamicPolicyTick + " region1Count=" + counts.get(1L)
-                        + " (threshold=" + MERGE_LOW_THRESHOLD + ")");
+                        + " rehomed=" + rehomed + " (threshold=" + MERGE_LOW_THRESHOLD + ")");
                     return java.util.List.of(
                         RegionCoordinator.SplitMergeDecision.merge(1L, 0L));
                 }
@@ -1029,9 +1031,11 @@ public final class LatticeServer implements AutoCloseable {
      * {@code -Dlattice.checkOwnership} (§1.6 oracle): an entity that has not changed chunk since
      * the last repartition must already live in its chunk's owner region. Region membership is
      * derived from chunk ownership, never decided per entity — so a topology op that moved
-     * entities without moving their chunks (or moved chunks without their state) throws here.
+     * entities without moving their chunks throws here; {@link #checkChunkState} covers the
+     * chunks' queued state.
      */
     private void checkOwnership() {
+        checkChunkState();
         for (int i = 0; i < numRegions; i++) {
             for (long eid : stores[i].entityIds()) {
                 Position p = stores[i].get(eid, Position.class);
@@ -1043,6 +1047,35 @@ public final class LatticeServer implements AutoCloseable {
                     throw new IllegalStateException("[Lattice] ownership violated: entity " + eid
                         + " in region " + i + " but its unchanged chunk (" + (int) (key >> 32) + ","
                         + (int) key + ") is owned by region " + owner);
+                }
+            }
+        }
+    }
+
+    /**
+     * {@code -Dlattice.checkOwnership}: every queued per-chunk entry (falls, fluid and block
+     * ticks, their keys, block events) sits in the bucket of its chunk's owner. Queues drain
+     * globally, so a misfiled entry is invisible to hashes — this asserts it directly.
+     */
+    private void checkChunkState() {
+        checkBuckets("pendingFalls", pendingFalls, f -> regionForBlock(f.x, f.z));
+        checkBuckets("resolvedFalls", resolvedFalls, f -> regionForBlock(f.x(), f.z()));
+        checkBuckets("pendingFluids", pendingFluids, t -> regionForBlock(t.x(), t.z()));
+        checkBuckets("pendingBlockTicks", pendingBlockTicks, t -> regionForBlock(t.x(), t.z()));
+        checkBuckets("pendingFluidKeys", pendingFluidKeys, k -> regionForBlock(k.x(), k.z()));
+        checkBuckets("pendingBlockTickKeys", pendingBlockTickKeys, k -> regionForBlock(k.x(), k.z()));
+        checkBuckets("pendingBlockEventKeys", pendingBlockEventKeys, k -> regionForBlock(k.x(), k.z()));
+        checkBuckets("pendingBlockEvents", pendingBlockEvents, e -> regionForBlock(e.key().x(), e.key().z()));
+    }
+
+    private static <T, C extends java.util.Collection<T>> void checkBuckets(String what, C[] buckets,
+                                                                           java.util.function.ToIntFunction<T> owner) {
+        for (int i = 0; i < buckets.length; i++) {
+            for (T t : buckets[i]) {
+                int o = owner.applyAsInt(t);
+                if (o != i) {
+                    throw new IllegalStateException("[Lattice] ownership violated: " + what + " entry " + t
+                        + " in region " + i + " but its chunk is owned by region " + o);
                 }
             }
         }
@@ -1774,7 +1807,8 @@ public final class LatticeServer implements AutoCloseable {
         if (new HashSet<>(chunkOf.values()).size() < 2) return List.of();
         long pivot = ChunkOwnership.pivot(chunkOf.values());
         ownership.split(0, 1, pivot);
-        rehomeChunkState();
+        int rehomed = rehomeChunkState();
+        if (CHECK_OWNERSHIP) checkChunkState();
         Set<Long> moving = new HashSet<>();
         chunkOf.forEach((eid, key) -> {
             if (ownership.owner(ChunkOwnership.chunkX(key), ChunkOwnership.chunkZ(key)) == 1) moving.add(eid);
@@ -1783,7 +1817,7 @@ public final class LatticeServer implements AutoCloseable {
         indexRebuildNeeded = true;
         System.out.println("[Lattice] density split/merge: SPLIT fired at tick=" + dynamicPolicyTick
             + " region0Count=" + counts.get(0L) + " spatial pivot=(" + ChunkOwnership.chunkX(pivot) + ","
-            + ChunkOwnership.chunkZ(pivot) + ") moving=" + moving.size() + " (threshold=" + SPLIT_HIGH_THRESHOLD + ")");
+            + ChunkOwnership.chunkZ(pivot) + ") moving=" + moving.size() + " rehomed=" + rehomed + " (threshold=" + SPLIT_HIGH_THRESHOLD + ")");
         return List.of(RegionCoordinator.SplitMergeDecision.split(0L, regions[1], moving::contains));
     }
 
@@ -1794,26 +1828,44 @@ public final class LatticeServer implements AutoCloseable {
      * list order — the order they are applied in), and the owned block snapshot sections.
      * Lists are mutated in place: region systems hold references to them.
      */
-    private void rehomeChunkState() {
-        rebucket(pendingFalls, f -> regionForBlock(f.x, f.z));
-        rebucket(resolvedFalls, f -> regionForBlock(f.x(), f.z()));
-        rebucket(pendingFluids, t -> regionForBlock(t.x(), t.z()));
-        rebucket(pendingBlockTicks, t -> regionForBlock(t.x(), t.z()));
-        rebucket(pendingFluidKeys, k -> regionForBlock(k.x(), k.z()));
-        rebucket(pendingBlockTickKeys, k -> regionForBlock(k.x(), k.z()));
-        rebucket(pendingBlockEventKeys, k -> regionForBlock(k.x(), k.z()));
+    private int rehomeChunkState() {
+        int moved = rebucket(pendingFalls, f -> regionForBlock(f.x, f.z))
+            + rebucket(resolvedFalls, f -> regionForBlock(f.x(), f.z()))
+            + rebucket(pendingFluids, t -> regionForBlock(t.x(), t.z()))
+            + rebucket(pendingBlockTicks, t -> regionForBlock(t.x(), t.z()))
+            + rebucket(pendingFluidKeys, k -> regionForBlock(k.x(), k.z()))
+            + rebucket(pendingBlockTickKeys, k -> regionForBlock(k.x(), k.z()))
+            + rebucket(pendingBlockEventKeys, k -> regionForBlock(k.x(), k.z()));
         List<PendingBlockEvent> events = new ArrayList<>();
-        for (java.util.ArrayDeque<PendingBlockEvent> q : pendingBlockEvents) { events.addAll(q); q.clear(); }
+        for (int i = 0; i < numRegions; i++) {
+            for (PendingBlockEvent e : pendingBlockEvents[i]) {
+                events.add(e);
+                if (regionForBlock(e.key().x(), e.key().z()) != i) moved++;
+            }
+            pendingBlockEvents[i].clear();
+        }
         events.sort(java.util.Comparator.comparingLong(PendingBlockEvent::seq));
         for (PendingBlockEvent e : events) pendingBlockEvents[regionForBlock(e.key().x(), e.key().z())].add(e);
         for (int i = 0; i < numRegions; i++) blockSnapshots[i].handOffChunks(this::regionForChunk, i, blockSnapshots);
+        return moved;
     }
 
-    private static <T, C extends java.util.Collection<T>> void rebucket(C[] buckets,
-                                                                       java.util.function.ToIntFunction<T> owner) {
+    /** Re-file every entry under its owner, keeping relative order; returns how many changed bucket. */
+    private static <T, C extends java.util.Collection<T>> int rebucket(C[] buckets,
+                                                                      java.util.function.ToIntFunction<T> owner) {
         List<T> all = new ArrayList<>();
-        for (C b : buckets) { all.addAll(b); b.clear(); }
-        for (T t : all) buckets[owner.applyAsInt(t)].add(t);
+        List<Integer> src = new ArrayList<>();
+        for (int i = 0; i < buckets.length; i++) {
+            for (T t : buckets[i]) { all.add(t); src.add(i); }
+            buckets[i].clear();
+        }
+        int moved = 0;
+        for (int k = 0; k < all.size(); k++) {
+            int to = owner.applyAsInt(all.get(k));
+            if (to != src.get(k)) moved++;
+            buckets[to].add(all.get(k));
+        }
+        return moved;
     }
 
     private int regionFor(long entityId) {

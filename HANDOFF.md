@@ -1,10 +1,11 @@
 # HANDOFF — session 63 (2026-10-01)
 
-**State: COMMITTED and GREEN.** 236 tests; full matrix 31 gates PASS at 63c. This session:
+**State: COMMITTED and GREEN.** 236 tests; full matrix 32 gates PASS at 63c. This session:
 - 63a §3 mod loader; 63b §2.8 event bus + §2.5(b) partition hook (DECISIONS 63a/63b).
 - 63c §1.6 chunk ownership: `ecs/ChunkOwnership` is the one chunk→region authority; under
   `spatialRegions` split/merge move chunks (queues + snapshots follow), entities follow chunks.
-  Oracle `-Dlattice.checkOwnership` (throws on HEAD~). Falls apply in global schedule order
+  Oracle `-Dlattice.checkOwnership` (entities and queued chunk state in their chunk owner; throws
+  on the pre-63c split code and when the rehome is skipped). Falls apply in global schedule order
   (`PendingFall.seq`). MergeSystem honours `ItemEntity.target`. Merge scan order argued out of
   scope (policy fidelity, not determinism). replayDiff caches the vanilla baseline
   (`-PreplayDiffFresh` to bypass). DECISIONS 63c.
@@ -14,7 +15,8 @@
 
 **Open (conditional, nothing to do until triggered):** end-of-tick light settle barrier once a
 carved mechanic reads light (DECISIONS 62c); porting vanilla's merge section-walk order with the
-item policy port (DECISIONS 63c).
+item policy port (DECISIONS 63c); engine decision events and a live mod-partitioner gate with the
+first carve that needs them (DECISIONS 63b).
 
 ## Previous session (62d, 2026-10-01) — superseded, kept for context
 

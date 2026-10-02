@@ -19,11 +19,20 @@ drained per region there (all chunk queues drain globally in vanilla order).
 - *Why a check, not a hash:* on HEAD the old split moved odd ids, and the next tick's spatial
   repartition silently moved them back — results stayed identical (queues drain globally), so no
   hash can see it. `-Dlattice.checkOwnership` asserts the invariant directly: an entity that did
-  not change chunk since the last repartition is already in its chunk's owner. HEAD throws
-  ("entity 1 in region 1 but its unchanged chunk (0,0) is owned by region 0"); the fix passes.
-- *Gates:* `multiChunk + spatialRegions + dynamicSplitMerge + regions=2 + checkOwnership`, and the
-  same plus `fluidScenario + fluidStrict` (60 ticks): the split moves chunk (0,1)'s pending fluid
-  ticks to region 1 (`queued=[1, 1]`), 0 desync. The multi-chunk item moved from z=origin+24 to
+  not change chunk since the last repartition is already in its chunk's owner. The check applied
+  alone to the pre-63c split code throws ("entity 1 in region 1 but its unchanged chunk (0,0) is
+  owned by region 0"); the fix passes. It also asserts every queued chunk entry (falls, fluid and
+  block ticks, keys, block events) sits in its chunk owner's bucket, right after each topology op
+  and at every repartition.
+- *Gates:* `multiChunk + spatialRegions + dynamicSplitMerge + regions=2 + checkOwnership`, plus
+  that with `fluidScenario + fluidStrict` (60 ticks) and with `fallingCrossChunkScenario +
+  fallingBlockCarved`. Only the last actually rehomes queued state (the split logs `rehomed=1`:
+  the chunk-(0,1) sand's pending fall); in the fluid gate the chunk-(0,1) ticks are first staged
+  after the split (`rehomed=0`). Negative control: skipping `rehomeChunkState()` in the split
+  throws ("resolvedFalls entry ... in region 0 but its chunk is owned by region 1").
+- *Merge path is unit-covered only:* at regions=2 both scenario chunks hash to region 0, so the
+  live `merge(1,0)` and its rehome move nothing (`rehomed=0`); `ChunkOwnershipTest` covers merge.
+- The multi-chunk item moved from z=origin+24 to
   +26: at +24 its AABB grazed the channel's end cap, a horizontal collision the carved movement
   model does not do (that combination failed on HEAD with or without split/merge).
 
@@ -51,7 +60,7 @@ Porting vanilla's section-walk order belongs with the policy port, not the engin
 (main, kotlin, patchedMc, resources), the build script, the tick count and the vanilla flags;
 `-PreplayDiffFresh` bypasses it. Cached == fresh validated once; a regions=2 gate went from 32s to 16s.
 
-**Tests:** 236 (+5 ChunkOwnershipTest, +1 MergeTargetTest). Full matrix 31 gates.
+**Tests:** 236 (+5 ChunkOwnershipTest, +1 MergeTargetTest). Full matrix 32 gates.
 
 ---
 
@@ -69,9 +78,9 @@ Porting vanilla's section-walk order belongs with the policy port, not the engin
 
 Negative control: removing the sort in `EventBus.freeze` fails the decision test.
 
-**Gaps (honest scope):**
-- The engine publishes no decision events of its own yet; the bus is mod-to-mod until a carved mechanic needs a hook.
-- There is no live gate for a mod partitioner on a real BLOCK_FX cascade, only unit coverage of the partition check.
+**Out of scope (argued 63c):**
+- *Engine-published decision events:* a decision event is a hook at a carved decision point; the bus has no engine publisher yet because no carved mechanic has a decision mods may override. The first one adds its event with the carve, gated by that carve's oracle.
+- *Live mod-partitioner gate:* nothing on the live server calls `Commit.enqueueBlockUpdate` (carved block ticks, events, fluids and falls run through their own queues, not the BLOCK_FX cascade), so the cascade never runs live and a live gate would never call the partitioner. The partition check is unit-covered (`EventBusTest`, `BlockCascadeTest`); the live gate comes with the first policy that emits cascade updates.
 
 ---
 
