@@ -4,6 +4,57 @@ Lightweight ADR log. Append a dated entry for every pinned choice.
 
 ---
 
+## 2026-10-01 (session 63c) — §1.6 chunk ownership; falls order; merge target; baseline cache
+
+**Chunk ownership (`ecs/ChunkOwnership`).** One total function over all chunks: the old hash
+stripe plus an ordered log of `Merge(from,to)` / `Split(from,to,pivot)` ops. With an empty log it
+is exactly the old `regionForChunk` (unit-tested), so no existing gate can move. Under
+`-Dlattice.spatialRegions` + `-Dlattice.dynamicSplitMerge`, split/merge are ownership ops: the
+split pivot is the median occupied chunk in (x,z) order (a region in one chunk does not split),
+entities move with their chunk, and `rehomeChunkState` moves every chunk-keyed queue (falls,
+fluids, block ticks, block events, dedup keys) and snapshot section to the new owner. New entities
+are routed by chunk owner from their first sync. Without `spatialRegions` regions stay identity
+shards (`id % n`) and the odd-id split is unchanged — consistent, because nothing chunk-keyed is
+drained per region there (all chunk queues drain globally in vanilla order).
+- *Why a check, not a hash:* on HEAD the old split moved odd ids, and the next tick's spatial
+  repartition silently moved them back — results stayed identical (queues drain globally), so no
+  hash can see it. `-Dlattice.checkOwnership` asserts the invariant directly: an entity that did
+  not change chunk since the last repartition is already in its chunk's owner. HEAD throws
+  ("entity 1 in region 1 but its unchanged chunk (0,0) is owned by region 0"); the fix passes.
+- *Gates:* `multiChunk + spatialRegions + dynamicSplitMerge + regions=2 + checkOwnership`, and the
+  same plus `fluidScenario + fluidStrict` (60 ticks): the split moves chunk (0,1)'s pending fluid
+  ticks to region 1 (`queued=[1, 1]`), 0 desync. The multi-chunk item moved from z=origin+24 to
+  +26: at +24 its AABB grazed the channel's end cap, a horizontal collision the carved movement
+  model does not do (that combination failed on HEAD with or without split/merge).
+
+**Falls apply order.** Vanilla drains due scheduled ticks in one global (triggerTick, priority,
+subTickOrder) order; Lattice applied resolved falls in region-index order, so two falls due on one
+tick in different regions took entity ids in the wrong order. `PendingFall.seq` (a global schedule
+counter) is carried into `ResolvedFall`; the host k-way merges the regions' lists by seq (each list
+keeps its own order — the same-tick fixpoint may reorder within a region, and a falling cascade is
+single-column, hence single-region). Oracle `fallingCrossChunkScenario` (second chunk's sand placed
+first): FAIL at regions=4 before, PASS after; regions=1 passes either way.
+
+**Merge target.** `ItemEntity.target` is mirrored into a `MergeTarget` component on every sync
+(via `ItemTargetAccess`, implemented by the patched ItemEntity); MergeSystem skips pairs with
+unequal targets, as vanilla does. Mirrored, not seeded once: `GiveCommand`/`AdvancementRewards`
+call `setTarget` after `player.drop` has added the entity. Oracle `mergeTargetScenario`: FAIL
+before, PASS at regions=1 and 4.
+
+**Out of scope — merge scan order.** MergeSystem scans candidates in entity-id order; vanilla
+walks `EntitySectionStorage` order. That only matters with three or more mutually mergeable items
+in one tick, and it is policy fidelity (MergeSystem is the item policy; the engine mechanism is
+the `MergeResolver` hook), not determinism: Lattice's order is total and schedule-invariant.
+Porting vanilla's section-walk order belongs with the policy port, not the engine.
+
+**Baseline cache.** replayDiff caches the vanilla hashes under a SHA-256 of the compiled classes
+(main, kotlin, patchedMc, resources), the build script, the tick count and the vanilla flags;
+`-PreplayDiffFresh` bypasses it. Cached == fresh validated once; a regions=2 gate went from 32s to 16s.
+
+**Tests:** 236 (+5 ChunkOwnershipTest, +1 MergeTargetTest). Full matrix 31 gates.
+
+---
+
 ## 2026-10-01 (session 63b) — §2.8 event bus + §2.5(b) partition hook
 
 **Decision:** both event kinds go through `ModContext`, and both are frozen at the end of init.

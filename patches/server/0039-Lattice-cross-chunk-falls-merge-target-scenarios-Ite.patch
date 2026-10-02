@@ -1,0 +1,106 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mainul Fahad <mfahad70@stuy.edu>
+Date: Thu, 1 Oct 2026 23:03:18 -0400
+Subject: [PATCH] Lattice: cross-chunk falls + merge-target scenarios;
+ ItemEntity exposes target
+
+fallingCrossChunkScenario schedules two SAND falls in different chunks on one
+tick; mergeTargetScenario gives the merge pair different ItemEntity targets.
+The multi-chunk item moves to z=origin+26, clear of the fluid channel cap.
+
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index d2651be875f3ad1bd0d1731c22d743179467f254..15f417d4a06361c363925e369637273d451fc549 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1392,6 +1392,12 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+                 overworld, msx2, groundY, msz,
+                 new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.STONE, 1),
+                 1.0, 0.0, 0.0);
++            // -Dlattice.mergeTargetScenario: the same pair, but each item reserved for a different
++            // player (ItemEntity.target). Vanilla never merges items with unequal targets.
++            if (System.getProperty("lattice.mergeTargetScenario") != null) {
++                mergeA.setTarget(new java.util.UUID(1L, 1L));
++                mergeB.setTarget(new java.util.UUID(2L, 2L));
++            }
+             if (overworld.addFreshEntity(mergeA)) spawned++;
+             if (overworld.addFreshEntity(mergeB)) spawned++;
+         }
+@@ -1420,7 +1426,9 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+                 .contains(net.minecraft.world.level.ChunkPos.pack(secondChunk.x(), secondChunk.z()));
+             LOGGER.info("[Lattice] multi-chunk scenario: second chunk {} FULL={}", secondChunk, secondChunkFull);
+             double sx2 = secondChunk.getWorldPosition().getX() + 8.0;
+-            double sz2 = secondChunk.getWorldPosition().getZ() + 8.0;
++            // Local z=10 (z=origin+26): clear of the fluid channel's end cap at z=origin+23, which
++            // the item's AABB would graze at z=origin+24 when both scenarios run together.
++            double sz2 = secondChunk.getWorldPosition().getZ() + 10.0;
+             int groundY2 = overworld.getHeight(
+                 net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE,
+                 (int) Math.floor(sx2), (int) Math.floor(sz2));
+@@ -1512,9 +1520,24 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         // block-update propagation genuinely crosses a region boundary. Lane x=origin+14 (walls
+         // at +13/+15, end caps at z=origin+14 and z=origin+23; water's 7-block reach stops at
+         // z=origin+22) is clear of every other fixture: the spawn-chunk items/ice ride z<=+14
+-        // lanes at x<=+12, and the multi-chunk item rides z=origin+24 (one lane past the cap).
++        // lanes at x<=+12, and the multi-chunk item rides z=origin+26 (clear of the cap).
+         // The channel walls make the flow strictly one-dimensional (no slope search ambiguity,
+         // no source conversion), which keeps the first slice narrow — see DECISIONS.md.
++        // §1.6 falls-order oracle: two SAND blocks scheduled on the same tick in different chunks,
++        // the second chunk's first — vanilla drains scheduled ticks in scheduling order, so its
++        // FallingBlockEntity spawns (takes its entity id) first. At -Dlattice.regions=4 the two
++        // chunks belong to different regions (see multiChunkScenario), with the spawn chunk's the
++        // lower index. Needs -Dlattice.multiChunkScenario (which loads the second chunk). Lanes:
++        // second chunk x=origin+3, z=origin+28 (the multi-chunk item rides z=origin+26 from
++        // x=origin+8); spawn chunk x=origin+14, z=origin+4 (clear of the item lanes, the fluid
++        // channel and the TNT).
++        if (System.getProperty("lattice.fallingCrossChunkScenario") != null) {
++            int ox = spawnChunk.getWorldPosition().getX(), oz = spawnChunk.getWorldPosition().getZ();
++            overworld.setBlock(new net.minecraft.core.BlockPos(ox + 3, groundY + 1, oz + 28),
++                net.minecraft.world.level.block.Blocks.SAND.defaultBlockState(), 3);
++            overworld.setBlock(new net.minecraft.core.BlockPos(ox + 14, groundY + 1, oz + 4),
++                net.minecraft.world.level.block.Blocks.SAND.defaultBlockState(), 3);
++        }
+         boolean latticeFluidScenario = System.getProperty("lattice.fluidScenario") != null;
+         boolean latticeBlockTickScenario = System.getProperty("lattice.blockTickScenario") != null;
+         if (latticeFluidScenario || latticeBlockTickScenario) {
+@@ -1602,13 +1625,15 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         }
+         int visible = 0;
+         for (net.minecraft.world.entity.Entity e : overworld.getAllEntities()) visible++;
+-        LOGGER.info("[Lattice] scenario init: spawned={} visible={} chunk={} groundY={} iceItems=0-3 grassItems=4-9 cactusItem=10 tntItem=11 bombItem=12{}{}{}{}{}{}",
++        LOGGER.info("[Lattice] scenario init: spawned={} visible={} chunk={} groundY={} iceItems=0-3 grassItems=4-9 cactusItem=10 tntItem=11 bombItem=12{}{}{}{}{}{}{}{}",
+             spawned, visible, spawnChunk, groundY,
+             System.getProperty("lattice.mergeScenario") != null ? " mergeItems=13,14" : "",
+             System.getProperty("lattice.multiChunkScenario") != null ? " secondChunkItem=15" : "",
+             System.getProperty("lattice.lifecycleScenario") != null ? " lifecycleS+G" : "",
+             System.getProperty("lattice.fallingBlockScenario") != null ? " fallingSand" : "",
+             System.getProperty("lattice.fallingStackScenario") != null ? " fallingStack" : "",
++            System.getProperty("lattice.fallingCrossChunkScenario") != null ? " fallingCrossChunk" : "",
++            System.getProperty("lattice.mergeTargetScenario") != null ? " mergeTargets" : "",
+             (System.getProperty("lattice.fluidScenario") != null ? " fluidChannel" : "")
+                 + (latticeBlockTickScenario ? " blockTickScenario" : ""));
+     }
+diff --git a/net/minecraft/world/entity/item/ItemEntity.java b/net/minecraft/world/entity/item/ItemEntity.java
+index 86ce482282dcaf885b183eb8168a51b6fc454634..085c5d8557a4ea4e1f999a1afaf5add058484f73 100644
+--- a/net/minecraft/world/entity/item/ItemEntity.java
++++ b/net/minecraft/world/entity/item/ItemEntity.java
+@@ -35,7 +35,7 @@ import net.minecraft.world.level.storage.ValueOutput;
+ import net.minecraft.world.phys.Vec3;
+ import org.jspecify.annotations.Nullable;
+ 
+-public class ItemEntity extends Entity implements TraceableEntity {
++public class ItemEntity extends Entity implements TraceableEntity, io.github.mainulf.lattice.ItemTargetAccess {
+     private static final EntityDataAccessor<ItemStack> DATA_ITEM = SynchedEntityData.defineId(ItemEntity.class, EntityDataSerializers.ITEM_STACK);
+     private static final float FLOAT_HEIGHT = 0.1F;
+     public static final float EYE_HEIGHT = 0.2125F;
+@@ -398,6 +398,11 @@ public class ItemEntity extends Entity implements TraceableEntity {
+         this.target = target;
+     }
+ 
++    @Override
++    public @Nullable UUID latticeTarget() {
++        return this.target;
++    }
++
+     public void setThrower(final Entity thrower) {
+         this.thrower = EntityReference.of(thrower);
+     }

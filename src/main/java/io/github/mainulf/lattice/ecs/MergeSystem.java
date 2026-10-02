@@ -57,9 +57,6 @@ import java.util.TreeMap;
  *
  * <h2>Honest scope</h2>
  * <ul>
- *   <li>Does not model {@code ItemEntity.target} (thrower identity) — every entity is treated as
- *       having an equal (absent) target. Fine for every current oracle scenario; two items
- *       thrown by different players would incorrectly be allowed to merge.
  *   <li>"Other" is scanned in entity-id order, not vanilla's live spatial-index order. Validated
  *       correct for the two-item live oracle; a tick with three or more mutually-mergeable
  *       candidates is not proven bit-identical to vanilla's internal iteration order.
@@ -116,6 +113,8 @@ public final class MergeSystem implements RegionCoordinator.MergeResolver {
 
                 ItemKey otherKey = otherStore.get(otherId, ItemKey.class);
                 if (thisKey.key() != otherKey.key()) continue;
+                if (!java.util.Objects.equals(thisStore.get(thisId, MergeTarget.class),
+                        otherStore.get(otherId, MergeTarget.class))) continue;
 
                 // Re-fetched every iteration: an entity's own count can change across multiple
                 // pairings within this same resolution pass (mirrors vanilla's live ItemStack

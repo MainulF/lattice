@@ -1,20 +1,20 @@
 # HANDOFF — session 63 (2026-10-01)
 
-**State: COMMITTED and GREEN.** 230 tests; full matrix 26 gates PASS at 63b. Done this session:
-§3 mod loader (63a: deterministic jar discovery, shared class loader, startup validation; gates
-`-Dlattice.modsDir=build/mods-probe|mods-empty -Dlattice.regions=4 -Dlattice.schedCores=4`) and
-§2.8 event bus + §2.5(b) partition hook (63b: decision events fold in (priority, mod id,
-subscription order); observation events via per-region `registerOnce`; at most one mod
-partitioner, checked to be a true partition). DECISIONS 63a/63b.
+**State: COMMITTED and GREEN.** 236 tests; full matrix 31 gates PASS at 63c. This session:
+- 63a §3 mod loader; 63b §2.8 event bus + §2.5(b) partition hook (DECISIONS 63a/63b).
+- 63c §1.6 chunk ownership: `ecs/ChunkOwnership` is the one chunk→region authority; under
+  `spatialRegions` split/merge move chunks (queues + snapshots follow), entities follow chunks.
+  Oracle `-Dlattice.checkOwnership` (throws on HEAD~). Falls apply in global schedule order
+  (`PendingFall.seq`). MergeSystem honours `ItemEntity.target`. Merge scan order argued out of
+  scope (policy fidelity, not determinism). replayDiff caches the vanilla baseline
+  (`-PreplayDiffFresh` to bypass). DECISIONS 63c.
 
 **Tooling:** `build/rd.sh <flags> [-- pattern]` = one targeted replayDiff + carved-log grep;
 `build/gates.sh` = full matrix (local, build/ is gitignored). Full matrix only at milestones.
 
-**Next:**
-1. Chunk ownership unification: split/merge moves chunks, never entities (`ecs/ChunkOwnership`).
-2. Falls apply order across regions (cross-chunk falls scenario + seq merge).
-3. Vanilla-baseline cache for replayDiff — validate cached vs fresh once.
-4. MergeSystem: `ItemEntity.target` (MergeTarget); scan order argued out of scope.
+**Open (conditional, nothing to do until triggered):** end-of-tick light settle barrier once a
+carved mechanic reads light (DECISIONS 62c); porting vanilla's merge section-walk order with the
+item policy port (DECISIONS 63c).
 
 ## Previous session (62d, 2026-10-01) — superseded, kept for context
 

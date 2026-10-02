@@ -212,11 +212,10 @@ public final class LatticeServer implements AutoCloseable {
      * merging concentrates both regions' entities into one), region 0 splits again, moving
      * odd-id entities back into region 1.
      *
-     * <p><b>Honest scope:</b> the <em>trigger</em> is density-driven (a real count crossing a
-     * threshold); the <em>partition</em> within a split is still {@code entityId % 2} — the
-     * {@link RegionCoordinator.SplitMergePolicy#decide} callback receives only a count snapshot,
-     * no store/position access, so a spatially-coherent (chunk-based) partition is not expressible
-     * through this hook without a larger interface change. Not attempted here — see DECISIONS.md.
+     * <p>Partition: with {@link #SPATIAL_REGIONS} a split and a merge are ops on
+     * {@link ChunkOwnership} — they move chunks (and every chunk-keyed queue and snapshot with
+     * them), and entities follow their chunk; the split pivot is the median occupied chunk. Without
+     * it, regions are identity shards and the split moves odd-id entities (DECISIONS 63c).
      *
      * <p>This is the live-oracle gate for §1.6 dynamic topology: the per-tick
      * {@link VanillaStateHasher} hash must be bit-identical to the vanilla run across the
@@ -276,6 +275,8 @@ public final class LatticeServer implements AutoCloseable {
     private static volatile LatticeServer INSTANCE;
 
     private final int numRegions;
+    // §1.6 the one authority over chunk → region; split/merge (spatial mode) appends ops to it.
+    private final ChunkOwnership ownership;
     private final ComponentStore[] stores;
     private final PhaseScheduler[] schedulers;
     private final Region[] regions;
@@ -323,6 +324,8 @@ public final class LatticeServer implements AutoCloseable {
     // never touch a given list concurrently — single-owner, not thread-safe (§2).
     private final List<PendingFall>[] pendingFalls;
     private final List<ResolvedFall>[] resolvedFalls;
+    /** Global schedule counter for {@link PendingFall#seq} (GlobalTickThread only). */
+    private long nextFallSeq;
 
     // §2.5 sub-track D (fluids): per-region pending water ticks, routed by the chunk that owns
     // the position (regionForChunk). Staged on the GlobalTickThread (from the fluidTicks patch,
@@ -361,6 +364,7 @@ public final class LatticeServer implements AutoCloseable {
     public LatticeServer(int numRegions) {
         if (numRegions < 1) throw new IllegalArgumentException("numRegions must be >= 1, got " + numRegions);
         this.numRegions    = numRegions;
+        this.ownership     = new ChunkOwnership(numRegions);
         this.stores        = new ComponentStore[numRegions];
         this.schedulers    = new PhaseScheduler[numRegions];
         this.regions       = new Region[numRegions];
@@ -508,6 +512,10 @@ public final class LatticeServer implements AutoCloseable {
                 if (densityMergeShouldFire(counts, dynamicMergeFired)) {
                     dynamicMergeFired = true;
                     indexRebuildNeeded = true;
+                    if (SPATIAL_REGIONS) {
+                        ownership.merge(1, 0);
+                        rehomeChunkState();
+                    }
                     System.out.println("[Lattice] density split/merge: MERGE fired at tick="
                         + dynamicPolicyTick + " region1Count=" + counts.get(1L)
                         + " (threshold=" + MERGE_LOW_THRESHOLD + ")");
@@ -515,6 +523,7 @@ public final class LatticeServer implements AutoCloseable {
                         RegionCoordinator.SplitMergeDecision.merge(1L, 0L));
                 }
                 if (densitySplitShouldFire(counts, dynamicMergeFired, dynamicSplitFired)) {
+                    if (SPATIAL_REGIONS) return spatialSplit(counts);
                     dynamicSplitFired = true;
                     indexRebuildNeeded = true;
                     System.out.println("[Lattice] density split/merge: SPLIT fired at tick="
@@ -662,7 +671,7 @@ public final class LatticeServer implements AutoCloseable {
                     level = e.level();
                     if (cachedMinY == Integer.MIN_VALUE) cachedMinY = level.getMinY();
                 }
-                int ri = regionFor(e.getId());
+                int ri = SPATIAL_REGIONS ? routeNewSpatially(e) : regionFor(e.getId());
                 chunkKeysByRegion[ri].add(ChunkPos.pack(
                         SectionPos.blockToSectionCoord(Mth.floor(e.getX())),
                         SectionPos.blockToSectionCoord(Mth.floor(e.getZ()))));
@@ -718,6 +727,7 @@ public final class LatticeServer implements AutoCloseable {
                 seedHealthOnce(e);
                 syncCactusContact(e);
                 seedMergeComponentsOnce(e);
+                mirrorMergeTarget(e);
             }
         } else {
             for (Entity e : entities) {
@@ -876,8 +886,22 @@ public final class LatticeServer implements AutoCloseable {
      */
     private void applyFallingBlockFalls(Level level) {
         if (level == null) return;
-        for (int i = 0; i < numRegions; i++) {
-            for (ResolvedFall r : resolvedFalls[i]) {
+        // Vanilla drains every chunk's due ticks in one global (triggerTick, priority,
+        // subTickOrder) order, so the entity ids the falls take follow schedule order, not
+        // region index: merge the regions' lists by seq (each list keeps its own order — the
+        // resolver's same-tick fixpoint may legitimately reorder within a region).
+        int[] head = new int[numRegions];
+        while (true) {
+            int i = -1;
+            for (int j = 0; j < numRegions; j++) {
+                if (head[j] < resolvedFalls[j].size() && (i < 0
+                        || resolvedFalls[j].get(head[j]).seq() < resolvedFalls[i].get(head[i]).seq())) {
+                    i = j;
+                }
+            }
+            if (i < 0) break;
+            {
+                ResolvedFall r = resolvedFalls[i].get(head[i]++);
                 net.minecraft.core.BlockPos pos = new net.minecraft.core.BlockPos(r.x(), r.y(), r.z());
                 net.minecraft.world.level.block.state.BlockState state =
                     net.minecraft.world.level.block.Block.stateById(r.sourceStateId());
@@ -905,8 +929,8 @@ public final class LatticeServer implements AutoCloseable {
                     }
                 }
             }
-            resolvedFalls[i].clear();
         }
+        for (int i = 0; i < numRegions; i++) resolvedFalls[i].clear();
     }
 
     // ── Hash ─────────────────────────────────────────────────────────────────
@@ -967,9 +991,11 @@ public final class LatticeServer implements AutoCloseable {
      * cross-region messaging) is a later tuning of this mapping, not a correctness concern.
      */
     public int regionForChunk(int chunkX, int chunkZ) {
-        long key   = ((long) chunkX << 32) ^ (chunkZ & 0xFFFFFFFFL);
-        long mixed = (key ^ (key >>> 33)) * 0xFF51AFD7ED558CCDL;
-        return (int) Long.remainderUnsigned(mixed >>> 1, numRegions);
+        return ownership.owner(chunkX, chunkZ);
+    }
+
+    private int regionForBlock(int blockX, int blockZ) {
+        return regionForChunk(Math.floorDiv(blockX, 16), Math.floorDiv(blockZ, 16));
     }
 
     /**
@@ -984,10 +1010,51 @@ public final class LatticeServer implements AutoCloseable {
      * {@code SectionPos.blockToSectionCoord(Mth.floor(x))} — computed MC-free here.
      */
     public void repartitionBySpatialChunk() {
+        if (CHECK_OWNERSHIP) checkOwnership();
         repartitionByPosition(pos -> (long) regionForChunk(
             Math.floorDiv((int) Math.floor(pos.x()), 16),
             Math.floorDiv((int) Math.floor(pos.z()), 16)));
+        if (CHECK_OWNERSHIP) {
+            lastChunkOf.clear();
+            for (int i = 0; i < numRegions; i++) {
+                for (long eid : stores[i].entityIds()) {
+                    Position p = stores[i].get(eid, Position.class);
+                    if (p != null) lastChunkOf.put(eid, chunkKeyOf(p));
+                }
+            }
+        }
     }
+
+    /**
+     * {@code -Dlattice.checkOwnership} (§1.6 oracle): an entity that has not changed chunk since
+     * the last repartition must already live in its chunk's owner region. Region membership is
+     * derived from chunk ownership, never decided per entity — so a topology op that moved
+     * entities without moving their chunks (or moved chunks without their state) throws here.
+     */
+    private void checkOwnership() {
+        for (int i = 0; i < numRegions; i++) {
+            for (long eid : stores[i].entityIds()) {
+                Position p = stores[i].get(eid, Position.class);
+                if (p == null) continue;
+                long key = chunkKeyOf(p);
+                Long last = lastChunkOf.get(eid);
+                int owner = regionForChunk((int) (key >> 32), (int) key);
+                if (last != null && last == key && owner != i) {
+                    throw new IllegalStateException("[Lattice] ownership violated: entity " + eid
+                        + " in region " + i + " but its unchanged chunk (" + (int) (key >> 32) + ","
+                        + (int) key + ") is owned by region " + owner);
+                }
+            }
+        }
+    }
+
+    private static long chunkKeyOf(Position p) {
+        int cx = Math.floorDiv((int) Math.floor(p.x()), 16), cz = Math.floorDiv((int) Math.floor(p.z()), 16);
+        return ((long) cx << 32) | (cz & 0xFFFFFFFFL);
+    }
+
+    private static final boolean CHECK_OWNERSHIP = System.getProperty("lattice.checkOwnership") != null;
+    private final Map<Long, Long> lastChunkOf = new HashMap<>();
 
     /**
      * Stage explosion blast damage for a carved {@link net.minecraft.world.entity.item.ItemEntity}
@@ -1051,7 +1118,7 @@ public final class LatticeServer implements AutoCloseable {
         for (ResolvedFall already : inst.resolvedFalls[ri]) {
             if (already.x() == blockX && already.y() == blockY && already.z() == blockZ) return;
         }
-        inst.pendingFalls[ri].add(new PendingFall(blockX, blockY, blockZ, sourceStateId, delay));
+        inst.pendingFalls[ri].add(new PendingFall(blockX, blockY, blockZ, sourceStateId, delay, inst.nextFallSeq++));
     }
 
     /**
@@ -1628,6 +1695,22 @@ public final class LatticeServer implements AutoCloseable {
     }
 
     /**
+     * {@code ItemEntity.target} stays vanilla-owned — {@code GiveCommand} and
+     * {@code AdvancementRewards} set it after {@code player.drop} has already added the entity —
+     * so it is mirrored into {@link MergeTarget} on every sync, never seeded once.
+     */
+    private void mirrorMergeTarget(Entity e) {
+        if (!MERGE_CARVED || !(e instanceof ItemTargetAccess t)) return;
+        int ri = regionFor(e.getId());
+        java.util.UUID u = t.latticeTarget();
+        if (u != null) {
+            stores[ri].set(e.getId(), new MergeTarget(u.getMostSignificantBits(), u.getLeastSignificantBits()));
+        } else if (stores[ri].has(e.getId(), MergeTarget.class)) {
+            stores[ri].remove(e.getId(), MergeTarget.class);
+        }
+    }
+
+    /**
      * Seed {@link ItemKey}, {@link StackCount}, and {@link MaxStackSize} from the MC
      * {@code ItemStack}, but only on the first sync (when {@code StackCount} is not yet in the
      * store). After the first tick {@link MergeSystem} owns the stack count; re-reading MC would
@@ -1658,6 +1741,79 @@ public final class LatticeServer implements AutoCloseable {
         if (!stores[ri].has(e.getId(), Age.class)) {
             stores[ri].set(e.getId(), new Age(item.getAge()));
         }
+    }
+
+    /**
+     * Spatial mode: an entity Lattice has not seen yet joins the region that owns its chunk,
+     * never {@code id % numRegions} — after a merge that could name a dissolved region, whose
+     * systems would not run for it this tick.
+     */
+    private int routeNewSpatially(Entity e) {
+        long id = e.getId();
+        Integer known = entityRegionIndex.get(id);
+        if (known != null) return known;
+        int ri = regionForBlock(Mth.floor(e.getX()), Mth.floor(e.getZ()));
+        entityRegionIndex.put(id, ri);
+        return ri;
+    }
+
+    /**
+     * Spatial split (§1.6): region 0 hands the upper half of its occupied chunks, in (x, z)
+     * order, to region 1 — chunk ownership moves first, then exactly the entities standing in
+     * those chunks follow, so {@link #repartitionBySpatialChunk} agrees with the split instead
+     * of undoing it. A region standing in a single chunk cannot split; the policy retries.
+     */
+    private List<RegionCoordinator.SplitMergeDecision> spatialSplit(Map<Long, Long> counts) {
+        Map<Long, Long> chunkOf = new HashMap<>();
+        for (long eid : stores[0].entityIds()) {
+            Position p = stores[0].get(eid, Position.class);
+            if (p == null) continue;
+            chunkOf.put(eid, ChunkOwnership.key(Math.floorDiv((int) Math.floor(p.x()), 16),
+                Math.floorDiv((int) Math.floor(p.z()), 16)));
+        }
+        if (new HashSet<>(chunkOf.values()).size() < 2) return List.of();
+        long pivot = ChunkOwnership.pivot(chunkOf.values());
+        ownership.split(0, 1, pivot);
+        rehomeChunkState();
+        Set<Long> moving = new HashSet<>();
+        chunkOf.forEach((eid, key) -> {
+            if (ownership.owner(ChunkOwnership.chunkX(key), ChunkOwnership.chunkZ(key)) == 1) moving.add(eid);
+        });
+        dynamicSplitFired = true;
+        indexRebuildNeeded = true;
+        System.out.println("[Lattice] density split/merge: SPLIT fired at tick=" + dynamicPolicyTick
+            + " region0Count=" + counts.get(0L) + " spatial pivot=(" + ChunkOwnership.chunkX(pivot) + ","
+            + ChunkOwnership.chunkZ(pivot) + ") moving=" + moving.size() + " (threshold=" + SPLIT_HIGH_THRESHOLD + ")");
+        return List.of(RegionCoordinator.SplitMergeDecision.split(0L, regions[1], moving::contains));
+    }
+
+    /**
+     * After a chunk-ownership change, move every piece of per-region chunk state to the chunk's
+     * new owner: scheduled block/fluid ticks and their dedup keys, block events (re-sorted by
+     * their global seq, which is their drain order), falling-block queues (region order then
+     * list order — the order they are applied in), and the owned block snapshot sections.
+     * Lists are mutated in place: region systems hold references to them.
+     */
+    private void rehomeChunkState() {
+        rebucket(pendingFalls, f -> regionForBlock(f.x, f.z));
+        rebucket(resolvedFalls, f -> regionForBlock(f.x(), f.z()));
+        rebucket(pendingFluids, t -> regionForBlock(t.x(), t.z()));
+        rebucket(pendingBlockTicks, t -> regionForBlock(t.x(), t.z()));
+        rebucket(pendingFluidKeys, k -> regionForBlock(k.x(), k.z()));
+        rebucket(pendingBlockTickKeys, k -> regionForBlock(k.x(), k.z()));
+        rebucket(pendingBlockEventKeys, k -> regionForBlock(k.x(), k.z()));
+        List<PendingBlockEvent> events = new ArrayList<>();
+        for (java.util.ArrayDeque<PendingBlockEvent> q : pendingBlockEvents) { events.addAll(q); q.clear(); }
+        events.sort(java.util.Comparator.comparingLong(PendingBlockEvent::seq));
+        for (PendingBlockEvent e : events) pendingBlockEvents[regionForBlock(e.key().x(), e.key().z())].add(e);
+        for (int i = 0; i < numRegions; i++) blockSnapshots[i].handOffChunks(this::regionForChunk, i, blockSnapshots);
+    }
+
+    private static <T, C extends java.util.Collection<T>> void rebucket(C[] buckets,
+                                                                       java.util.function.ToIntFunction<T> owner) {
+        List<T> all = new ArrayList<>();
+        for (C b : buckets) { all.addAll(b); b.clear(); }
+        for (T t : all) buckets[owner.applyAsInt(t)].add(t);
     }
 
     private int regionFor(long entityId) {

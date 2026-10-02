@@ -79,6 +79,36 @@ public final class RegionBlockSnapshot implements BlockSource {
         capturedChunks.clear();
     }
 
+    /**
+     * §1.6 chunk-ownership change: move every owned section (with any engine writes it holds),
+     * height column and captured mark of a chunk that {@code ownerOfChunk} no longer assigns to
+     * {@code self} into the new owner's snapshot. Ownership transfers; nothing is re-read from
+     * MC, and this snapshot keeps no stale copy a later read could see. A section the new owner
+     * already holds is kept (its copy is at least as current). Global tick thread, between ticks.
+     */
+    public void handOffChunks(java.util.function.IntBinaryOperator ownerOfChunk, int self,
+                              RegionBlockSnapshot[] all) {
+        sections.entrySet().removeIf(en -> {
+            long k = en.getKey();
+            int owner = ownerOfChunk.applyAsInt(SectionPos.x(k), SectionPos.z(k));
+            if (owner == self) return false;
+            all[owner].sections.putIfAbsent(k, en.getValue());
+            return true;
+        });
+        heightMap.entrySet().removeIf(en -> {
+            int owner = ownerOfChunk.applyAsInt(ChunkPos.getX(en.getKey()), ChunkPos.getZ(en.getKey()));
+            if (owner == self) return false;
+            all[owner].heightMap.putIfAbsent(en.getKey(), en.getValue());
+            return true;
+        });
+        capturedChunks.removeIf(k -> {
+            int owner = ownerOfChunk.applyAsInt(ChunkPos.getX(k), ChunkPos.getZ(k));
+            if (owner == self) return false;
+            all[owner].capturedChunks.add(k);
+            return true;
+        });
+    }
+
     /** Whether {@link #capture} has seeded this chunk's sections (since the last {@link #clear()}). */
     public boolean hasChunk(int cx, int cz) {
         return capturedChunks.contains(ChunkPos.pack(cx, cz));

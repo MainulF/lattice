@@ -78,7 +78,7 @@ public final class FallingBlockFxSystem implements LatticeSystem {
                 boolean free = vacatedThisTick.contains(belowKey)
                     || blocks.blockStateId(p.x, p.y - 1, p.z) == AIR_STATE_ID;
                 if (free) {
-                    resolved.add(new ResolvedFall(p.x, p.y, p.z, p.sourceStateId));
+                    resolved.add(new ResolvedFall(p.x, p.y, p.z, p.sourceStateId, p.seq));
                     vacatedThisTick.add(packPos(p.x, p.y, p.z));
                     dueIt.remove();
                     changed = true;

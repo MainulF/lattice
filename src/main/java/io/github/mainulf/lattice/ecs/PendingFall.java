@@ -18,12 +18,22 @@ public final class PendingFall {
     public final int z;
     public final int sourceStateId;
     public int remainingDelay;
+    /**
+     * World-global schedule order (vanilla's {@code subTickOrder}): falls due on the same tick in
+     * different regions are applied in this order, never in region-index order.
+     */
+    public final long seq;
 
     public PendingFall(int x, int y, int z, int sourceStateId, int remainingDelay) {
+        this(x, y, z, sourceStateId, remainingDelay, 0L);
+    }
+
+    public PendingFall(int x, int y, int z, int sourceStateId, int remainingDelay, long seq) {
         this.x = x;
         this.y = y;
         this.z = z;
         this.sourceStateId = sourceStateId;
         this.remainingDelay = remainingDelay;
+        this.seq = seq;
     }
 }
