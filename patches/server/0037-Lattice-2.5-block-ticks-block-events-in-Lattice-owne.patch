@@ -1,0 +1,265 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mainul Fahad <mfahad70@stuy.edu>
+Date: Thu, 1 Oct 2026 22:03:11 -0400
+Subject: [PATCH] =?UTF-8?q?Lattice:=20=C2=A72.5=20block=20ticks=20+=20bloc?=
+ =?UTF-8?q?k=20events=20in=20Lattice-owned=20region=20queues;=20harness=20?=
+ =?UTF-8?q?RNG=20seed=20+=20event=20gate;=20blockTickScenario=20fixture?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index 2e3a8a38c8d6806c5e9219ad5c20d706b93624e1..8961b8bec2f77043117fa2f61558788c45a4bc93 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1515,7 +1515,9 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         // lanes at x<=+12, and the multi-chunk item rides z=origin+24 (one lane past the cap).
+         // The channel walls make the flow strictly one-dimensional (no slope search ambiguity,
+         // no source conversion), which keeps the first slice narrow — see DECISIONS.md.
+-        if (System.getProperty("lattice.fluidScenario") != null) {
++        boolean latticeFluidScenario = System.getProperty("lattice.fluidScenario") != null;
++        boolean latticeBlockTickScenario = System.getProperty("lattice.blockTickScenario") != null;
++        if (latticeFluidScenario || latticeBlockTickScenario) {
+             net.minecraft.world.level.ChunkPos nextChunk = new net.minecraft.world.level.ChunkPos(
+                 spawnChunk.x(), spawnChunk.z() + 1);
+             overworld.getChunkSource().addTicketWithRadius(
+@@ -1529,6 +1531,54 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             boolean nextFull = overworld.getChunkSource().chunkMap.latticeVisibleChunkKeys()
+                 .contains(net.minecraft.world.level.ChunkPos.pack(nextChunk.x(), nextChunk.z()));
+             LOGGER.info("[Lattice] fluid scenario: next chunk {} FULL={}", nextChunk, nextFull);
++            int ox = spawnChunk.getWorldPosition().getX();
++            int oz = spawnChunk.getWorldPosition().getZ();
++            if (latticeBlockTickScenario) {
++                // §2.5 scheduled-tick oracle: every block tick here runs through LevelTicks (or,
++                // carved, Lattice's queue). Observer clock straddling the chunk 0/1 seam (z=15|16),
++                // driving a piston on each side (block events in two regions the same tick) and a
++                // redstone lamp beside the south observer (delayed off-tick); fire on netherrack beside planks
++                // (randomized delay + level.random spread/burn).
++                net.minecraft.world.level.block.state.BlockState observer =
++                    net.minecraft.world.level.block.Blocks.OBSERVER.defaultBlockState();
++                net.minecraft.world.level.block.state.properties.EnumProperty<net.minecraft.core.Direction> facing =
++                    net.minecraft.world.level.block.ObserverBlock.FACING;
++                int bx = ox + 4;
++                overworld.setBlock(new net.minecraft.core.BlockPos(bx, groundY, oz + 13),
++                    net.minecraft.world.level.block.Blocks.STONE.defaultBlockState(), 3);
++                overworld.setBlock(new net.minecraft.core.BlockPos(bx, groundY, oz + 14),
++                    net.minecraft.world.level.block.Blocks.PISTON.defaultBlockState()
++                        .setValue(net.minecraft.world.level.block.piston.PistonBaseBlock.FACING, net.minecraft.core.Direction.NORTH), 3);
++                overworld.setBlock(new net.minecraft.core.BlockPos(bx, groundY, oz + 17),
++                    net.minecraft.world.level.block.Blocks.PISTON.defaultBlockState()
++                        .setValue(net.minecraft.world.level.block.piston.PistonBaseBlock.FACING, net.minecraft.core.Direction.SOUTH), 3);
++                overworld.setBlock(new net.minecraft.core.BlockPos(bx, groundY, oz + 18),
++                    net.minecraft.world.level.block.Blocks.STONE.defaultBlockState(), 3);
++                overworld.setBlock(new net.minecraft.core.BlockPos(bx + 1, groundY, oz + 15),
++                    net.minecraft.world.level.block.Blocks.REDSTONE_LAMP.defaultBlockState(), 3);
++                overworld.setBlock(new net.minecraft.core.BlockPos(bx, groundY, oz + 15),
++                    observer.setValue(facing, net.minecraft.core.Direction.SOUTH), 3);
++                overworld.setBlock(new net.minecraft.core.BlockPos(bx, groundY, oz + 16),
++                    observer.setValue(facing, net.minecraft.core.Direction.NORTH), 3);
++                int fx = ox + 8, fz = oz + 20;
++                overworld.setBlock(new net.minecraft.core.BlockPos(fx, groundY - 1, fz),
++                    net.minecraft.world.level.block.Blocks.NETHERRACK.defaultBlockState(), 3);
++                overworld.setBlock(new net.minecraft.core.BlockPos(fx + 1, groundY, fz),
++                    net.minecraft.world.level.block.Blocks.OAK_PLANKS.defaultBlockState(), 3);
++                overworld.setBlock(new net.minecraft.core.BlockPos(fx, groundY, fz + 1),
++                    net.minecraft.world.level.block.Blocks.OAK_PLANKS.defaultBlockState(), 3);
++                overworld.setBlock(new net.minecraft.core.BlockPos(fx, groundY, fz),
++                    net.minecraft.world.level.block.Blocks.FIRE.defaultBlockState(), 3);
++                // Lava and water sources three blocks apart on natural ground: they meet and form
++                // cobblestone (LiquidBlock.shouldSpreadLiquid); lava's spread delay draws from
++                // level.random. Water here reads grass, so it runs through the vanilla fallback.
++                overworld.setBlock(new net.minecraft.core.BlockPos(ox + 10, groundY, oz + 26),
++                    net.minecraft.world.level.block.Blocks.LAVA.defaultBlockState(), 3);
++                overworld.setBlock(new net.minecraft.core.BlockPos(ox + 13, groundY, oz + 26),
++                    net.minecraft.world.level.block.Blocks.WATER.defaultBlockState(), 3);
++            }
++        }
++        if (latticeFluidScenario) {
+             int ox = spawnChunk.getWorldPosition().getX();
+             int oz = spawnChunk.getWorldPosition().getZ();
+             int cx = ox + 14;
+@@ -1559,7 +1609,8 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             System.getProperty("lattice.lifecycleScenario") != null ? " lifecycleS+G" : "",
+             System.getProperty("lattice.fallingBlockScenario") != null ? " fallingSand" : "",
+             System.getProperty("lattice.fallingStackScenario") != null ? " fallingStack" : "",
+-            System.getProperty("lattice.fluidScenario") != null ? " fluidChannel" : "");
++            (System.getProperty("lattice.fluidScenario") != null ? " fluidChannel" : "")
++                + (latticeBlockTickScenario ? " blockTickScenario" : ""));
+     }
+ 
+     protected void tickChildren(final BooleanSupplier haveTime) {
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index 6a485beb1dcbc3000496138812e22866e2f1e985..5a20571a66b9934a4b3620f25650bcaee495a8ce 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -204,8 +204,43 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+     private final SleepStatus sleepStatus;
+     private int emptyTime;
+     private final PortalForcer portalForcer;
+-    private final LevelTicks<Block> blockTicks = new LevelTicks<>(this::latticeShouldTickPosition);
+-    // §2.5 sub-track D (fluids): under -Dlattice.fluidCarved, water scheduled ticks are never
++    // §2.5: under -Dlattice.blockTicksCarved every block scheduled tick goes to Lattice's
++    // region-owned queue (same choke point as fluidTicks below); drained by
++    // LatticeServer.runBlockTicks right after this.blockTicks.tick, which then holds nothing.
++    private final LevelTicks<Block> blockTicks = new LevelTicks<>(this::latticeShouldTickPosition) {
++        @Override
++        public void schedule(final net.minecraft.world.ticks.ScheduledTick<Block> tick) {
++            if (ServerLevel.this.latticeBlockTicksCarved()) {
++                io.github.mainulf.lattice.LatticeServer.stageBlockSchedule(
++                    tick.pos().getX(), tick.pos().getY(), tick.pos().getZ(),
++                    net.minecraft.core.registries.BuiltInRegistries.BLOCK.getId(tick.type()),
++                    tick.triggerTick(), tick.priority().getValue(), tick.subTickOrder());
++                return;
++            }
++            super.schedule(tick);
++        }
++
++        @Override
++        public boolean hasScheduledTick(final BlockPos pos, final Block type) {
++            if (ServerLevel.this.latticeBlockTicksCarved()) {
++                return io.github.mainulf.lattice.LatticeServer.hasPendingBlockTick(pos.getX(), pos.getY(), pos.getZ(),
++                    net.minecraft.core.registries.BuiltInRegistries.BLOCK.getId(type));
++            }
++            return super.hasScheduledTick(pos, type);
++        }
++
++        @Override
++        public boolean willTickThisTick(final BlockPos pos, final Block type) {
++            if (ServerLevel.this.latticeBlockTicksCarved()) {
++                return io.github.mainulf.lattice.LatticeServer.willBlockTickThisTick(pos.getX(), pos.getY(), pos.getZ(),
++                    net.minecraft.core.registries.BuiltInRegistries.BLOCK.getId(type));
++            }
++            return super.willTickThisTick(pos, type);
++        }
++    };
++    // §2.5 sub-track D (fluids): under -Dlattice.fluidCarved, fluid scheduled ticks (all types —
++    // water is resolved by Lattice, lava runs through the vanilla fallback in the same drain
++    // order, so water/lava interleaving and the shared budget stay exact) are never
+     // registered with vanilla's LevelTicks — every scheduleTick for WATER/FLOWING_WATER (from
+     // LiquidBlock.onPlace/updateShape/neighborChanged, FlowingFluid.tick, waterloggable blocks,
+     // ...) funnels through this one choke point into Lattice's region-owned queue instead. The
+@@ -214,8 +249,7 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+     private final LevelTicks<Fluid> fluidTicks = new LevelTicks<>(this::latticeShouldTickPosition) {
+         @Override
+         public void schedule(final net.minecraft.world.ticks.ScheduledTick<Fluid> tick) {
+-            if (ServerLevel.this.latticeFluidCarved()
+-                    && tick.type().isSame(net.minecraft.world.level.material.Fluids.WATER)) {
++            if (ServerLevel.this.latticeFluidCarved()) {
+                 io.github.mainulf.lattice.LatticeServer.stageFluidSchedule(
+                     tick.pos().getX(), tick.pos().getY(), tick.pos().getZ(),
+                     net.minecraft.core.registries.BuiltInRegistries.FLUID.getId(tick.type()),
+@@ -227,8 +261,7 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+ 
+         @Override
+         public boolean hasScheduledTick(final BlockPos pos, final Fluid type) {
+-            if (ServerLevel.this.latticeFluidCarved()
+-                    && type.isSame(net.minecraft.world.level.material.Fluids.WATER)) {
++            if (ServerLevel.this.latticeFluidCarved()) {
+                 return io.github.mainulf.lattice.LatticeServer.hasPendingFluidTick(
+                     pos.getX(), pos.getY(), pos.getZ(),
+                     net.minecraft.core.registries.BuiltInRegistries.FLUID.getId(type));
+@@ -403,6 +436,12 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+             long tick = this.getGameTime();
+             profiler.push("blockTicks");
+             this.blockTicks.tick(tick, 65536, this::tickBlock);
++            if (this.latticeBlockTicksCarved()) {
++                io.github.mainulf.lattice.LatticeServer.runBlockTicks(tick,
++                    (cx, cz) -> this.latticeShouldTickPosition(ChunkPos.pack(cx, cz)),
++                    (x, y, z, id) -> this.tickBlock(new BlockPos(x, y, z),
++                        net.minecraft.core.registries.BuiltInRegistries.BLOCK.byId(id)));
++            }
+             profiler.popPush("fluidTicks");
+             this.fluidTicks.tick(tick, 65536, this::tickFluid);
+             if (this.latticeFluidCarved()) {
+@@ -1276,15 +1315,27 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+ 
+     @Override
+     public void blockEvent(final BlockPos pos, final Block block, final int b0, final int b1) {
++        if (this.latticeBlockEventsCarved()) {
++            io.github.mainulf.lattice.LatticeServer.stageBlockEvent(pos.getX(), pos.getY(), pos.getZ(), net.minecraft.core.registries.BuiltInRegistries.BLOCK.getId(block), b0, b1);
++            return;
++        }
+         this.blockEvents.add(new BlockEventData(pos, block, b0, b1));
+     }
+ 
++    // §2.5: next block event in global insertion order — Lattice's region FIFOs when carved.
++    private BlockEventData latticeNextBlockEvent() {
++        if (!this.latticeBlockEventsCarved()) return this.blockEvents.isEmpty() ? null : this.blockEvents.removeFirst();
++        int[] e = io.github.mainulf.lattice.LatticeServer.pollBlockEvent();
++        return e == null ? null : new BlockEventData(new BlockPos(e[0], e[1], e[2]), net.minecraft.core.registries.BuiltInRegistries.BLOCK.byId(e[3]), e[4], e[5]);
++    }
++
+     private void runBlockEvents() {
+         this.blockEventsToReschedule.clear();
+ 
+-        while (!this.blockEvents.isEmpty()) {
+-            BlockEventData eventData = this.blockEvents.removeFirst();
+-            if (this.shouldTickBlocksAt(eventData.pos())) {
++        for (BlockEventData eventData; (eventData = this.latticeNextBlockEvent()) != null; ) {
++            // Harness mode ticks every loaded position (latticeShouldTickPosition): with no player
++            // the scenario chunk is never block-ticking, which would reschedule every event forever.
++            if (System.getProperty("lattice.tickLimit") != null || this.shouldTickBlocksAt(eventData.pos())) {
+                 if (this.doBlockEvent(eventData)) {
+                     this.server
+                         .getPlayerList()
+@@ -1303,7 +1354,11 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+             }
+         }
+ 
+-        this.blockEvents.addAll(this.blockEventsToReschedule);
++        if (this.latticeBlockEventsCarved()) {
++            for (BlockEventData e : this.blockEventsToReschedule) this.blockEvent(e.pos(), e.block(), e.paramA(), e.paramB());
++        } else {
++            this.blockEvents.addAll(this.blockEventsToReschedule);
++        }
+     }
+ 
+     private boolean doBlockEvent(final BlockEventData eventData) {
+@@ -1695,6 +1750,9 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+ 
+     @VisibleForTesting
+     public void clearBlockEvents(final BoundingBox bb) {
++        if (this.latticeBlockEventsCarved()) {
++            io.github.mainulf.lattice.LatticeServer.clearBlockEvents(bb.minX(), bb.minY(), bb.minZ(), bb.maxX(), bb.maxY(), bb.maxZ());
++        }
+         this.blockEvents.removeIf(e -> bb.isInside(e.pos()));
+     }
+ 
+@@ -1848,6 +1906,14 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+      * server.
+      */
+     // §2.5 water carve: overworld only (Lattice's region snapshots cover the overworld).
++    private boolean latticeBlockTicksCarved() {
++        return io.github.mainulf.lattice.LatticeServer.BLOCK_TICKS_CARVED && this.dimension() == Level.OVERWORLD;
++    }
++
++    private boolean latticeBlockEventsCarved() {
++        return io.github.mainulf.lattice.LatticeServer.BLOCK_EVENTS_CARVED && this.dimension() == Level.OVERWORLD;
++    }
++
+     private boolean latticeFluidCarved() {
+         return io.github.mainulf.lattice.LatticeServer.FLUID_CARVED && this.dimension() == Level.OVERWORLD;
+     }
+diff --git a/net/minecraft/world/level/Level.java b/net/minecraft/world/level/Level.java
+index 010acf28100f87c1841cdd0d3b24ff758434d2f1..3ed22a75046c786293961b4367cccdef9df57717 100644
+--- a/net/minecraft/world/level/Level.java
++++ b/net/minecraft/world/level/Level.java
+@@ -112,13 +112,15 @@ public abstract class Level implements AutoCloseable, LevelAccessor {
+     private final Thread thread;
+     private final boolean isDebug;
+     private int skyDarken;
+-    protected int randValue = RandomSource.createThreadLocalInstance().nextInt();
++    // Lattice replayDiff harness (-Dlattice.tickLimit): fixed seeds for the level's shared RNGs,
++    // so vanilla mechanics that draw from them (fire, random ticks, ...) replay identically.
++    protected int randValue = System.getProperty("lattice.tickLimit") != null ? 0x1A771CE : RandomSource.createThreadLocalInstance().nextInt();
+     protected final int addend = 1013904223;
+     protected float oRainLevel;
+     protected float rainLevel;
+     protected float oThunderLevel;
+     protected float thunderLevel;
+-    protected final RandomSource random = RandomSource.create();
++    protected final RandomSource random = System.getProperty("lattice.tickLimit") != null ? RandomSource.create(0x1A771CEL) : RandomSource.create();
+     @Deprecated
+     private final RandomSource soundSeedGenerator = RandomSource.createThreadSafe();
+     private final Holder<DimensionType> dimensionTypeRegistration;

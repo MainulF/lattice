@@ -62,10 +62,10 @@ public final class FluidTickResolver {
     private static final int REACH_Y = 3;
 
     /** Vanilla's {@code ScheduledTick.DRAIN_ORDER}: trigger tick, then priority, then sub-tick order. */
-    public static final Comparator<PendingFluidTick> DRAIN_ORDER = Comparator
-        .comparingLong(PendingFluidTick::triggerTick)
-        .thenComparingInt(PendingFluidTick::priority)
-        .thenComparingLong(PendingFluidTick::seq);
+    public static final Comparator<PendingTick> DRAIN_ORDER = Comparator
+        .comparingLong(PendingTick::triggerTick)
+        .thenComparingInt(PendingTick::priority)
+        .thenComparingLong(PendingTick::seq);
 
     /** Chunk-level ticking predicate — vanilla's {@code LevelTicks} {@code tickCheck}. */
     @FunctionalInterface
@@ -83,7 +83,7 @@ public final class FluidTickResolver {
      *                  assumed there at the start of the tick. Empty when not modelled.
      * @param ops       effects, in vanilla call order
      */
-    public record ResolvedTick(PendingFluidTick entry, int component, boolean modelled,
+    public record ResolvedTick(PendingTick entry, int component, boolean modelled,
                                int[] reads, List<FluidOp> ops) {}
 
     /**
@@ -110,11 +110,11 @@ public final class FluidTickResolver {
      * is collected before any runs, so a tick scheduled while the drain runs (water's delay is
      * at least 1) is never part of it.
      */
-    public static List<PendingFluidTick> drainDue(List<PendingFluidTick>[] queues, long gameTime,
+    public static List<PendingTick> drainDue(List<PendingTick>[] queues, long gameTime,
                                                   ChunkTickable tickable, int maxTicks) {
-        List<PendingFluidTick> due = new ArrayList<>();
-        for (List<PendingFluidTick> q : queues) {
-            for (PendingFluidTick p : q) {
+        List<PendingTick> due = new ArrayList<>();
+        for (List<PendingTick> q : queues) {
+            for (PendingTick p : q) {
                 if (p.triggerTick() <= gameTime
                         && tickable.test(Math.floorDiv(p.x(), 16), Math.floorDiv(p.z(), 16))) {
                     due.add(p);
@@ -124,9 +124,9 @@ public final class FluidTickResolver {
         if (due.isEmpty()) return due;
         due.sort(DRAIN_ORDER);
         if (due.size() > maxTicks) due = new ArrayList<>(due.subList(0, maxTicks));
-        Set<PendingFluidTick> taken = Collections.newSetFromMap(new IdentityHashMap<>());
+        Set<PendingTick> taken = Collections.newSetFromMap(new IdentityHashMap<>());
         taken.addAll(due);
-        for (List<PendingFluidTick> q : queues) q.removeIf(taken::contains);
+        for (List<PendingTick> q : queues) q.removeIf(taken::contains);
         return due;
     }
 
@@ -138,7 +138,7 @@ public final class FluidTickResolver {
      * @param forceFallback         hand every component to vanilla (host-plumbing check)
      * @param reverseComponentOrder simulate components last-first; must not change the result
      */
-    public static Result resolve(List<PendingFluidTick> due, FluidBlockView view, FluidProps props,
+    public static Result resolve(List<PendingTick> due, FluidBlockView view, FluidProps props,
                                  boolean canConvertToSource, boolean forceFallback,
                                  boolean reverseComponentOrder) {
         int n = due.size();
@@ -165,9 +165,9 @@ public final class FluidTickResolver {
             }
             if (bail != null) {
                 for (int i : members.get(c)) {
-                    PendingFluidTick e = due.get(i);
+                    PendingTick e = due.get(i);
                     out[i] = new ResolvedTick(e, c, false, new int[0],
-                        List.of(FluidOp.vanillaTick(e.x(), e.y(), e.z(), e.fluidTypeId())));
+                        List.of(FluidOp.vanillaTick(e.x(), e.y(), e.z(), e.typeId())));
                 }
                 // Report the bail of the lowest-numbered component, whatever the visit order.
                 if (c < firstBailComponent) {
@@ -185,20 +185,20 @@ public final class FluidTickResolver {
      * Union-find over entries within {@link #REACH_XZ} (Chebyshev, horizontal) and
      * {@link #REACH_Y}; components numbered densely in order of their first entry.
      */
-    static int[] components(List<PendingFluidTick> due) {
+    static int[] components(List<PendingTick> due) {
         int n = due.size();
         int[] parent = new int[n];
         for (int i = 0; i < n; i++) parent[i] = i;
         // Buckets one reach wide: any two entries within reach sit in adjacent buckets.
         Map<Long, List<Integer>> buckets = new HashMap<>();
         for (int i = 0; i < n; i++) {
-            PendingFluidTick p = due.get(i);
+            PendingTick p = due.get(i);
             buckets.computeIfAbsent(bucketKey(Math.floorDiv(p.x(), REACH_XZ + 1),
                     Math.floorDiv(p.y(), REACH_Y + 1), Math.floorDiv(p.z(), REACH_XZ + 1)),
                 k -> new ArrayList<>()).add(i);
         }
         for (int i = 0; i < n; i++) {
-            PendingFluidTick p = due.get(i);
+            PendingTick p = due.get(i);
             int bx = Math.floorDiv(p.x(), REACH_XZ + 1);
             int by = Math.floorDiv(p.y(), REACH_Y + 1);
             int bz = Math.floorDiv(p.z(), REACH_XZ + 1);
@@ -207,7 +207,7 @@ public final class FluidTickResolver {
                 if (bucket == null) continue;
                 for (int j : bucket) {
                     if (j <= i) continue;
-                    PendingFluidTick q = due.get(j);
+                    PendingTick q = due.get(j);
                     if (Math.abs(p.x() - q.x()) <= REACH_XZ && Math.abs(p.z() - q.z()) <= REACH_XZ
                             && Math.abs(p.y() - q.y()) <= REACH_Y) {
                         union(parent, i, j);
@@ -278,12 +278,12 @@ public final class FluidTickResolver {
             this.canConvertToSource = canConvertToSource;
         }
 
-        ResolvedTick tick(PendingFluidTick e, int component) {
+        ResolvedTick tick(PendingTick e, int component) {
             writtenThisTick.clear();
             readThisTick.clear();
             readLen = 0;
             ops = new ArrayList<>();
-            tickingType = e.fluidTypeId();
+            tickingType = e.typeId();
             int x = e.x(), y = e.y(), z = e.z();
 
             // ServerLevel.tickFluid: only if the fluid at pos is still the scheduled type.

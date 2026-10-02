@@ -77,11 +77,11 @@ class FluidTickResolverTest {
 
     static long seq = 0;
 
-    static PendingFluidTick tick(int x, int y, int z, int type) {
-        return new PendingFluidTick(x, y, z, type, 0, 0, seq++);
+    static PendingTick tick(int x, int y, int z, int type) {
+        return new PendingTick(x, y, z, type, 0, 0, seq++);
     }
 
-    static FluidTickResolver.Result resolve(World w, PendingFluidTick... due) {
+    static FluidTickResolver.Result resolve(World w, PendingTick... due) {
         return FluidTickResolver.resolve(List.of(due), w, PROPS, true, false, false);
     }
 
@@ -247,13 +247,13 @@ class FluidTickResolverTest {
 
     @Test
     void drainDueSortsByTriggerPriorityThenSeqAndLeavesTheRestQueued() {
-        var a = new PendingFluidTick(0, 1, 0, WATER, 10, 0, 5);
-        var b = new PendingFluidTick(1, 1, 0, WATER, 10, 0, 3);
-        var c = new PendingFluidTick(2, 1, 0, WATER, 9, 0, 7);
-        var d = new PendingFluidTick(3, 1, 0, WATER, 10, -1, 9);
-        var notDue = new PendingFluidTick(4, 1, 0, WATER, 11, 0, 1);
-        var notTicking = new PendingFluidTick(40, 1, 0, WATER, 5, 0, 2);  // chunk x=2
-        List<PendingFluidTick>[] queues = queues(List.of(a, notDue), List.of(b, c, notTicking, d));
+        var a = new PendingTick(0, 1, 0, WATER, 10, 0, 5);
+        var b = new PendingTick(1, 1, 0, WATER, 10, 0, 3);
+        var c = new PendingTick(2, 1, 0, WATER, 9, 0, 7);
+        var d = new PendingTick(3, 1, 0, WATER, 10, -1, 9);
+        var notDue = new PendingTick(4, 1, 0, WATER, 11, 0, 1);
+        var notTicking = new PendingTick(40, 1, 0, WATER, 5, 0, 2);  // chunk x=2
+        List<PendingTick>[] queues = queues(List.of(a, notDue), List.of(b, c, notTicking, d));
         var due = FluidTickResolver.drainDue(queues, 10, (cx, cz) -> cx != 2, FluidTickResolver.MAX_TICKS);
         assertEquals(List.of(c, d, b, a), due);
         assertEquals(List.of(notDue), queues[0]);
@@ -262,10 +262,10 @@ class FluidTickResolverTest {
 
     @Test
     void drainDueRespectsTheCapAndKeepsTheOverflowQueued() {
-        var a = new PendingFluidTick(0, 1, 0, WATER, 1, 0, 1);
-        var b = new PendingFluidTick(1, 1, 0, WATER, 1, 0, 2);
-        var c = new PendingFluidTick(2, 1, 0, WATER, 1, 0, 3);
-        List<PendingFluidTick>[] queues = queues(List.of(c, a, b));
+        var a = new PendingTick(0, 1, 0, WATER, 1, 0, 1);
+        var b = new PendingTick(1, 1, 0, WATER, 1, 0, 2);
+        var c = new PendingTick(2, 1, 0, WATER, 1, 0, 3);
+        List<PendingTick>[] queues = queues(List.of(c, a, b));
         assertEquals(List.of(a, b), FluidTickResolver.drainDue(queues, 1, (cx, cz) -> true, 2));
         assertEquals(List.of(c), queues[0]);
     }
@@ -275,11 +275,11 @@ class FluidTickResolverTest {
         World w = channel().set(0, 1, 0, SOURCE).set(0, 1, 1, flowingBlock(7))
             .fill(92, 108, 0, -8, 8, STONE).set(100, 1, 0, SOURCE).set(101, 1, 0, LAVA)
             .fill(192, 208, 0, -8, 8, STONE).set(200, 1, 0, SOURCE);
-        List<PendingFluidTick> all = List.of(
-            new PendingFluidTick(0, 1, 0, WATER, 4, 0, 1),
-            new PendingFluidTick(200, 1, 0, WATER, 5, 0, 2),
-            new PendingFluidTick(100, 1, 0, WATER, 5, 0, 3),
-            new PendingFluidTick(0, 1, 1, FLOWING_WATER, 5, 0, 4));
+        List<PendingTick> all = List.of(
+            new PendingTick(0, 1, 0, WATER, 4, 0, 1),
+            new PendingTick(200, 1, 0, WATER, 5, 0, 2),
+            new PendingTick(100, 1, 0, WATER, 5, 0, 3),
+            new PendingTick(0, 1, 1, FLOWING_WATER, 5, 0, 4));
 
         String oneRegion = render(drainAndResolve(w, queues(new ArrayList<>(all)), false));
         String threeRegions = render(drainAndResolve(w,
@@ -294,13 +294,13 @@ class FluidTickResolverTest {
 
     @SafeVarargs
     @SuppressWarnings("unchecked")
-    static List<PendingFluidTick>[] queues(List<PendingFluidTick>... lists) {
-        List<PendingFluidTick>[] qs = new List[lists.length];
+    static List<PendingTick>[] queues(List<PendingTick>... lists) {
+        List<PendingTick>[] qs = new List[lists.length];
         for (int i = 0; i < lists.length; i++) qs[i] = new ArrayList<>(lists[i]);
         return qs;
     }
 
-    static FluidTickResolver.Result drainAndResolve(World w, List<PendingFluidTick>[] queues, boolean reverse) {
+    static FluidTickResolver.Result drainAndResolve(World w, List<PendingTick>[] queues, boolean reverse) {
         var due = FluidTickResolver.drainDue(queues, 5, (cx, cz) -> true, FluidTickResolver.MAX_TICKS);
         return FluidTickResolver.resolve(due, w, PROPS, true, false, reverse);
     }

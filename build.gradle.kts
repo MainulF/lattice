@@ -134,7 +134,8 @@ val patchedMcSourceSet = sourceSets.create("patchedMc") {
         "net/minecraft/server/level/ChunkMap.java",
         "net/minecraft/world/level/block/FallingBlock.java",
         "net/minecraft/server/level/ServerLevel.java",
-        "net/minecraft/world/level/material/FlowingFluid.java"
+        "net/minecraft/world/level/material/FlowingFluid.java",
+        "net/minecraft/world/level/Level.java"
         // Add more files here as we patch them (one per line, comma-separated).
     )
     compileClasspath += sourceSets.main.get().compileClasspath + sourceSets.main.get().output
@@ -201,9 +202,9 @@ tasks.named<JavaExec>("runServer") {
     // Multi-region / parallelism flags: accept via -Dlattice.* on the Gradle command line.
     // Gradle sets -D args as JVM properties on the build JVM; we read them here and forward
     // to the server JVM so the syntax ./gradlew runServer -Dlattice.regions=4 works as written.
-    listOf("lattice.regions", "lattice.coordCores", "lattice.schedCores", "lattice.hashVerbose", "lattice.spatialRegions", "lattice.blockWriteCarved", "lattice.dynamicSplitMerge", "lattice.mergeCarved", "lattice.mergeScenario", "lattice.multiChunkScenario", "lattice.lifecycleScenario", "lattice.fallingBlockCarved", "lattice.fallingBlockScenario", "lattice.fallingStackScenario", "lattice.fluidCarved", "lattice.fluidStrict", "lattice.fluidForceFallback", "lattice.fluidScenario", "lattice.hashBlocks").forEach { key ->
-        val v = System.getProperty(key)
-        if (v != null) jvmArgs("-D$key=$v")
+    // Every -Dlattice.* property is forwarded (no per-flag list to forget).
+    System.getProperties().stringPropertyNames().filter { it.startsWith("lattice.") }.sorted().forEach { key ->
+        jvmArgs("-D$key=${System.getProperty(key)}")
     }
 }
 
@@ -324,11 +325,12 @@ tasks.register("replayDiff") {
         // Forward lattice parallelism flags to the carved run if provided on the Gradle command line.
         // Usage: ./gradlew replayDiff -Dlattice.regions=4 -Dlattice.schedCores=4
         // Vanilla always runs without parallelism flags (it is the 1-core reference).
-        val parallelArgs = buildList {
-            listOf("lattice.regions", "lattice.coordCores", "lattice.schedCores", "lattice.spatialRegions", "lattice.blockWriteCarved", "lattice.dynamicSplitMerge", "lattice.mergeCarved", "lattice.fallingBlockCarved", "lattice.fluidCarved", "lattice.fluidStrict", "lattice.fluidForceFallback").forEach { key ->
-                System.getProperty(key)?.let { add("-D$key=$it") }
-            }
-        }
+        // Scenario/hash keys go to BOTH runs; every other lattice.* key (carve, region, debug
+        // flags) goes to the carved run only — a carve flag reaching vanilla would make every
+        // gate pass trivially.
+        fun isSharedKey(k: String) = k.endsWith("Scenario") || k == "lattice.hashBlocks" || k == "lattice.hashVerbose"
+        val latticeKeys = System.getProperties().stringPropertyNames().filter { it.startsWith("lattice.") }.sorted()
+        val parallelArgs = latticeKeys.filter { !isSharedKey(it) }.map { "-D$it=${System.getProperty(it)}" }
 
         // Diagnostic per-entity dumps in both logs: ./gradlew replayDiff -Dlattice.hashVerbose=true
         val verboseArgs = System.getProperty("lattice.hashVerbose")
@@ -340,15 +342,7 @@ tasks.register("replayDiff") {
         // lattice.multiChunkScenario: loads a second chunk + spawns an item in it (multi-chunk oracle).
         // lattice.lifecycleScenario: spawns the stationary S/G pair + discards G at tick 5
         // (§2 sub-track C entity-lifecycle-ownership oracle).
-        val scenarioArgs = buildList {
-            System.getProperty("lattice.mergeScenario")?.let { add("-Dlattice.mergeScenario=$it") }
-            System.getProperty("lattice.multiChunkScenario")?.let { add("-Dlattice.multiChunkScenario=$it") }
-            System.getProperty("lattice.lifecycleScenario")?.let { add("-Dlattice.lifecycleScenario=$it") }
-            System.getProperty("lattice.fallingBlockScenario")?.let { add("-Dlattice.fallingBlockScenario=$it") }
-            System.getProperty("lattice.fallingStackScenario")?.let { add("-Dlattice.fallingStackScenario=$it") }
-            System.getProperty("lattice.fluidScenario")?.let { add("-Dlattice.fluidScenario=$it") }
-            System.getProperty("lattice.hashBlocks")?.let { add("-Dlattice.hashBlocks=$it") }
-        }
+        val scenarioArgs = latticeKeys.filter { isSharedKey(it) && it != "lattice.hashVerbose" }.map { "-D$it=${System.getProperty(it)}" }
 
         val vanilla = captureHashes("vanilla", scenarioArgs + verboseArgs)
         val carved  = captureHashes("carved",  listOf("-PlatticeMoveCarve", "-PlatticeAgeCarve", "-PlatticePickupCarve", "-PlatticeFireCarve", "-PlatticeHealthCarve") + parallelArgs + scenarioArgs + verboseArgs)

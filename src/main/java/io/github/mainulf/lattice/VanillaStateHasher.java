@@ -105,8 +105,12 @@ public final class VanillaStateHasher {
      * HashMap iteration order dependence.
      */
     private static long hashBlocks(ServerLevel level, long[] chunkKeys, long h, boolean verbose) {
-        long[] keys = chunkKeys.clone();
-        java.util.Arrays.sort(keys);
+        // Only the scenario chunks (0,0) and (0,1): which outer-ring chunks have reached FULL by a
+        // given tick depends on async worldgen timing, so hashing "every FULL chunk" makes two
+        // identical runs disagree. A scenario chunk missing from chunkKeys (not FULL) is skipped.
+        long[] keys = java.util.Arrays.stream(chunkKeys)
+            .filter(k -> ChunkPos.getX(k) == 0 && (ChunkPos.getZ(k) == 0 || ChunkPos.getZ(k) == 1))
+            .sorted().toArray();
         for (long key : keys) {
             LevelChunk chunk = level.getChunk(ChunkPos.getX(key), ChunkPos.getZ(key));
             long ch = FNV_OFFSET;

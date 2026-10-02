@@ -1,4 +1,28 @@
-# HANDOFF — session 62 (2026-10-01)
+# HANDOFF — session 62b (2026-10-01)
+
+**State: COMMITTED and GREEN.** 213 tests, full matrix 24 gates PASS. **§2.5 (sub-track D) CLOSED:**
+every vanilla scheduled-tick and block-event queue is Lattice-owned under
+`-Dlattice.blockTicksCarved` / `-Dlattice.blockEventsCarved` / `-Dlattice.fluidCarved`; fire,
+redstone and pistons run vanilla's own handlers off engine queues (behaviour = mod policy).
+New gates: `-Dlattice.blockTickScenario=true -Dlattice.hashBlocks=true -PlatticeTickLimit=100
+-Dlattice.blockTicksCarved=true -Dlattice.blockEventsCarved=true -Dlattice.fluidCarved=true`, at
+regions=1 and `-Dlattice.regions=4 -Dlattice.schedCores=4`. Negative controls
+(`-Dlattice.blockTicksDrop`, `-Dlattice.blockEventsDrop`) must FAIL. DECISIONS.md session-62b.
+
+**Tooling:** all `-Dlattice.*` flags forward automatically (no per-flag lists in
+`build.gradle.kts`). `build/rd.sh <flags> [-- pattern]` = one targeted replayDiff + carved-log grep
+(server stdout is in `build/replayDiff/carved.log`, not the Gradle log). `build/gates.sh` = full
+matrix. Both are local (build/ is gitignored).
+
+**Next (scope-triaged against lattice-design.md):**
+1. E-lighting: add light data to the block hash, gate at regions=1/4. Vanilla 26.1 light data is
+   already chunk-owned (Starlight-style §2.4); propagation is mod policy. Expect a gate, not a carve.
+2. B2 GameRules freeze (§2.7 enforcement).
+3. Mod loader + event bus (§2.8) + redstone partition hook (§2.5b) — one track, mod-facing API.
+4. Honest-scope gaps: regionForChunk vs split/merge, density split partition, MergeSystem.
+5. Vanilla-baseline cache for replayDiff (halves gate time) — validate cached vs fresh once.
+
+## Previous session (62, 2026-10-01) — superseded, kept for context
 
 **State: COMMITTED and GREEN.** 213 tests, full matrix 22 gates PASS (the session-61 nineteen plus
 three water gates). §2.5 sub-track D **water carve landed**: water scheduled ticks are owned by
@@ -455,6 +479,7 @@ Carried forward from session 55 (all still hold) **plus new ones from sessions 5
     both are present); ticks loaded from saved chunks (`addContainer`) bypass the intercept;
     overworld only; modelled states are air, water and inert full blocks — anything else falls
     back per component. Fire, redstone, pistons still untouched.
+  - **D — CLOSED (session 62b):** all scheduled ticks + block events engine-owned; see top.
   - **E — lighting (§2.4), event bus (§2.8):** NOT STARTED. Registries (§2.7) already closed.
     Advisor's read this session: event bus is mod-facing API surface with no vanilla baseline to
     diff against — it only means something once mods exist, so it belongs next to the mod loader,
@@ -489,7 +514,8 @@ surface it rather than picking silently:
 ## Remaining effort estimate
 
 Deep cleanse (rest of D + E): 5–11 · mod loader: 5–10.
-**~9–20 sessions to "done"** (session 62: water carve closed one D mechanic). (Sub-tracks A — block storage — and C — entity lifecycle
+**~5–12 sessions to "done"** (62b: D closed; E-lighting is a gate, event bus folds into the mod loader)
+(was ~9–20) (session 62: water carve closed one D mechanic). (Sub-tracks A — block storage — and C — entity lifecycle
 reconciliation — are fully closed, sessions 57 and 58; D now has one real mechanic fully landed
 including its intra-region cascade, sessions 59+61, with the harness-level LevelTicks blocker
 cleared and the falling-block case closed for good. Remaining D scope is horizontal-propagation

@@ -4,6 +4,46 @@ Lightweight ADR log. Append a dated entry for every pinned choice.
 
 ---
 
+## 2026-10-01 (session 62b) — §2.5 closed: engine owns every scheduled-tick and block-event queue
+
+**Decision:** under `-Dlattice.blockTicksCarved` all block scheduled ticks (`ServerLevel.blockTicks`
+schedule/hasScheduledTick/willTickThisTick) go to region queues (`PendingTick`, `(pos,type)` dedup)
+and drain at vanilla's drain point in `(triggerTick, priority, subTickOrder)` order, each run
+through vanilla's own `tickBlock`. `willTickThisTick` = drained-but-not-yet-run set. Under
+`-Dlattice.blockEventsCarved`, `ServerLevel.blockEvent` (pistons, note blocks, chests, …) goes to
+per-region FIFOs with a global insertion seq; `runBlockEvents` polls the smallest head (vanilla's
+`removeFirst`), same loop-until-empty and reschedule semantics, same dedup. The fluid intercept now
+covers all fluids (lava runs via fallback in the same drain slot).
+
+**Scope argument — fire/redstone/pistons are closed, not open:** §2.5 asks for region-owned queues
+drained in a phase with position-deterministic order. That mechanism is now engine-owned for every
+queue vanilla has. What a tick *does* (redstone propagation, fire spread, piston movement) is
+behaviour = policy = mod (CLAUDE.md mechanism/policy split); the engine runs vanilla's own handlers
+for them. The "redstone wall" partition hook is a mod-facing API (§2.5(b), Phase 6) and lands with
+the mod loader.
+
+**Oracle:** `-Dlattice.blockTickScenario` (observer clock across the chunk 0/1 seam driving a piston
+on each side — regions 0 and 2 at regions=4 — plus a lamp, fire on netherrack by planks, lava + water
+sources). Gates: block ticks + events + fluids at regions=1 and regions=4/schedCores=4, 100 ticks.
+Negative controls must FAIL: `-Dlattice.blockTicksDrop`, `-Dlattice.blockEventsDrop`.
+
+**Harness fixes found by the controls:**
+- Async worldgen made the FULL chunk set timing-dependent → block hash pinned to chunks (0,0)/(0,1).
+- `Level.random`/`randValue` were unseeded → seeded in harness mode (`lattice.tickLimit`).
+- `runBlockEvents`' `shouldTickBlocksAt` is false with no player, so every event was rescheduled
+  forever in *both* runs (the drop control PASSed). Harness mode now uses the same "tick everything
+  loaded" gate as `latticeShouldTickPosition`.
+
+**Known gaps:** saved-chunk ticks (`addContainer`) bypass the intercept and the Lattice queues are
+not saved with chunks; block-tick world writes are not mirrored into region snapshots (fluid
+validation reads the live level, so it stays exact); overworld only; a rescheduled event staged
+across a region repartition could be deduped against a different region's set.
+
+**Workflow:** flag forwarding is now generic (every `-Dlattice.*` reaches the carved run; only
+`*Scenario`/`hashBlocks`/`hashVerbose` reach vanilla), ending the forgotten-flag bug class.
+
+---
+
 ## 2026-10-01 (session 62) — §2.5 water carve: optimistic compute, validated commit, per-component fallback
 
 **Decision:** water scheduled ticks are Lattice-owned. `ServerLevel.fluidTicks.schedule` /

@@ -170,6 +170,32 @@ public final class LatticeServer implements AutoCloseable {
      * vanilla's {@code tickFluid}, in Lattice's drain order. Isolates the host plumbing (queue,
      * dedup, drain order, chunk predicate) from the water model.
      */
+    /**
+     * {@code -Dlattice.blockTicksCarved}: every block scheduled tick (redstone, observers, lamps,
+     * fire, ...) is staged into Lattice's region-owned queues instead of vanilla's
+     * {@code LevelTicks}, and drained by {@link #runBlockTicks} in vanilla's exact order at
+     * vanilla's drain point. The engine owns the queue (mechanism); what a tick <em>does</em>
+     * is still vanilla's own {@code Block.tick} (policy — a mod may replace it).
+     */
+    public static final boolean BLOCK_TICKS_CARVED =
+        System.getProperty("lattice.blockTicksCarved") != null;
+
+    /**
+     * {@code -Dlattice.blockTicksDrop}: negative control for the block-tick oracle — drain the
+     * Lattice queue but never run it. The scenario gate must FAIL under this flag.
+     */
+    /**
+     * {@code -Dlattice.blockEventsCarved}: {@code ServerLevel.blockEvent} (pistons, note blocks,
+     * chests, bells, ...) goes to Lattice's region-owned FIFOs instead of vanilla's level-global
+     * {@code blockEvents} set; {@code runBlockEvents} polls them back in global insertion order.
+     */
+    public static final boolean BLOCK_EVENTS_CARVED =
+        System.getProperty("lattice.blockEventsCarved") != null;
+
+    static final boolean BLOCK_EVENTS_DROP = System.getProperty("lattice.blockEventsDrop") != null;
+
+    static final boolean BLOCK_TICKS_DROP = System.getProperty("lattice.blockTicksDrop") != null;
+
     public static final boolean FLUID_FORCE_FALLBACK =
         System.getProperty("lattice.fluidForceFallback") != null;
 
@@ -298,13 +324,28 @@ public final class LatticeServer implements AutoCloseable {
     // the position (regionForChunk). Staged on the GlobalTickThread (from the fluidTicks patch,
     // including re-entrantly while resolveFluidTicks applies its results through vanilla
     // setBlock) and drained only by resolveFluidTicks on that same thread — single-owner.
-    private final List<PendingFluidTick>[] pendingFluids;
+    private final List<PendingTick>[] pendingFluids;
     // Vanilla's LevelChunkTicks.ticksPerPosition: the (pos, type) keys of pendingFluids[i].
-    private final Set<FluidTickKey>[] pendingFluidKeys;
+    private final Set<TickKey>[] pendingFluidKeys;
     // Built from vanilla's registries on the first resolve, then frozen (§2.7).
     private FluidProps fluidProps;
 
-    private record FluidTickKey(int x, int y, int z, int fluidTypeId) {}
+    private record TickKey(int x, int y, int z, int typeId) {}
+
+    // §2.5 block scheduled ticks (BLOCK_TICKS_CARVED): region-owned queue + (pos, type) keys,
+    // and vanilla's toRunThisTickSet (ticks drained this tick but not yet run) for
+    // LevelTicks.willTickThisTick (repeaters, comparators, redstone torches).
+    private final List<PendingTick>[] pendingBlockTicks;
+    private final Set<TickKey>[] pendingBlockTickKeys;
+    private final Set<TickKey> blockTicksToRun = new HashSet<>();
+
+    // §2.5 block events (BLOCK_EVENTS_CARVED): per-region FIFO in global insertion order (seq),
+    // deduped like vanilla's ObjectLinkedOpenHashSet<BlockEventData>.
+    private record BlockEventKey(int x, int y, int z, int blockId, int a, int b) {}
+    private record PendingBlockEvent(BlockEventKey key, long seq) {}
+    private final java.util.ArrayDeque<PendingBlockEvent>[] pendingBlockEvents;
+    private final Set<BlockEventKey>[] pendingBlockEventKeys;
+    private long blockEventSeq;
 
     /** Single-region constructor (Phase 0–4 backward-compatible). */
     public LatticeServer() { this(1); }
@@ -328,11 +369,23 @@ public final class LatticeServer implements AutoCloseable {
         this.pendingFalls  = pendingFallsInit;
         this.resolvedFalls = resolvedFallsInit;
         @SuppressWarnings("unchecked")
-        List<PendingFluidTick>[] pendingFluidsInit = new List[numRegions];
+        List<PendingTick>[] pendingFluidsInit = new List[numRegions];
         this.pendingFluids = pendingFluidsInit;
         @SuppressWarnings("unchecked")
-        Set<FluidTickKey>[] pendingFluidKeysInit = new Set[numRegions];
+        Set<TickKey>[] pendingFluidKeysInit = new Set[numRegions];
         this.pendingFluidKeys = pendingFluidKeysInit;
+        @SuppressWarnings("unchecked")
+        List<PendingTick>[] pendingBlockTicksInit = new List[numRegions];
+        this.pendingBlockTicks = pendingBlockTicksInit;
+        @SuppressWarnings("unchecked")
+        Set<TickKey>[] pendingBlockTickKeysInit = new Set[numRegions];
+        this.pendingBlockTickKeys = pendingBlockTickKeysInit;
+        @SuppressWarnings("unchecked")
+        java.util.ArrayDeque<PendingBlockEvent>[] pendingBlockEventsInit = new java.util.ArrayDeque[numRegions];
+        this.pendingBlockEvents = pendingBlockEventsInit;
+        @SuppressWarnings("unchecked")
+        Set<BlockEventKey>[] pendingBlockEventKeysInit = new Set[numRegions];
+        this.pendingBlockEventKeys = pendingBlockEventKeysInit;
 
         for (int i = 0; i < numRegions; i++) {
             stores[i]        = new ComponentStore();
@@ -343,6 +396,10 @@ public final class LatticeServer implements AutoCloseable {
             resolvedFalls[i]  = new ArrayList<>();
             pendingFluids[i]  = new ArrayList<>();
             pendingFluidKeys[i] = new HashSet<>();
+            pendingBlockTicks[i] = new ArrayList<>();
+            pendingBlockTickKeys[i] = new HashSet<>();
+            pendingBlockEvents[i] = new java.util.ArrayDeque<>();
+            pendingBlockEventKeys[i] = new HashSet<>();
             coordinator.addRegion(regions[i]);
         }
 
@@ -970,8 +1027,8 @@ public final class LatticeServer implements AutoCloseable {
         LatticeServer inst = INSTANCE;
         if (!FLUID_CARVED || inst == null) return;
         int ri = inst.regionForChunk(Math.floorDiv(x, 16), Math.floorDiv(z, 16));
-        if (inst.pendingFluidKeys[ri].add(new FluidTickKey(x, y, z, fluidTypeId))) {
-            inst.pendingFluids[ri].add(new PendingFluidTick(x, y, z, fluidTypeId, triggerTick, priority, seq));
+        if (inst.pendingFluidKeys[ri].add(new TickKey(x, y, z, fluidTypeId))) {
+            inst.pendingFluids[ri].add(new PendingTick(x, y, z, fluidTypeId, triggerTick, priority, seq));
         }
     }
 
@@ -980,7 +1037,123 @@ public final class LatticeServer implements AutoCloseable {
         LatticeServer inst = INSTANCE;
         if (!FLUID_CARVED || inst == null) return false;
         int ri = inst.regionForChunk(Math.floorDiv(x, 16), Math.floorDiv(z, 16));
-        return inst.pendingFluidKeys[ri].contains(new FluidTickKey(x, y, z, fluidTypeId));
+        return inst.pendingFluidKeys[ri].contains(new TickKey(x, y, z, fluidTypeId));
+    }
+
+    /** {@code LevelTicks.schedule} for a block tick under {@link #BLOCK_TICKS_CARVED}. */
+    public static void stageBlockSchedule(int x, int y, int z, int blockTypeId, long triggerTick,
+                                          int priority, long seq) {
+        LatticeServer inst = INSTANCE;
+        if (!BLOCK_TICKS_CARVED || inst == null) return;
+        int ri = inst.regionForChunk(Math.floorDiv(x, 16), Math.floorDiv(z, 16));
+        if (inst.pendingBlockTickKeys[ri].add(new TickKey(x, y, z, blockTypeId))) {
+            inst.pendingBlockTicks[ri].add(new PendingTick(x, y, z, blockTypeId, triggerTick, priority, seq));
+        }
+    }
+
+    /** {@code LevelTicks.hasScheduledTick}: queued and not yet drained. */
+    public static boolean hasPendingBlockTick(int x, int y, int z, int blockTypeId) {
+        LatticeServer inst = INSTANCE;
+        if (!BLOCK_TICKS_CARVED || inst == null) return false;
+        int ri = inst.regionForChunk(Math.floorDiv(x, 16), Math.floorDiv(z, 16));
+        return inst.pendingBlockTickKeys[ri].contains(new TickKey(x, y, z, blockTypeId));
+    }
+
+    /** {@code LevelTicks.willTickThisTick}: drained this tick, not yet run. */
+    public static boolean willBlockTickThisTick(int x, int y, int z, int blockTypeId) {
+        LatticeServer inst = INSTANCE;
+        if (!BLOCK_TICKS_CARVED || inst == null) return false;
+        return inst.blockTicksToRun.contains(new TickKey(x, y, z, blockTypeId));
+    }
+
+    /** {@code ServerLevel.blockEvent} under {@link #BLOCK_EVENTS_CARVED}. */
+    public static void stageBlockEvent(int x, int y, int z, int blockId, int a, int b) {
+        LatticeServer inst = INSTANCE;
+        if (!BLOCK_EVENTS_CARVED || inst == null) return;
+        int ri = inst.regionForChunk(Math.floorDiv(x, 16), Math.floorDiv(z, 16));
+        BlockEventKey key = new BlockEventKey(x, y, z, blockId, a, b);
+        if (Boolean.getBoolean("lattice.blockEventsLog")) System.out.println("[Lattice] blockEvent staged " + key + " region=" + ri);
+        if (inst.pendingBlockEventKeys[ri].add(key)) {
+            inst.pendingBlockEvents[ri].add(new PendingBlockEvent(key, inst.blockEventSeq++));
+        }
+    }
+
+    /**
+     * Remove and return the oldest queued block event across all regions as
+     * {@code {x, y, z, blockId, paramA, paramB}}, or null when none are left — vanilla's
+     * {@code blockEvents.removeFirst()}. Each region FIFO is already in seq order, so the global
+     * oldest is the smallest head.
+     */
+    public static int[] pollBlockEvent() {
+        LatticeServer inst = INSTANCE;
+        if (!BLOCK_EVENTS_CARVED || inst == null) return null;
+        int best = -1;
+        for (int i = 0; i < inst.numRegions; i++) {
+            PendingBlockEvent head = inst.pendingBlockEvents[i].peekFirst();
+            if (head != null && (best < 0 || head.seq() < inst.pendingBlockEvents[best].peekFirst().seq())) best = i;
+        }
+        if (best < 0) return null;
+        BlockEventKey k = inst.pendingBlockEvents[best].pollFirst().key();
+        inst.pendingBlockEventKeys[best].remove(k);
+        // Negative control (lattice.blockEventsDrop): discard every event — the oracle must FAIL.
+        if (Boolean.getBoolean("lattice.blockEventsLog")) System.out.println("[Lattice] blockEvent polled " + k + (BLOCK_EVENTS_DROP ? " DROPPED" : ""));
+        if (BLOCK_EVENTS_DROP) return pollBlockEvent();
+        return new int[] {k.x(), k.y(), k.z(), k.blockId(), k.a(), k.b()};
+    }
+
+    /** {@code ServerLevel.clearBlockEvents(BoundingBox)}: drop queued events inside the box. */
+    public static void clearBlockEvents(int minX, int minY, int minZ, int maxX, int maxY, int maxZ) {
+        LatticeServer inst = INSTANCE;
+        if (!BLOCK_EVENTS_CARVED || inst == null) return;
+        for (int i = 0; i < inst.numRegions; i++) {
+            Set<BlockEventKey> keys = inst.pendingBlockEventKeys[i];
+            inst.pendingBlockEvents[i].removeIf(e -> {
+                BlockEventKey k = e.key();
+                boolean inside = k.x() >= minX && k.x() <= maxX && k.y() >= minY && k.y() <= maxY
+                    && k.z() >= minZ && k.z() <= maxZ;
+                if (inside) keys.remove(k);
+                return inside;
+            });
+        }
+    }
+
+    /** Runs one drained block tick through vanilla's own {@code ServerLevel.tickBlock}. */
+    @FunctionalInterface
+    public interface BlockTickRunner {
+        void tickBlock(int x, int y, int z, int blockTypeId);
+    }
+
+    /**
+     * Drain and run this tick's Lattice-owned block ticks (§2.5): called by the
+     * {@code ServerLevel.tick} patch right after vanilla's {@code blockTicks.tick} (which no
+     * longer holds any), on the GlobalTickThread. Same collect-then-run semantics as
+     * {@code LevelTicks.tick}: everything due is drained first (in
+     * {@code (triggerTick, priority, subTickOrder)} order, capped at 65536), so ticks scheduled
+     * while running wait for a later tick, and {@link #willBlockTickThisTick} sees exactly the
+     * drained-but-not-yet-run set.
+     */
+    public static void runBlockTicks(long gameTime, FluidTickResolver.ChunkTickable tickable,
+                                     BlockTickRunner runner) {
+        LatticeServer inst = INSTANCE;
+        if (!BLOCK_TICKS_CARVED || inst == null) return;
+        List<PendingTick> due = FluidTickResolver.drainDue(inst.pendingBlockTicks, gameTime, tickable,
+            FluidTickResolver.MAX_TICKS);
+        if (due.isEmpty()) return;
+        for (PendingTick p : due) {
+            TickKey k = new TickKey(p.x(), p.y(), p.z(), p.typeId());
+            inst.pendingBlockTickKeys[inst.regionForChunk(Math.floorDiv(p.x(), 16), Math.floorDiv(p.z(), 16))].remove(k);
+            inst.blockTicksToRun.add(k);
+        }
+        System.out.println("[Lattice] blockTicks gameTime=" + gameTime + " due=" + due.size()
+            + (BLOCK_TICKS_DROP ? " DROPPED" : ""));
+        try {
+            for (PendingTick p : due) {
+                inst.blockTicksToRun.remove(new TickKey(p.x(), p.y(), p.z(), p.typeId()));
+                if (!BLOCK_TICKS_DROP) runner.tickBlock(p.x(), p.y(), p.z(), p.typeId());
+            }
+        } finally {
+            inst.blockTicksToRun.clear();
+        }
     }
 
     /**
@@ -1044,12 +1217,12 @@ public final class LatticeServer implements AutoCloseable {
             if (!snap.hasChunk(cx, cz)) snap.capture(level, Set.of(key));
         }
 
-        List<PendingFluidTick> due = FluidTickResolver.drainDue(pendingFluids, gameTime, tickable,
+        List<PendingTick> due = FluidTickResolver.drainDue(pendingFluids, gameTime, tickable,
             FluidTickResolver.MAX_TICKS);
         if (due.isEmpty()) return;
-        for (PendingFluidTick p : due) {
+        for (PendingTick p : due) {
             pendingFluidKeys[regionForChunk(Math.floorDiv(p.x(), 16), Math.floorDiv(p.z(), 16))]
-                .remove(new FluidTickKey(p.x(), p.y(), p.z(), p.fluidTypeId()));
+                .remove(new TickKey(p.x(), p.y(), p.z(), p.typeId()));
         }
 
         int minY = level.getMinY(), maxY = level.getMaxY();
@@ -1067,7 +1240,7 @@ public final class LatticeServer implements AutoCloseable {
         String firstDesync = null;
         net.minecraft.core.BlockPos.MutableBlockPos m = new net.minecraft.core.BlockPos.MutableBlockPos();
         for (FluidTickResolver.ResolvedTick t : r.ticks()) {
-            PendingFluidTick e = t.entry();
+            PendingTick e = t.entry();
             if (t.modelled() && !desynced[t.component()]) {
                 int[] reads = t.reads();
                 int bad = -1;
@@ -1097,7 +1270,7 @@ public final class LatticeServer implements AutoCloseable {
                 }
             }
             host.tickFluid(new net.minecraft.core.BlockPos(e.x(), e.y(), e.z()),
-                BuiltInRegistries.FLUID.byId(e.fluidTypeId()));
+                BuiltInRegistries.FLUID.byId(e.typeId()));
             fallback++;
             // Vanilla's water tick writes at most the position, below it and its four sides.
             mirrorBlockToSnapshots(level, e.x(), e.y(), e.z());
