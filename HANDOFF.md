@@ -1,6 +1,6 @@
-# HANDOFF — session 62c (2026-10-01)
+# HANDOFF — session 62d (2026-10-01)
 
-**State: COMMITTED and GREEN.** 213 tests, full matrix 24 gates PASS. **§2.5 (sub-track D) CLOSED:**
+**State: COMMITTED and GREEN.** 216 tests; full matrix 24 gates PASS at 62b (62c/62d ran targeted gates — rerun the full matrix at the next milestone). **§2.5 (sub-track D) CLOSED:**
 every vanilla scheduled-tick and block-event queue is Lattice-owned under
 `-Dlattice.blockTicksCarved` / `-Dlattice.blockEventsCarved` / `-Dlattice.fluidCarved`; fire,
 redstone and pistons run vanilla's own handlers off engine queues (behaviour = mod policy).
@@ -17,7 +17,7 @@ matrix. Both are local (build/ is gitignored).
 **Next (scope-triaged against lattice-design.md):**
 1. ~~E-lighting~~ DONE 62c: `-Dlattice.hashLight` in both blockTick gates (DECISIONS 62c). Open:
    end-of-tick light settle barrier once a carved mechanic reads light.
-2. B2 GameRules freeze (§2.7 enforcement).
+2. ~~B2 GameRules freeze~~ DONE 62d: `View.gameRules()` (DECISIONS 62d).
 3. Mod loader + event bus (§2.8) + redstone partition hook (§2.5b) — one track, mod-facing API.
 4. Honest-scope gaps: regionForChunk vs split/merge, density split partition, MergeSystem.
 5. Vanilla-baseline cache for replayDiff (halves gate time) — validate cached vs fresh once.
@@ -440,7 +440,7 @@ Carried forward from session 55 (all still hold) **plus new ones from sessions 5
   `entityId % 2` (no store/position access in `SplitMergePolicy.decide`).
 - **`MergeSystem` honest-scope gaps** (unchanged from session 54): no `ItemEntity.target`
   modeling; "other" scanned in entity-id order not vanilla's spatial-index order.
-- **B2 — GameRules freeze:** deferred until `HealthSystem` needs `MOB_GRIEFING`. 1 session.
+- **B2 — GameRules freeze: DONE (62d).**
 - **Deep §2 cleanse — sub-track table, see DECISIONS.md 2026-07-19 (session-57 entry) for full
   detail:**
   - **A — block storage ownership (§2.1): DONE.** Steps 1–3 all landed session 57 — engine-owned

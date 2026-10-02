@@ -62,6 +62,14 @@ public final class RegionCoordinator implements AutoCloseable {
     private final List<CommitBuffer.EntityMessageOp> pendingEntityMessages = new ArrayList<>();
 
     private int parallelism = 1;
+
+    /** B2: the snapshot every region reads this tick; applied at tick start, so split-off regions get it too. */
+    private GameRuleSnapshot gameRules = GameRuleSnapshot.EMPTY;
+
+    /** Freeze game rules for the next {@link #tick()} (call on the global thread, before the tick). */
+    public void setGameRules(GameRuleSnapshot rules) {
+        this.gameRules = (rules != null) ? rules : GameRuleSnapshot.EMPTY;
+    }
     private ExecutorService pool = null;
 
     /**
@@ -364,7 +372,8 @@ public final class RegionCoordinator implements AutoCloseable {
             }
         }
 
-        // 3. Tick all regions, possibly in parallel (axis A).
+        // 3. Tick all regions, possibly in parallel (axis A), all reading the same frozen rules.
+        for (Region r : regions.values()) r.scheduler().setGameRules(gameRules);
         if (pool != null) {
             List<Future<?>> futures = new ArrayList<>(regions.size());
             for (Region r : regions.values()) {

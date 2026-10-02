@@ -95,6 +95,9 @@ public final class PhaseScheduler implements AutoCloseable {
     /** Frozen block data for the current tick (§2.1). Set once per tick via {@link #setBlockSource}. */
     private BlockSource currentBlockSource = BlockSource.NONE;
 
+    /** Game rules frozen for the current tick (B2). Set per tick via {@link #setGameRules}. */
+    private GameRuleSnapshot currentGameRules = GameRuleSnapshot.EMPTY;
+
     public PhaseScheduler(ComponentStore store) {
         this.store = store;
     }
@@ -191,6 +194,10 @@ public final class PhaseScheduler implements AutoCloseable {
      * The same {@code source} instance is reused every tick (capture/clear cycles its data
      * in place); it is safe to set once at construction and leave it.
      */
+    public void setGameRules(GameRuleSnapshot rules) {
+        this.currentGameRules = (rules != null) ? rules : GameRuleSnapshot.EMPTY;
+    }
+
     public void setBlockSource(BlockSource source) {
         this.currentBlockSource = (source != null) ? source : BlockSource.NONE;
     }
@@ -421,7 +428,7 @@ public final class PhaseScheduler implements AutoCloseable {
         if (isDeclared) LatticeRng.IN_SYSTEM_THREAD.set(Boolean.TRUE);
         try {
             reg.system().run(
-                new SnapshotView(store, reg.access(), rng, inbox, currentBlockSource), buf);
+                new SnapshotView(store, reg.access(), rng, inbox, currentBlockSource, currentGameRules), buf);
         } finally {
             if (isDeclared) LatticeRng.IN_SYSTEM_THREAD.remove();
         }

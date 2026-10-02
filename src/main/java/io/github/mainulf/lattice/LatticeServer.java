@@ -299,6 +299,7 @@ public final class LatticeServer implements AutoCloseable {
     // so no synchronisation is needed.
     private boolean dynamicSplitFired  = false;
     private boolean dynamicMergeFired  = false;
+    private boolean gameRulesLogged = false;
     private int     dynamicPolicyTick  = 0;   // incremented in tick() before coordinator.tick()
     // Flag set when the coordinator's region topology changed this tick; triggers an
     // entityRegionIndex rebuild at the end of tick() so syncFromMC routes correctly next tick.
@@ -530,6 +531,17 @@ public final class LatticeServer implements AutoCloseable {
 
     // ── Tick ─────────────────────────────────────────────────────────────────
 
+    /** Copy MC's live game rules into an MC-free snapshot keyed by rule id (booleans as 0/1). */
+    static io.github.mainulf.lattice.ecs.GameRuleSnapshot freezeGameRules(net.minecraft.world.level.gamerules.GameRules rules) {
+        java.util.Map<String, Integer> values = new java.util.HashMap<>();
+        rules.availableRules().forEach(rule -> {
+            Object v = rules.get(rule);
+            if (v instanceof Boolean b) values.put(rule.id(), b ? 1 : 0);
+            else if (v instanceof Integer i) values.put(rule.id(), i);
+        });
+        return io.github.mainulf.lattice.ecs.GameRuleSnapshot.of(values);
+    }
+
     /**
      * Run one tick. {@code vanillaTick} wraps the current tick's vanilla server work
      * (e.g. {@code tickChildren(haveTime)}); it runs first on the <em>calling thread</em>
@@ -541,8 +553,25 @@ public final class LatticeServer implements AutoCloseable {
      * its own scheduler pool for intra-region fan-out (axis B).
      */
     public void tick(Runnable vanillaTick) {
+        tick(vanillaTick, null);
+    }
+
+    /**
+     * As {@link #tick(Runnable)}, freezing {@code liveRules} (B2, §2.7) after the global step and
+     * before the regional step — systems see every change made by this tick's vanilla work
+     * (commands, command blocks) and nothing made while they run.
+     */
+    public void tick(Runnable vanillaTick, net.minecraft.world.level.gamerules.GameRules liveRules) {
         if (DYNAMIC_SPLIT_MERGE) dynamicPolicyTick++;
         vanillaTick.run();   // global step — always on the calling thread
+        if (liveRules != null) {
+            io.github.mainulf.lattice.ecs.GameRuleSnapshot rules = freezeGameRules(liveRules);
+            if (!gameRulesLogged) {
+                gameRulesLogged = true;
+                System.out.println("[Lattice] game rules frozen per tick: " + rules.values().size() + " rules");
+            }
+            coordinator.setGameRules(rules);
+        }
         coordinator.tick();  // regional ECS — possibly parallel (axis A)
         // When the policy fired a split or merge this tick, rebuild the entity→region
         // routing index so syncFromMC correctly routes entities in the next tick.

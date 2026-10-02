@@ -4,6 +4,20 @@ Lightweight ADR log. Append a dated entry for every pinned choice.
 
 ---
 
+## 2026-10-01 (session 62d) — B2: game rules frozen per tick
+
+**Decision:** systems read game rules only through `View.gameRules()`, an immutable MC-free
+`GameRuleSnapshot` (rule id → int, booleans 0/1). `LatticeServer.tick(vanillaTick, liveRules)`
+copies MC's `GameRules` after the global step and before `coordinator.tick()`; the coordinator
+pushes the same snapshot into every region's scheduler at tick start (so split-off/added regions
+get it too). A rule changed mid-tick (commands, command blocks) is seen by systems from that tick's
+regional step on — never mid-phase, identically across regions. Unknown rule ids throw (a mod typo
+fails loudly). Not gated by B2 being "needed": the mechanism is cheap and §2.7's contract is that
+systems never read live mutable host state. 3 unit tests (`GameRuleSnapshotTest`); 58 rules in the
+live snapshot.
+
+---
+
 ## 2026-10-01 (session 62c) — §2.4 lighting: oracle gate, no carve
 
 **Decision:** vanilla 26.1 light data already lives on chunk sections (Starlight-style level

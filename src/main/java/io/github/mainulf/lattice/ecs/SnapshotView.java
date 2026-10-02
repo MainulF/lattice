@@ -10,9 +10,11 @@ final class SnapshotView implements View {
     private final LatticeRng rng;
     private final List<Object> inbox;
     private final BlockSource blockSource;
+    private final GameRuleSnapshot gameRules;
 
     SnapshotView(ComponentStore snapshot, Access access, LatticeRng rng, List<Object> inbox,
-                 BlockSource blockSource) {
+                 BlockSource blockSource, GameRuleSnapshot gameRules) {
+        this.gameRules   = gameRules;
         this.snapshot    = snapshot;
         this.access      = access;
         this.rng         = rng;
@@ -52,6 +54,11 @@ final class SnapshotView implements View {
     @Override
     public BlockSource blocks() {
         return blockSource;
+    }
+
+    @Override
+    public GameRuleSnapshot gameRules() {
+        return gameRules;
     }
 
     private void checkRead(Class<? extends Component> type) {

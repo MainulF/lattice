@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mainul Fahad <mfahad70@stuy.edu>
+Date: Thu, 1 Oct 2026 22:10:26 -0400
+Subject: [PATCH] Lattice: B2 pass live GameRules to LatticeServer.tick for
+ per-tick freeze
+
+
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index 8961b8bec2f77043117fa2f61558788c45a4bc93..d2651be875f3ad1bd0d1731c22d743179467f254 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1044,7 +1044,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+                 for (net.minecraft.world.entity.Entity e : toTick) {
+                     if (!e.isRemoved()) ow.tickNonPassenger(e);
+                 }
+-            });
++            }, this.getGameRules());
+             // Apply ECS-computed values back to MC entities (positions, health, despawn signals).
+             // Also applies §2.1 block writes (applyBlockWrites inside applyToMC).
+             if (io.github.mainulf.lattice.LatticeServer.RUNS_ECS_PIPELINE) {
+@@ -1112,7 +1112,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+                 this.halt(false);
+             }
+         } else {
+-            this.lattice.tick(() -> this.tickChildren(haveTime));
++            this.lattice.tick(() -> this.tickChildren(haveTime), this.getGameRules());
+         }
+         if (nano - this.lastServerStatus >= STATUS_EXPIRE_TIME_NANOS) {
+             this.lastServerStatus = nano;

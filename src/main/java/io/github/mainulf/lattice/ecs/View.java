@@ -43,4 +43,10 @@ public interface View {
      * that do not require world block data).
      */
     default BlockSource blocks() { return BlockSource.NONE; }
+
+    /**
+     * Game rules frozen for the current tick (B2, §2.7). {@link GameRuleSnapshot#EMPTY} when the
+     * host wires none (pure-ECS tests).
+     */
+    default GameRuleSnapshot gameRules() { return GameRuleSnapshot.EMPTY; }
 }
