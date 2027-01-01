@@ -1,0 +1,19 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mainul Fahad <author@lattice.invalid>
+Date: Fri, 1 Jan 2027 15:52:02 -0500
+Subject: [PATCH] Lattice: honor per-item movement ownership
+
+
+diff --git a/net/minecraft/world/entity/item/ItemEntity.java b/net/minecraft/world/entity/item/ItemEntity.java
+index bbf35da8f5a6f6cd14b17e95d6078f0b5f083c21..e72084f9a8fedfee9c1ef3ec6dc2db73bc2b5556 100644
+--- a/net/minecraft/world/entity/item/ItemEntity.java
++++ b/net/minecraft/world/entity/item/ItemEntity.java
+@@ -131,7 +131,7 @@ public class ItemEntity extends Entity implements TraceableEntity, io.github.mai
+             this.zo = this.getZ();
+             Vec3 oldMovement = this.getDeltaMovement();
+             // LATTICE CARVE: gravity + movement handled by MovementSystem when flag is set.
+-            if (!(io.github.mainulf.lattice.LatticeServer.MOVEMENT_CARVED && io.github.mainulf.lattice.LatticeServer.owns(this))) {
++            if (!io.github.mainulf.lattice.LatticeServer.movesItem(this)) {
+                 if (this.isInWater() && this.getFluidHeight(FluidTags.WATER) > 0.1F) {
+                     this.setUnderwaterMovement();
+                 } else if (this.isInLava() && this.getFluidHeight(FluidTags.LAVA) > 0.1F) {

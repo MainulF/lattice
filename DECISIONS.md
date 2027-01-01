@@ -4,6 +4,250 @@ Lightweight ADR log. Append a dated entry for every pinned choice.
 
 ---
 
+## 2026-10-02 (session 65c) — item carves off by default: they are exact only on open ground
+
+**Report.** On the dist server, "when I drop items they disappear". Reproduced on a copy of the
+user's world against a true vanilla run: a dropped item under trees/a roof/in a cave was moved to
+the column's top surface (emerald: vanilla rests at y=66, carved at y=75 on a treetop; cave mob
+drops jumped to the surface) — from the player's view, gone.
+
+**Cause.** `LiveMovementSystem` has no block collision: it clips y to the WORLD_SURFACE height of
+the pre-move column and nothing else — no roofs, walls, slabs or caves. Every gated fixture is flat
+open ground, so every gate passed. Reading further, `healthCarved`/`fireCarved` seed once and then
+write the ECS value back each tick, overwriting damage vanilla applies (fire/lava/campfire etc.)
+outside the modelled cases, and `RegionBlockSnapshot` sections are adopted once and never refreshed
+from MC, so player block edits below the surface never reach the item systems.
+
+**Decision.** All six item carves ship **off** in `dist/lattice.properties` (`LaunchTest` asserts
+it). Items cost almost nothing per tick, so this gives up no measurable speed; parallel mob movement
+stays on. New fixture `-Dlattice.terrainScenario` (live scenario: an item under a roof block, one
+sliding into a 2-high wall) is a must-FAIL gate line: it fails until item physics does real
+collision, and a carve may not ship on again before it passes. Also fixed: `-Dlattice.x=false` on
+the command line left the property present, and flags are presence-checked, so it read as **on**;
+`Launch.apply` now clears false/empty command-line flags (after letting them win over the file).
+
+**Lesson.** Open-ground fixtures can't discriminate collision. A carve's gate needs a fixture
+with the geometry the mechanic actually depends on before it ships on by default.
+
+## 2026-10-02 (session 65, A2b) — mixed-mob fixture, hash-run reproducibility fixes
+
+`-Dlattice.benchMixed` spawns 30 vanilla types (villagers, frogs, allays, slimes, horses, armour
+stands, ...) with every 40th riding the previous one. Coverage: all except Allay, ArmorStand, Camel
+and Squid (which override `travel`) take the parallel path; riders and vehicles stay serial
+(`deferredByClass` in the sanity line). Gated at 1/4/8 cores and at 1/8/16 combined with
+`benchVaried` and a shuffled schedule.
+
+The fixture first diverged at **one core against itself**, so the cause was vanilla
+non-reproducibility, not the parallel code. There were two causes:
+- `ShufflingList` (brain `RunOne`/`GateBehavior`) used an unseeded `RandomSource.create()`. In hash
+  runs (`lattice.tickLimit`) every list now gets the same fixed seed. It is not a creation ordinal,
+  because lists are also decoded by codec during resource loading, where order is not fixed.
+- Forced chunk tickets make two further rings FULL **asynchronously**, and villager pathfinding/POI
+  search (48 blocks) read whichever have arrived. This caused about 1 divergence in 20 runs at
+  tick 20. The bench now loads those rings synchronously before spawning. After the fix there were
+  38 consecutive passes, 22 of them across 1/4/8/16 cores with shuffle.
+
+`liveBench`'s stuck=0 assertion is waived only for `benchMixed`+`benchVaried`: vanilla itself leaves ~24 wide mobs in
+walls next to the 1-block varied features. The hash still covers them.
+
+`-PbenchVanilla` drops the carve flags, so liveBench can measure the unmodified tick path. Earlier
+README "vanilla" numbers had carves on. Corrected numbers: flat 2.05×, varied 1.61×, mixed 1.25×
+at 16 threads. Mixed is bounded by serial mob AI, which is the next Phase A target.
+
+**Phase B constraint (recorded now):** mod entity and block classes must default to *ineligible*
+(`ELIGIBLE`) and *non-inert* (`INERT`). The `getDeclaredMethods` walks already treat any override
+as unsafe, but a content API must not let a mod opt in without stating its effects are self-only.
+
+---
+
+## 2026-10-02 (session 65, A2) — parallel block effects + push neighbours (probe pass)
+
+**Mechanism.** The serial tail of A1 is split: **A** (serial, tick order) replays each mob's queued
+shared effects; **B** (parallel) per mob runs `applyEffectsFromBlocks` *if* it provably touches
+only that mob, and gathers its push neighbours (`getPushableEntities`); **C** (serial, tick order)
+runs the rest of `aiStep`, skipping block effects done in B and using B's neighbour list re-filtered
+(removed / no longer intersecting / no longer `pushableBy`). Velocity pushes stay serial (double
+addition order matters).
+
+**Self-only proof (`latticeBlockEffectsSelfOnly`, read-only, decided before executing).** Not on
+fire or freezing (extinguish sound); every non-air block in the hull of this tick's movement boxes
+(old position, recorded movements, position; inflated 1e-7 — the swept/axis-stepped traversal
+stays inside it) and the block stepped on is `inert`: no class below `Block` declares
+`entityInside`/`stepOn` and no class below `Fluid` declares `entityInside` (`getDeclaredMethods`
+walk — `getMethod` misses protected; any failure = not inert). Mob classes declaring any of the
+block-effect methods below `LivingEntity`, or `pushEntities`, keep the serial path. Skipped
+entirely while debug block-intersection subscribers exist (they write to the level).
+
+**Cross-entity reads in B.** Neighbour gathering evaluates `isPushable` on other mobs, which fills
+their lazy `inBlockState` cache and `lastClimbablePos` — always the same value (positions are fixed
+in B), whichever thread writes it. Accepted as benign; documented in `ParallelMobMove`.
+
+**Fidelity.** Block effects and neighbour gathering now see the world before earlier mobs' C-pass
+pushes/damage; all A effects precede all C tails. Deterministic; not vanilla order (s65 policy).
+
+**Gates.** New `-Dlattice.benchVaried` fixture (per-cell drops incl. lethal, water, lava, cobweb,
+powder snow, ladders, slime/magma/honey/soul sand): identical hashes 1/4/8 + shuffle, ~54 deaths,
+19% of mob-ticks probed (fluids spread) so both paths run. Sanity `stuck` now uses `isInWall`
+(the old no-collision test flagged mobs touching ladder plates — vanilla also scored 134).
+
+**Measured** (300 ticks, no mods): flat fixture vanilla 22.1 ms → 8 cores **11.8 ms** (4 cores
+13.4); varied fixture vanilla 27.5 → 8 cores 18.0. 1-core overhead (“deferral tax”) ≈ 2–3 ms.
+
+## 2026-10-02 (session 65, A1) — parallel vanilla mob movement
+
+**Mechanism.** In the entity loop an eligible mob runs `aiStep` up to `travel()` and is deferred
+(`ParallelMobMove.defer`). After the loop all deferred travels run in parallel (batches of 16, a
+fixed pool of `schedCores-1` daemon workers + the main thread), then each mob's tail runs
+serially **in tick order**: queued shared effects (entity-section `onMove` + waypoints,
+`checkFallDamage`, movement emission/sounds), then the rest of `aiStep` (block effects, freezing,
+auto-spin, `pushEntities`, drowning).
+
+**Why it is deterministic.** During the phase a mob writes only its own fields and reads blocks
+(unchanged in the phase) and collidable entities, which are never deferred. Eligibility
+(`ClassValue`): `travel` declared by `LivingEntity`, `move` and `canBeCollidedWith` by `Entity`,
+not a `Player`; also not a passenger/vehicle/fall-flying, horizontal speed² ≤ 16 (so a mob in an
+entity-ticking chunk cannot read past the FULL ring). Workers must not call
+`ServerChunkCache.getChunk` (it hops to the blocked main thread → deadlock); under `onWorker()`
+it reads `getVisibleChunkIfPresent(...).getChunkIfPresent(status)` and throws if a load was needed.
+
+**Fidelity.** Not bit-identical to vanilla (a mob travels after every mob's AI, not right after its
+own) — allowed by the s65 product decision. Identical at any core count.
+
+**Gates.** `liveBench -PbenchNoMods -Dlattice.parallelMobs -Dlattice.hashMobs` (hash adds
+onGround, yRot, health, fallDistance): identical hashes at 1/4/8 cores and with
+`-Dlattice.parallelMobsShuffle=<seed>` (permuted batch claim order); negative control
+`-Dlattice.parallelMobsUnorderedTail` (tails in completion order) diverges at tick 32. liveBench
+now fails if any mob ends inside a solid block (`sanity stuck=0`). On by default in
+dist/lattice.properties; replayDiff gates do not set it.
+
+**Measured** (2000 AI mobs, 120 ticks, no mods): vanilla ≈ 22.2 ms; 1 core 25.8, 4 cores 18.0,
+8 cores 16.7 ms. The serial tail (~8 ms/tick; block effects, pushEntities, flush) is now the floor.
+
+## 2026-10-02 (session 65) — product direction: multi-core vanilla, suites, client split
+
+**Goal (user, restated):** a mod loader that makes Minecraft fully multi-core, so many-core
+(older) CPUs out-run single-threaded vanilla. Own mods only; no Fabric/Forge compatibility. Ships
+with example mod suites (performance incl. a Sodium-style renderer, mobs, swords, ...).
+
+**Decisions (user):**
+- Parallel vanilla work (mob AI, block entities, redstone, random ticks) is **core, on by
+  default** — a bare Lattice server must beat vanilla on the same many-core CPU.
+- Fidelity for those ports: **identical at any core count, behaviourally faithful, NOT
+  bit-identical to vanilla** (vanilla AI shares RNG and depends on iteration order). §1
+  determinism (core-count/schedule invariance) is unchanged; the vanilla-parity oracle applies
+  only to the existing item/block carves.
+- Client: a Lattice client is required **only for content mods**; vanilla clients can join
+  performance-only servers.
+- Order: A parallel vanilla → B content API → C client loader → D suites. All four are in scope.
+
+## 2026-10-02 (session 64, M4+M5) — dev kit, distributable server, live benchmark
+
+**Dev kit.** `publishToMavenLocal` publishes the main jar as `lattice-api` with a hand-written pom
+(kotlin-stdlib only): `from(components["java"])` would leak VanillaGradle's local MC dependency
+into the pom. Mods touch only the MC-free packages, so they compile without MC.
+`examples/regen-mod` is a standalone Gradle project against it.
+
+**Distributable server.** `./gradlew dist` copies runServer's jar classpath into `lib/`, the
+patchedMc classes as `patches/lattice-patches.jar` (first on the classpath), and `dist/` (start.sh,
+lattice.properties). `io.github.mainulf.lattice.Launch` loads lattice.properties into `lattice.*`
+system properties before `net.minecraft.server.Main` (flags are presence-checked, so `false`
+means unset; `0` cores = available processors). The classpath is read via `provider {}` — a
+`tasks.named("runServer").map {}` provider carries a task dependency and started a real server.
+Defaults: one region, all cores on entity-range fan-out (the benchmark's scaling axis).
+
+**Live benchmark.** `-Dlattice.benchScenario` (implies the live path) force-loads a 6×6 chunk area
+plus a one-chunk border (edge chunks never reach entity-ticking) and spawns `benchMobs` AI mobs.
+`latticeSettleEntities` now pumps via `server.managedBlock`: entity-section loads are server tasks
+stamped with the current tick, which `MinecraftServer.shouldRun` defers mid-tick otherwise (the
+spawn chunk only worked because it was loaded before tick 1). `liveBench` asserts identical hash
+sequences across core counts; a 300-mob 1-vs-4 run is in gates.sh. Result (README): parallel step
+23.6 → 6.8 ms from 1 to 8 cores, MSPT 46.5 → 31.2; the rest is serial vanilla mob AI.
+
+## 2026-10-02 (session 64, M3) — lifecycle hooks and commands for mods
+
+`ModContext` gains `registerCommand(name, permission, handler)`, `onServerStarted`,
+`onServerStopping` and `onTickEnd`. All four run on the main server thread, outside the regional
+step, and see the server only through the MC-free `ServerInfo` (tick, regions, cores, ECS entity
+count, last step time, mod ids) — so mods still never touch MC objects and `mod/` stays MC-free.
+Hooks fire in mod init (dependency) order; a throwing hook is rethrown naming the mod.
+
+Commands are Brigadier literals with one optional greedy-string `args` argument, registered on
+the server's dispatcher after `initServer` and again on `/reload` (the dispatcher is rebuilt).
+Permission 0–4 maps to MC's permission levels. A name used by two mods, or colliding with an
+existing command, is a startup error — no silent shadowing. Registration after init throws.
+Built-in `/lattice` prints the engine status line. Verified live: the herd mod's `/herd` is
+dispatched by the live scenario fixture (`-Dlattice.dispatchCommand`) and its hooks log.
+
+## 2026-10-02 (session 64, M2) — parallel entity API over every real entity
+
+**Mirror, not carve.** When any mod registers a system, every entity the overworld's entity loop
+ticked (mobs, players, and items when no item carve is on) is mirrored into the stores after the
+loop: `EntityKind` (registry id + ITEM/LIVING/PLAYER/MOB/MONSTER flags) once, then `Position`,
+`Velocity` and `Health` fresh each tick. Mod systems run in the regional step on that frozen
+snapshot, across regions/cores like engine systems. Vanilla still runs AI/physics; the mod layer
+is additive. Mod-attached components persist while the entity lives; an entity that stops ticking
+is killed from the stores (and `reconcileEntityLifecycle` skips mirrored ids).
+
+**Write-back by identity.** The mirror keeps the record instances it stored; after the step any
+component that is not the same instance was written by a system and is applied to MC
+(`setPos`, `setDeltaMovement` + `hurtMarked`, `setHealth`). Players are never written. Item
+entities owned by the carve keep their own sync/apply path; items mirrored while
+`movementCarved` is off are read-only (`MOVEMENT_CARVED` guards their write-back).
+
+**Entity RNG in hash runs.** Vanilla seeds each entity's `random` from a shared source, so spawn
+interleaving would leak into mob AI hashes; in hash runs `Entity` seeds from a creation ordinal
+(`LATTICE_RNG_ORDINAL`), identical in both runs. Live servers keep vanilla seeding.
+
+**Fixture: settle entity sections.** Entity-section loading is async and budgeted by
+`haveTime`, so the live scenario's mobs appeared at a timing-dependent tick (intermittent gate
+FAILs). `ServerLevel.latticeSettleEntities` pumps ticket updates/tasks/entity manager until the
+chunk is entity-ticking before spawning; init throws if it doesn't settle in 10 s.
+
+**Gates.** `herd` test mod (hop: 1/8 chance per LIVING non-player per tick to jump via
+`view.rng()`; wear: armor stand −0.05 HP/tick). It changes behaviour, so it is loaded in both runs
+(`-Dlattice.sharedModsDir`) and the oracle compares 1 core against 4 regions/4 cores (plain and
+spatial). Negative control (`!` line in gates.sh): herd loaded carved-only must FAIL. Health
+write-back verified: armor stand ends at 18.50 = 20 − 30×0.05.
+
+## 2026-10-02 (session 64, M1) — live integration on the normal tick path
+
+**Hook placement.** Without `lattice.tickLimit` (or with `-Dlattice.liveScenario`), MinecraftServer
+runs `lattice.tickLive(tickChildren)`; the overworld's `ServerLevel.tick` calls
+`LatticeServer.liveBeforeEntities` (sync of owned items, filtered by vanilla's own ticking
+predicate: not removed, not frozen, in entity-ticking range) before `entityTickList.forEach`, and
+`liveAfterEntities` (regional step = gamerule freeze + `coordinator.tick`, then `applyToMC`,
+then spatial repartition) after it, before block entities. This refines the GlobalTickThread
+invariant: the regional step now runs *inside* the vanilla tick's call stack, but still on the
+calling thread and with no vanilla work concurrent with it — the property the invariant exists for.
+
+**Ownership.** `LatticeServer.owns(e)` = overworld, non-passenger `ItemEntity`. Every carve guard
+is `FLAG && owns(this)`, so other entity types, other dimensions and riding items keep vanilla code.
+The syncFromMC non-item filter only matters on the oracle path (the live list is pre-filtered;
+negative control removing it still passes live — expected).
+
+**Bug found: Entity/ServerExplosion/ServerChunkCache were never compiled.** The `patchedMc`
+source set uses an explicit include list; `Entity.java` and `ServerExplosion.java` were patched
+(§2.6–2.9 fire/lava/void/explosion guards) but not listed, so those guards were dead code and
+vanilla ran in their place. All three are now listed; full matrix re-run green.
+
+**Snapshot capture must not advance world loading.** `RegionBlockSnapshot.capture` used
+`level.getChunk`, which for a FULL-ticketed chunk with a pending future pumps the main-thread
+queue (ticket updates, entity-section loads). Under `spatialRegions` this made entities appear a
+tick earlier than vanilla (carved hash N == vanilla hash N+1). Now `getChunkNow` + skip-if-not-ready
+(no owned entity can be in a non-ready chunk). The live scenario also flushes ticket updates at
+init (`ServerChunkCache.latticeFlushTickets`) and asserts its chunk is FULL.
+
+**Known live-only deviations (documented, not gated).** (1) Vanilla's resting-item shortcut
+(`(tickCount+id)%4` movement skip) is disabled in hash runs but active on a real server; the ECS
+always moves items — physics is unchanged, only the skip optimisation differs. (2) Explosions
+outside the entity loop stage BombDamage before sync; `seedHealthOnce` handles it. (3) Lattice
+ticks only while the overworld entity section runs (`emptyTime < 300`), same as vanilla entities.
+
+**Gates.** `-Dlattice.liveScenario=true` at 1 core, `regions=4/schedCores=4`, and
+`mergeCarved+spatialRegions+regions=4/schedCores=4`. Before implementation the first FAILed at tick 5.
+
+---
+
 ## 2026-10-01 (session 63c) — §1.6 chunk ownership; falls order; merge target; baseline cache
 
 **Chunk ownership (`ecs/ChunkOwnership`).** One total function over all chunks: the old hash

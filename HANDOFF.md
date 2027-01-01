@@ -1,4 +1,80 @@
-# HANDOFF — session 63 (2026-10-01)
+# Dedicated server 0.1.0
+
+See RELEASE.md for the build, smoke test and release scope. The local release passed 246
+unit tests, 49 replay and benchmark checks, and the packaged server smoke test. The notes
+below are historical.
+The live terrain fixture now passes on one and four threads. Item movement hands off to
+vanilla for the remainder of an item's tracked lifetime on uneven or uncaptured ground and
+under roofs. Keep item flags disabled in production. Replays use isolated temporary worlds.
+
+The client loader and further AI parallelism are separate work. Brain.Provider creates
+activities per body, and GateBehavior owns its own ShufflingList. WardenAi still has a
+static DIG_COOLDOWN_SETTER and Behavior.tryStart draws durations from level.getRandom().
+Preserve those ordering constraints before moving behavior execution to workers.
+
+---
+
+# HANDOFF — session 64 (2026-10-02)
+
+**Session 65c update — item-disappearing bug FIXED (dist defaults).** The user's "dropped items
+disappear" was the item movement carve: no block collision, items lifted to the column's top surface
+(roofs, treetops, out of caves). All item carves now ship off (`dist/lattice.properties`, asserted by
+`LaunchTest`); `-Dlattice.terrainScenario` is a must-FAIL replayDiff line until item physics does
+real collision. `-Dlattice.x=false` on the command line now really turns a flag off. 244 tests; the
+targeted gates pass (test, liveScenario replayDiff, new must-FAIL terrain line); the full matrix was
+not rerun because the change is defaults plus an opt-in fixture. The user's dist `lattice.properties`
+(kept across `./gradlew dist`) was edited by hand to match. **Next** is unchanged: parallel mob AI
+(audit GateBehavior/RunOne sharing first).
+
+**Session 65b update — Phase A2b COMMITTED and GREEN (2dd94d5 + follow-up).** Full matrix **47
+lines PASS** (adds `-Dlattice.benchMixed` at 1/4/8, mixed+varied+shuffle at 1/8/16, flat 8 vs 16).
+Mixed fixture = 30 vanilla mob types incl. brain AI + riders. Two *vanilla* hash-run
+non-reproducibilities fixed (1 core diverged from itself): `ShufflingList` unseeded RNG (now fixed
+seed under `lattice.tickLimit`, patch 0046) and async outer-ring chunk loading (bench now loads
+2 extra rings synchronously). New: `-PbenchVanilla` (carves off = honest baseline), per-run
+`build/liveBench/run-<i>.log`. Corrected speedups at 16 threads vs baseline: flat 22.2 → 10.8
+(2.05×), varied 28.8 → 17.9 (1.61×), mixed 43.4 → 34.8 (1.25×) — mixed is bounded by serial mob AI.
+**Next:** parallel mob AI. FIRST audit shared mutable state: are `GateBehavior`/`RunOne`
+(ShufflingList) instances per-brain or shared statically per type? If shared, their RNG is a shared
+cursor (and `LegacyRandomSource` throws on multi-thread access) → needs per-entity keyed streams
+before brains can tick in parallel; that decides what the oracle test must discriminate.
+
+**Session 65 update — Phase A1+A2 COMMITTED and GREEN.** Full matrix 44 lines PASS (tests,
+38 replayDiff incl. must-FAIL control, liveBench swarm, 4 parallelMobs liveBench lines incl.
+`-Dlattice.benchVaried` + shuffle, must-FAIL unorderedTail). Parallel vanilla mob movement
+(A1) + parallel block effects / push neighbours probe pass (A2), DECISIONS s65 A1/A2,
+`ParallelMobMove`, patches 0044–0045. No mods, 300 ticks: flat 22.1 → 11.8 ms at 8 cores; varied
+27.5 → 18.0. `parallelMobs=true` in dist defaults.
+**Next (user order, memory feedback_phase_order):** rest of Phase A — block entities, random ticks,
+redstone (profile first; mob AI is the largest serial piece) → B content API → C client loader →
+D suites → THEN Lithium-style single-thread upgrades in core (+ replaceable-part hooks for
+optimizer mods). Not pushed.
+
+**State: COMMITTED and GREEN.** 242 tests; full matrix 40 lines PASS (tests + 38 replayDiff
+gates incl. one must-FAIL negative control + liveBench 1-vs-4). This session turned Lattice into a
+usable mod loader (milestones M1–M5, DECISIONS session 64):
+- **M1** live integration: the pipeline runs on the normal server tick (ServerLevel hooks), not
+  just the oracle. Found `Entity`/`ServerExplosion`/`ServerChunkCache` missing from the patchedMc
+  include list (their patches were dead code). Snapshot capture uses `getChunkNow`.
+- **M2** entity API: with mods loaded, every ticked overworld entity is mirrored (`EntityKind`,
+  `Position`, `Velocity`, `Health`); mod writes are applied back (never players). `herd` test mod.
+- **M3** `registerCommand` (Brigadier), `onServerStarted/Stopping/TickEnd`, MC-free `ServerInfo`,
+  `/lattice` status command. `-Dlattice.dispatchCommand` runs console commands at tick 1.
+- **M4** `publishToMavenLocal` → `lattice-api`; `examples/regen-mod` standalone mod;
+  `./gradlew dist` → `build/dist/lattice-server` (start.sh + lattice.properties via `Launch`).
+- **M5** `./gradlew liveBench`: 2000 AI mobs + `swarm` mod; parallel step 23.6 → 6.8 ms (1 → 8
+  cores), MSPT 46.5 → 31.2; hashes identical. Remainder = serial vanilla mob AI (honest limit).
+  Baseline, same fixture, no mods: vanilla 22.2 ms vs Lattice dist defaults 22.0 ms (neutral).
+  Dist re-verified on M5 defaults (regions=1, schedCores=16) with regen-mod: /lattice + /regen reply.
+
+**Not pushed.** Commits since e60b3c1 are local on `feat/block-writes-spatial-regions`.
+
+**Next (if continuing):** vanilla mob AI is the serial floor — carving goal selection / pathfinding
+into systems is the next big MSPT win (huge, §2-style cleanse). Smaller: per-player client-visible
+`/lattice` perf readout; a mod-defined component persistence story (mod components die with the
+server); Fabric-style mixins remain out of scope.
+
+## Previous session (63, 2026-10-01) — superseded, kept for context
 
 **State: COMMITTED and GREEN.** 236 tests; full matrix 32 gates PASS at 63c. This session:
 - 63a §3 mod loader; 63b §2.8 event bus + §2.5(b) partition hook (DECISIONS 63a/63b).

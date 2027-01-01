@@ -7,6 +7,12 @@ Kotlin is an additive front-end over the same §3 API model. The engine itself s
 
 ## Quick start
 
+Use JDK 26 to build against Lattice 0.1.0. The release mod kit includes the API in a
+bundled Maven directory. From a source checkout, run `./gradlew publishToMavenLocal`
+and add `mavenLocal()` to your mod project's repositories. In either case, declare
+`compileOnly("io.github.mainulf.lattice:lattice-api:0.1.0")`. Lattice provides the API
+at runtime. See [the release guide](RELEASE.md) for the build and example mod.
+
 ### 1. Component
 
 ```kotlin

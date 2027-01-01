@@ -1,0 +1,143 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mainul Fahad <author@lattice.invalid>
+Date: Fri, 2 Oct 2026 08:30:08 -0400
+Subject: [PATCH] Lattice: M5 bench scenario fixture, settle via managedBlock,
+ bench report
+
+
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index cb5dcc8930425bb9b9ab9909723d5aed45240296..f6e56e5120598926a40ace539e8c2c9dab7fc83f 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1010,7 +1010,8 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         }
+         // Scenario init before first tickChildren: gamerules + item spawns are set before any physics runs.
+         if (this.tickCount == 1 && System.getProperty("lattice.tickLimit") != null) {
+-            if (io.github.mainulf.lattice.LatticeServer.LIVE_SCENARIO) latticeInitLiveScenario();
++            if (io.github.mainulf.lattice.LatticeServer.BENCH_SCENARIO) latticeInitBenchScenario();
++            else if (io.github.mainulf.lattice.LatticeServer.LIVE_SCENARIO) latticeInitLiveScenario();
+             else latticeInitScenario();
+         }
+         // Gate aid: run console commands at tick 1 (';'-separated) so mod commands are exercised live.
+@@ -1132,6 +1133,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+                     lvl -> lvl.getChunkSource().chunkMap.latticeVisibleChunkKeys().toLongArray());
+                 System.out.printf("[Lattice] tick=%d hash=%016x%n", this.tickCount, h);
+                 if (this.tickCount >= Integer.parseInt(latticeLimit)) {
++                    System.out.println(this.lattice.benchReport());
+                     // Health is not hashed; log it so gates can grep entity-API health write-back.
+                     for (net.minecraft.world.entity.Entity e : this.overworld().getAllEntities()) {
+                         if (e instanceof net.minecraft.world.entity.LivingEntity le) {
+@@ -1323,6 +1325,77 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             chunk, groundY, pig != null, stand != null, mobs);
+     }
+ 
++    /**
++     * -Dlattice.benchScenario (M5 live benchmark, implies the live path): force-loads a
++     * {@code benchChunks}×{@code benchChunks} area around spawn, settles it, then spawns
++     * {@code benchMobs} cows/sheep on a grid. Mob AI stays on unless -Dlattice.benchNoAi, so the
++     * reported MSPT includes vanilla's serial entity work, not just Lattice's parallel step.
++     */
++    /**
++     * -Dlattice.benchScenario (M5 live benchmark, implies the live path): force-loads a
++     * {@code benchChunks}×{@code benchChunks} area around spawn, settles it, then spawns
++     * {@code benchMobs} cows/sheep on a grid. Mob AI stays on unless -Dlattice.benchNoAi, so the
++     * reported MSPT includes vanilla's serial entity work, not just Lattice's parallel step.
++     */
++    /** Lattice fixtures: run one queued server task (entity-section loads land here). */
++    public boolean latticePollTask() {
++        return this.pollTask();
++    }
++
++    private void latticeInitBenchScenario() {
++        for (net.minecraft.server.level.ServerLevel level : this.getAllLevels()) {
++            level.getGameRules().set(net.minecraft.world.level.gamerules.GameRules.SPAWN_MOBS, false, this);
++            level.getGameRules().set(net.minecraft.world.level.gamerules.GameRules.SPAWN_MONSTERS, false, this);
++        }
++        net.minecraft.server.level.ServerLevel overworld = this.overworld();
++        net.minecraft.world.level.ChunkPos center = net.minecraft.world.level.ChunkPos.containing(
++            this.worldData.overworldData().getRespawnData().pos());
++        int side = Integer.getInteger("lattice.benchChunks", 6);
++        int mobs = Integer.getInteger("lattice.benchMobs", 2000);
++        boolean noAi = System.getProperty("lattice.benchNoAi") != null;
++        int x0 = center.x() - side / 2, z0 = center.z() - side / 2;
++        // Force a one-chunk border too: a chunk is only entity-ticking once its neighbours load.
++        java.util.List<net.minecraft.world.level.ChunkPos> chunks = new java.util.ArrayList<>();
++        for (int dx = -1; dx <= side; dx++) {
++            for (int dz = -1; dz <= side; dz++) {
++                net.minecraft.world.level.ChunkPos c = new net.minecraft.world.level.ChunkPos(x0 + dx, z0 + dz);
++                overworld.setChunkForced(c.x(), c.z(), true);
++                overworld.getChunkSource().getChunk(c.x(), c.z(),
++                    net.minecraft.world.level.chunk.status.ChunkStatus.FULL, true);
++                if (dx >= 0 && dx < side && dz >= 0 && dz < side) chunks.add(c);
++            }
++        }
++        overworld.getChunkSource().latticeFlushTickets();
++        for (net.minecraft.world.level.ChunkPos c : chunks) {
++            if (!overworld.getChunkSource().chunkMap.latticeVisibleChunkKeys().contains(c.pack())
++                    || !overworld.latticeSettleEntities(c, 5_000_000_000L)) {
++                throw new IllegalStateException("[Lattice] bench chunk " + c + " not entity-ticking: visible="
++                    + overworld.getChunkSource().chunkMap.latticeVisibleChunkKeys().contains(c.pack())
++                    + " entitiesTicking=" + overworld.areEntitiesActuallyLoadedAndTicking(c)
++                    + " " + overworld.latticeEntityDiag(c)
++                    + " positionTicking=" + overworld.isPositionEntityTicking(c.getWorldPosition()));
++            }
++        }
++        int perRow = (int) StrictMath.ceil(StrictMath.sqrt(mobs));
++        double span = side * 16 - 4;
++        int spawned = 0;
++        for (int i = 0; i < mobs; i++) {
++            double x = x0 * 16 + 2 + span * (i % perRow) / perRow;
++            double z = z0 * 16 + 2 + span * (i / perRow) / perRow;
++            int y = overworld.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE,
++                (int) StrictMath.floor(x), (int) StrictMath.floor(z));
++            net.minecraft.world.entity.Mob mob = (i % 2 == 0 ? net.minecraft.world.entity.EntityType.COW
++                    : net.minecraft.world.entity.EntityType.SHEEP)
++                .create(overworld, net.minecraft.world.entity.EntitySpawnReason.COMMAND);
++            if (mob == null) continue;
++            mob.setPos(x, y, z);
++            if (noAi) mob.setNoAi(true);
++            overworld.addFreshEntity(mob);
++            spawned++;
++        }
++        LOGGER.info("[Lattice] bench scenario init: chunks={}x{} mobs={} ai={}", side, side, spawned, !noAi);
++    }
++
+     private void latticeInitScenario() {
+         // Disable mob spawning so only our scripted items are in the world.
+         for (net.minecraft.server.level.ServerLevel level : this.getAllLevels()) {
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index 0287bc3a88b72cf7ecd3bb843005545574917635..4be1b6cb4c49189c2b68647aec8c7bf0ed86a8d1 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -2014,14 +2014,25 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+      */
+     public boolean latticeSettleEntities(final ChunkPos pos, final long timeoutNanos) {
+         long deadline = System.nanoTime() + timeoutNanos;
+-        while (!(this.areEntitiesActuallyLoadedAndTicking(pos) && this.isPositionEntityTicking(pos.getWorldPosition()))) {
+-            if (System.nanoTime() > deadline) return false;
++        boolean[] settled = {false};
++        // managedBlock: entity-section loads are server tasks stamped with the current tick, which
++        // MinecraftServer.shouldRun defers mid-tick unless the loop is in a managed block.
++        this.getServer().managedBlock(() -> {
++            if (this.areEntitiesActuallyLoadedAndTicking(pos) && this.isPositionEntityTicking(pos.getWorldPosition())) {
++                settled[0] = true;
++                return true;
++            }
++            if (System.nanoTime() > deadline) return true;
+             this.chunkSource.latticeFlushTickets();
+-            boolean ran = this.chunkSource.pollTask();
++            this.chunkSource.pollTask();
+             this.entityManager.tick();
+-            if (!ran) Thread.onSpinWait();
+-        }
+-        return true;
++            return false;
++        });
++        return settled[0];
++    }
++
++    public String latticeEntityDiag(final ChunkPos pos) {
++        return "mgrTicking=" + this.entityManager.isTicking(pos) + " mgrLoaded=" + this.entityManager.areEntitiesLoaded(pos.pack());
+     }
+ 
+     public boolean areEntitiesActuallyLoadedAndTicking(final ChunkPos pos) {

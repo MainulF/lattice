@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mainul Fahad <author@lattice.invalid>
+Date: Fri, 2 Oct 2026 07:59:03 -0400
+Subject: [PATCH] Lattice: M3 mod command registration, lifecycle hooks,
+ dispatchCommand gate aid
+
+
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index 8c6ccdc04e403b9194b3b606dbc28bde85c2bfaf..cb5dcc8930425bb9b9ab9909723d5aed45240296 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -652,6 +652,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+     }
+ 
+     protected void stopServer() {
++        io.github.mainulf.lattice.LatticeServer.fireServerStopping();
+         this.packetProcessor.close();
+         if (this.metricsRecorder.isRecording()) {
+             this.cancelRecordingMetrics();
+@@ -737,6 +738,10 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             if (!this.initServer()) {
+                 throw new IllegalStateException("Failed to initialize server");
+             }
++            // Lattice §3: commands into the live dispatcher (Commands is built before Lattice
++            // loads mods), then mods' server-started hooks.
++            io.github.mainulf.lattice.LatticeServer.registerCommands(this.getCommands().getDispatcher());
++            io.github.mainulf.lattice.LatticeServer.fireServerStarted();
+ 
+             this.nextTickTimeNanos = Util.getNanos();
+             this.statusIcon = this.loadStatusIcon().orElse(null);
+@@ -1008,6 +1013,12 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             if (io.github.mainulf.lattice.LatticeServer.LIVE_SCENARIO) latticeInitLiveScenario();
+             else latticeInitScenario();
+         }
++        // Gate aid: run console commands at tick 1 (';'-separated) so mod commands are exercised live.
++        if (this.tickCount == 1 && System.getProperty("lattice.dispatchCommand") != null) {
++            for (String cmd : System.getProperty("lattice.dispatchCommand").split(";")) {
++                this.getCommands().performPrefixedCommand(this.createCommandSourceStack(), cmd.trim());
++            }
++        }
+         // Lattice Phase-1 hash oracle — enabled via -Dlattice.tickLimit=N. -Dlattice.liveScenario
+         // instead hashes the normal (live) tick path below.
+         String latticeLimit = System.getProperty("lattice.tickLimit");
+@@ -2192,6 +2203,8 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+                 this.resources.managers.updateComponentsAndStaticRegistryTags();
+                 this.resources.managers.getRecipeManager().finalizeRecipeLoading(this.worldData.enabledFeatures());
+                 this.getPlayerList().saveAll();
++                // /reload builds a fresh Commands: re-add Lattice's before the player resync.
++                io.github.mainulf.lattice.LatticeServer.registerCommands(this.getCommands().getDispatcher());
+                 this.getPlayerList().reloadResources();
+                 this.functionManager.replaceLibrary(this.resources.managers.getFunctionLibrary());
+                 this.structureTemplateManager.onResourceManagerReload(this.resources.resourceManager);

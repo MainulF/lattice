@@ -117,6 +117,32 @@ public final class LatticeServer implements AutoCloseable {
         MOVEMENT_CARVED || AGE_CARVED || PICKUP_CARVED || HEALTH_CARVED || BLOCK_WRITE_CARVED;
 
     /**
+     * {@code -Dlattice.liveScenario}: the live-path gate. With {@code -Dlattice.tickLimit} the
+     * server hashes and halts as in the oracle, but ticks through the normal path (vanilla's own
+     * entity loop over force-loaded chunks) instead of the oracle's explicit loop.
+     */
+    public static final boolean LIVE_SCENARIO = System.getProperty("lattice.liveScenario") != null
+        || System.getProperty("lattice.benchScenario") != null;
+    /** M5 live benchmark fixture (implies {@link #LIVE_SCENARIO}). */
+    public static final boolean BENCH_SCENARIO = System.getProperty("lattice.benchScenario") != null;
+
+    /**
+     * The process is the replay oracle: {@code MinecraftServer} drives sync, an explicit entity
+     * loop, the regional step and apply itself. Otherwise the regional step runs from the live
+     * hooks ({@link #liveBeforeEntities}, {@link #liveAfterEntities}) inside the overworld tick.
+     */
+    public static final boolean ORACLE_HOST = System.getProperty("lattice.tickLimit") != null && !LIVE_SCENARIO;
+
+    /**
+     * Whether Lattice owns this entity's carved behaviour: an overworld, non-passenger
+     * {@link ItemEntity}. Every carve guard in the MC patch tests this, so items in other
+     * dimensions, riders, mobs and players stay entirely vanilla.
+     */
+    public static boolean owns(Entity e) {
+        return e instanceof ItemEntity && !e.isPassenger() && e.level().dimension() == Level.OVERWORLD;
+    }
+
+    /**
      * Set via {@code -Dlattice.mergeCarved} to suppress vanilla
      * {@code ItemEntity.mergeWithNeighbours()} and enable the ECS {@link MergeSystem} carve
      * (B1). When set, item-stack merging is resolved once per tick by {@link MergeSystem},
@@ -543,7 +569,9 @@ public final class LatticeServer implements AutoCloseable {
         // §3 mods: registered after every engine system, one fresh instance per region, then
         // validated against the engine set (an intra-phase conflict is a startup error). Unset
         // flag → nothing loaded, so every existing gate is untouched.
-        String modsDir = System.getProperty("lattice.modsDir");
+        // lattice.sharedModsDir: as modsDir, but replayDiff passes it to both runs (gates for
+        // mods that change behaviour, where the oracle compares core counts, not carve vs vanilla).
+        String modsDir = System.getProperty("lattice.modsDir", System.getProperty("lattice.sharedModsDir"));
         this.mods = modsDir == null ? io.github.mainulf.lattice.mod.LoadedMods.EMPTY
             : io.github.mainulf.lattice.mod.ModLoader.load(java.nio.file.Path.of(modsDir), LatticeServer.class.getClassLoader());
         if (modsDir != null) {
@@ -553,6 +581,7 @@ public final class LatticeServer implements AutoCloseable {
                 + " systems=" + mods.systems().stream().map(io.github.mainulf.lattice.mod.ModSystemSpec::id).toList()
                 + " regions=" + numRegions);
         }
+        this.mirrorEntities = !mods.systems().isEmpty();
         INSTANCE = this;
     }
 
@@ -591,6 +620,325 @@ public final class LatticeServer implements AutoCloseable {
     public void tick(Runnable vanillaTick, net.minecraft.world.level.gamerules.GameRules liveRules) {
         if (DYNAMIC_SPLIT_MERGE) dynamicPolicyTick++;
         vanillaTick.run();   // global step — always on the calling thread
+        regionalStep(liveRules);
+        endTick();
+    }
+
+    /**
+     * Live path: the global step only. The regional step runs inside it, from the overworld's
+     * {@link #liveAfterEntities} hook — still on the calling thread's stack, which blocks until
+     * the regions finish, so no vanilla work ever runs concurrently with a region.
+     */
+    public void tickLive(Runnable vanillaTick) {
+        if (DYNAMIC_SPLIT_MERGE) dynamicPolicyTick++;
+        long t0 = System.nanoTime();
+        latticeTickNanos = 0;
+        vanillaTick.run();
+        endTick();
+        if (ticksRun > BENCH_WARMUP) {
+            benchTicks++;
+            benchTickNanos += System.nanoTime() - t0;
+            benchLatticeNanos += latticeTickNanos;
+            benchStepNanos += lastStepNanos;
+        }
+    }
+
+    // ── M5 live benchmark accounting (after a warm-up, so JIT and chunk loading settle) ──
+    private static final int BENCH_WARMUP = Integer.getInteger("lattice.benchWarmup", 60);
+    private long latticeTickNanos, benchTicks, benchTickNanos, benchLatticeNanos, benchStepNanos;
+
+    /**
+     * One line for the benchmark harness: average whole-tick time, Lattice's share of it (mirror +
+     * regional step + write-back) and the parallel regional step alone, in ms per tick.
+     */
+    public String benchReport() {
+        double n = StrictMath.max(1, benchTicks);
+        return String.format(java.util.Locale.ROOT,
+            "[Lattice] bench ticks=%d mspt=%.3f lattice=%.3f step=%.3f entities=%d regions=%d schedCores=%d",
+            benchTicks, benchTickNanos / n / 1e6, benchLatticeNanos / n / 1e6, benchStepNanos / n / 1e6,
+            info.ecsEntities(), numRegions, schedulerCores);
+    }
+
+    // ── §3 lifecycle + commands (M3) ─────────────────────────────────────────
+
+    private long ticksRun;
+    private long lastStepNanos;
+    private int schedulerCores = 1;
+
+    private void endTick() {
+        ticksRun++;
+        if (!mods.hooks().tickEnd().isEmpty()) {
+            io.github.mainulf.lattice.mod.ModHooks.fire(mods.hooks().tickEnd(), info, "tick-end");
+        }
+    }
+
+    /** MC-free read-only server view handed to mod hooks and commands. */
+    private final io.github.mainulf.lattice.mod.ServerInfo info = new io.github.mainulf.lattice.mod.ServerInfo() {
+        @Override public long tick() { return ticksRun; }
+        @Override public int regions() { return numRegions; }
+        @Override public int schedulerCores() { return schedulerCores; }
+        @Override public int ecsEntities() {
+            int n = 0;
+            for (int i = 0; i < numRegions; i++) n += stores[i].entityCount();
+            return n;
+        }
+        @Override public long lastStepNanos() { return lastStepNanos; }
+        @Override public List<String> mods() {
+            return mods.mods().stream().map(io.github.mainulf.lattice.mod.ModManifest::id).toList();
+        }
+    };
+
+    public io.github.mainulf.lattice.mod.ServerInfo info() { return info; }
+
+    /** Server finished starting: fire every mod's started hook (global thread). */
+    public static void fireServerStarted() {
+        LatticeServer inst = INSTANCE;
+        if (inst != null) io.github.mainulf.lattice.mod.ModHooks.fire(inst.mods.hooks().started(), inst.info, "server-started");
+    }
+
+    /** Server stopping: fire every mod's stopping hook (global thread). */
+    public static void fireServerStopping() {
+        LatticeServer inst = INSTANCE;
+        if (inst != null) io.github.mainulf.lattice.mod.ModHooks.fire(inst.mods.hooks().stopping(), inst.info, "server-stopping");
+    }
+
+    private static final java.util.Map<Object, Boolean> COMMANDS_DONE =
+        java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+
+    /**
+     * Register {@code /lattice} and every mod command into {@code dispatcher} (once per
+     * dispatcher — vanilla rebuilds it on {@code /reload}). A mod command whose name is already
+     * taken (by vanilla or another mod) is a startup error.
+     */
+    public static void registerCommands(com.mojang.brigadier.CommandDispatcher<net.minecraft.commands.CommandSourceStack> dispatcher) {
+        LatticeServer inst = INSTANCE;
+        if (inst == null || COMMANDS_DONE.putIfAbsent(dispatcher, Boolean.TRUE) != null) return;
+        dispatcher.register(net.minecraft.commands.Commands.literal("lattice")
+            .executes(ctx -> {
+                io.github.mainulf.lattice.mod.ServerInfo s = inst.info;
+                ctx.getSource().sendSuccess(() -> net.minecraft.network.chat.Component.literal(String.format(
+                    "Lattice: tick %d | regions %d x %d cores | ECS entities %d | last step %.3f ms | mods %s",
+                    s.tick(), s.regions(), s.schedulerCores(), s.ecsEntities(), s.lastStepNanos() / 1e6, s.mods())), false);
+                return 1;
+            }));
+        for (io.github.mainulf.lattice.mod.ModCommand c : inst.mods.hooks().commands()) {
+            if (dispatcher.getRoot().getChild(c.name()) != null) {
+                throw new IllegalStateException("Mod '" + c.modId() + "' command '/" + c.name()
+                    + "' collides with an existing command");
+            }
+            com.mojang.brigadier.Command<net.minecraft.commands.CommandSourceStack> noArgs =
+                ctx -> c.handler().run(invocation(inst, ctx.getSource(), ""));
+            dispatcher.register(net.minecraft.commands.Commands.literal(c.name())
+                .requires(net.minecraft.commands.Commands.hasPermission(permissionCheck(c.permission())))
+                .executes(noArgs)
+                .then(net.minecraft.commands.Commands.argument("args",
+                        com.mojang.brigadier.arguments.StringArgumentType.greedyString())
+                    .executes(ctx -> c.handler().run(invocation(inst, ctx.getSource(),
+                        com.mojang.brigadier.arguments.StringArgumentType.getString(ctx, "args").trim())))));
+        }
+    }
+
+    private static net.minecraft.server.permissions.PermissionCheck permissionCheck(int level) {
+        return switch (level) {
+            case 0 -> net.minecraft.commands.Commands.LEVEL_ALL;
+            case 1 -> net.minecraft.commands.Commands.LEVEL_MODERATORS;
+            case 2 -> net.minecraft.commands.Commands.LEVEL_GAMEMASTERS;
+            case 3 -> net.minecraft.commands.Commands.LEVEL_ADMINS;
+            default -> net.minecraft.commands.Commands.LEVEL_OWNERS;
+        };
+    }
+
+    private static io.github.mainulf.lattice.mod.CommandInvocation invocation(
+            LatticeServer inst, net.minecraft.commands.CommandSourceStack src, String args) {
+        return new io.github.mainulf.lattice.mod.CommandInvocation() {
+            @Override public String sender() { return src.getTextName(); }
+            @Override public boolean isPlayer() { return src.getPlayer() != null; }
+            @Override public String args() { return args; }
+            @Override public void reply(String message) {
+                src.sendSuccess(() -> net.minecraft.network.chat.Component.literal(message), false);
+            }
+            @Override public io.github.mainulf.lattice.mod.ServerInfo server() { return inst.info; }
+        };
+    }
+
+    private List<? extends Entity> liveOwned = List.of();
+
+    // §3 entity API: vanilla-owned entities mirrored into the stores each live tick, for mod
+    // systems. The mirrored record instances are kept so write-back can tell, by identity, which
+    // components a system replaced.
+    private final boolean mirrorEntities;
+    private final List<Entity> mirrored = new ArrayList<>();
+    private Position[] mirroredPos = new Position[0];
+    private Velocity[] mirroredVel = new Velocity[0];
+    private Health[] mirroredHealth = new Health[0];
+    private Set<Long> mirroredIds = new HashSet<>();
+    private long mirrorWrites;
+
+    /** Whether the live hooks should hand {@link #liveAfterEntities} the vanilla-owned entities. */
+    public static boolean mirrorsEntities() {
+        LatticeServer inst = INSTANCE;
+        return inst != null && inst.mirrorEntities;
+    }
+
+    /** Entity writes applied back to MC by the §3 entity API so far (diagnostic). */
+    public long mirrorWrites() { return mirrorWrites; }
+
+    /**
+     * Live hook, overworld, just before vanilla's entity loop: sync exactly the entities Lattice
+     * owns that the loop is about to tick (the patch applies vanilla's own ticking predicate).
+     */
+    public static void liveBeforeEntities(Level level, List<? extends Entity> owned, Iterable<Long> loadedChunkKeys) {
+        LatticeServer inst = INSTANCE;
+        if (inst == null) return;
+        inst.liveOwned = owned;
+        long t0 = System.nanoTime();
+        if (RUNS_ECS_PIPELINE) inst.syncFromMC(owned, level, SPATIAL_REGIONS ? loadedChunkKeys : null);
+        inst.latticeTickNanos += System.nanoTime() - t0;
+    }
+
+    /**
+     * Live hook, overworld, after vanilla's entity loop and before block entities (so hoppers see
+     * post-move items, as in vanilla): the regional step, then write-back.
+     */
+    public static void liveAfterEntities(Level level, net.minecraft.world.level.gamerules.GameRules rules,
+                                         List<? extends Entity> vanillaOwned) {
+        LatticeServer inst = INSTANCE;
+        if (inst == null) return;
+        long t0 = System.nanoTime();
+        try {
+            inst.afterEntities(level, rules, vanillaOwned);
+        } finally {
+            inst.latticeTickNanos += System.nanoTime() - t0;
+        }
+    }
+
+    private void afterEntities(Level level, net.minecraft.world.level.gamerules.GameRules rules,
+                               List<? extends Entity> vanillaOwned) {
+        LatticeServer inst = this;
+        if (inst.mirrorEntities && vanillaOwned != null) inst.mirrorVanillaEntities(vanillaOwned);
+        if (MOVEMENT_CARVED) inst.refreshVanillaMotion(inst.liveOwned);
+        inst.regionalStep(rules);
+        if (RUNS_ECS_PIPELINE) inst.applyToMC(inst.liveOwned, level);
+        if (inst.mirrorEntities) inst.applyMirrored();
+        if (SPATIAL_REGIONS && (RUNS_ECS_PIPELINE || inst.mirrorEntities)) inst.repartitionBySpatialChunk();
+        inst.liveOwned = List.of();
+    }
+
+    /**
+     * §3 entity API: copy every vanilla-owned entity the overworld just ticked (mobs, players,
+     * and items when no item carve is on) into the stores — {@link EntityKind} once,
+     * {@link Position}, {@link Velocity} and {@link Health} fresh each tick. Components a mod
+     * attached persist while the entity lives; one that stops being ticked is killed.
+     */
+    private void mirrorVanillaEntities(List<? extends Entity> entities) {
+        int n = entities.size();
+        if (mirroredPos.length < n) {
+            int cap = Math.max(n, mirroredPos.length * 2);
+            mirroredPos = new Position[cap];
+            mirroredVel = new Velocity[cap];
+            mirroredHealth = new Health[cap];
+        }
+        mirrored.clear();
+        Set<Long> now = new HashSet<>(n * 2);
+        for (Entity e : entities) {
+            long id = e.getId();
+            now.add(id);
+            ComponentStore s = stores[SPATIAL_REGIONS ? routeNewSpatially(e) : regionFor(id)];
+            if (!s.has(id, EntityKind.class)) s.spawn(id, kindOf(e));
+            Vec3 v = e.getDeltaMovement();
+            Position p = new Position(e.getX(), e.getY(), e.getZ());
+            Velocity vel = new Velocity(v.x, v.y, v.z);
+            s.set(id, p);
+            s.set(id, vel);
+            Health h = null;
+            if (e instanceof net.minecraft.world.entity.LivingEntity le) {
+                h = new Health(le.getHealth(), le.getMaxHealth());
+                s.set(id, h);
+            }
+            int k = mirrored.size();
+            mirrored.add(e);
+            mirroredPos[k] = p;
+            mirroredVel[k] = vel;
+            mirroredHealth[k] = h;
+        }
+        for (long id : mirroredIds) {
+            if (!now.contains(id)) stores[regionFor(id)].kill(id);
+        }
+        mirroredIds = now;
+    }
+
+    /**
+     * Write back what mod systems changed on mirrored entities — any component instance that is
+     * no longer the one {@link #mirrorVanillaEntities} put there. Players are never written.
+     */
+    private void applyMirrored() {
+        for (int k = 0; k < mirrored.size(); k++) {
+            Entity e = mirrored.get(k);
+            if (e.isRemoved() || e instanceof net.minecraft.world.entity.player.Player) continue;
+            long id = e.getId();
+            ComponentStore s = stores[regionFor(id)];
+            Position p = s.get(id, Position.class);
+            if (p != null && p != mirroredPos[k]) {
+                e.setPos(p.x(), p.y(), p.z());
+                mirrorWrites++;
+            }
+            Velocity v = s.get(id, Velocity.class);
+            if (v != null && v != mirroredVel[k]) {
+                e.setDeltaMovement(v.dx(), v.dy(), v.dz());
+                e.hurtMarked = true;   // send the new motion to clients
+                mirrorWrites++;
+            }
+            Health h = s.get(id, Health.class);
+            if (h != null && h != mirroredHealth[k] && e instanceof net.minecraft.world.entity.LivingEntity le) {
+                le.setHealth(h.value());
+                mirrorWrites++;
+            }
+        }
+        mirrored.clear();
+        Arrays.fill(mirroredPos, null);
+        Arrays.fill(mirroredVel, null);
+        Arrays.fill(mirroredHealth, null);
+    }
+
+    private static final Map<net.minecraft.world.entity.EntityType<?>, String> TYPE_KEYS = new java.util.concurrent.ConcurrentHashMap<>();
+
+    static EntityKind kindOf(Entity e) {
+        int f = 0;
+        if (e instanceof ItemEntity) f |= EntityKind.ITEM;
+        if (e instanceof net.minecraft.world.entity.LivingEntity) f |= EntityKind.LIVING;
+        if (e instanceof net.minecraft.world.entity.player.Player) f |= EntityKind.PLAYER;
+        if (e instanceof net.minecraft.world.entity.Mob) f |= EntityKind.MOB;
+        if (e instanceof net.minecraft.world.entity.monster.Enemy) f |= EntityKind.MONSTER;
+        String type = TYPE_KEYS.computeIfAbsent(e.getType(),
+            t -> net.minecraft.world.entity.EntityType.getKey(t).toString());
+        return new EntityKind(type, f);
+    }
+
+    private static final ItemPhysics ITEM_PHYSICS = new ItemPhysics();
+    private static final ItemPhysics VANILLA_MOTION = new ItemPhysics(true);
+
+    /** Called on the server thread. An item spawned after capture must also tick normally. */
+    public static boolean movesItem(ItemEntity item) {
+        LatticeServer server = INSTANCE;
+        if (!MOVEMENT_CARVED || server == null || !owns(item)) return false;
+        long id = item.getId();
+        ItemPhysics physics = server.stores[server.regionFor(id)].get(id, ItemPhysics.class);
+        return physics != null && !physics.vanilla();
+    }
+
+    private void refreshVanillaMotion(List<? extends Entity> items) {
+        for (Entity item : items) {
+            long id = item.getId();
+            ComponentStore store = stores[regionFor(id)];
+            ItemPhysics physics = store.get(id, ItemPhysics.class);
+            if (physics == null || !physics.vanilla()) continue;
+            Vec3 v = item.getDeltaMovement();
+            store.set(id, new Position(item.getX(), item.getY(), item.getZ()));
+            store.set(id, new Velocity(v.x, v.y, v.z));
+        }
+    }
+
+    private void regionalStep(net.minecraft.world.level.gamerules.GameRules liveRules) {
         if (liveRules != null) {
             io.github.mainulf.lattice.ecs.GameRuleSnapshot rules = freezeGameRules(liveRules);
             if (!gameRulesLogged) {
@@ -599,7 +947,9 @@ public final class LatticeServer implements AutoCloseable {
             }
             coordinator.setGameRules(rules);
         }
+        long stepStart = System.nanoTime();
         coordinator.tick();  // regional ECS — possibly parallel (axis A)
+        lastStepNanos = System.nanoTime() - stepStart;
         // When the policy fired a split or merge this tick, rebuild the entity→region
         // routing index so syncFromMC correctly routes entities in the next tick.
         // The rebuild scans stores[0..numRegions-1]; after a merge, stores[dissolved] is
@@ -668,6 +1018,9 @@ public final class LatticeServer implements AutoCloseable {
                 cachedMinY = level.getMinY();
             }
             for (Entity e : entities) {
+                // Lattice owns items only (see owns()); mobs, players, TNT and falling blocks
+                // are never seeded, so no item system ever moves or writes back to them.
+                if (!(e instanceof ItemEntity)) continue;
                 entityList.add(e);
                 if (level == null) {
                     level = e.level();
@@ -719,9 +1072,28 @@ public final class LatticeServer implements AutoCloseable {
                 Vec3 v = e.getDeltaMovement();
                 long id = e.getId();
                 // Register entity in the store (no-op if already exists).
-                stores[regionFor(id)].spawn(id);
-                seedPositionOnce(id, e.getX(), e.getY(), e.getZ());
-                seedVelocityOnce(id, v.x, v.y, v.z);
+                ComponentStore store = stores[regionFor(id)];
+                store.spawn(id);
+                if (!store.has(id, ItemPhysics.class)) {
+                    store.set(id, ITEM_PHYSICS);
+                    store.set(id, kindOf(e));
+                }
+                if (MOVEMENT_CARVED && !ORACLE_HOST) {
+                    var box = e.getBoundingBox().expandTowards(v);
+                    RegionBlockSnapshot snapshot = blockSnapshots[regionFor(id)];
+                    if (!ItemPhysics.flatPath(snapshot, e.getY(), box.minX, box.minZ, box.maxX, box.maxZ)
+                            || !snapshot.covers(box.minX, box.minZ, box.maxX, box.maxZ)) {
+                        store.set(id, VANILLA_MOTION);
+                    }
+                }
+                if (MOVEMENT_CARVED && !store.get(id, ItemPhysics.class).vanilla()) {
+                    seedPositionOnce(id, e.getX(), e.getY(), e.getZ());
+                    seedVelocityOnce(id, v.x, v.y, v.z);
+                } else {
+                    // Vanilla still moves the item: mirror, never write back.
+                    store.set(id, new Position(e.getX(), e.getY(), e.getZ()));
+                    store.set(id, new Velocity(v.x, v.y, v.z));
+                }
                 syncFluidStatus(e);
                 seedAgeOnce(e);
                 seedPickupDelayOnce(e);
@@ -750,15 +1122,22 @@ public final class LatticeServer implements AutoCloseable {
      * Call AFTER {@link #tick(Runnable)} so entities reflect the committed values.
      */
     public void applyToMC(Iterable<? extends Entity> entities) {
-        Level level = null;
+        applyToMC(entities, null);
+    }
+
+    /** As {@link #applyToMC(Iterable)}; {@code levelHint} receives block writes when no entity is given. */
+    public void applyToMC(Iterable<? extends Entity> entities, Level levelHint) {
+        Level level = levelHint;
         for (Entity e : entities) {
             if (level == null) level = e.level();
             long id      = e.getId();
             int  ri      = regionFor(id);
             Position pos = stores[ri].get(id, Position.class);
             Velocity vel = stores[ri].get(id, Velocity.class);
-            if (pos != null) e.setPos(pos.x(), pos.y(), pos.z());
-            if (vel != null) e.setDeltaMovement(vel.dx(), vel.dy(), vel.dz());
+            if (MOVEMENT_CARVED) {
+                if (pos != null) e.setPos(pos.x(), pos.y(), pos.z());
+                if (vel != null) e.setDeltaMovement(vel.dx(), vel.dy(), vel.dz());
+            }
             if (e instanceof ItemEntity item) {
                 // Write ECS pickup-delay back so vanilla pickup check (pickupDelay == 0) sees
                 // the current value. Called before tickNonPassenger so the check is current.
@@ -793,6 +1172,12 @@ public final class LatticeServer implements AutoCloseable {
                         item.discard();
                         stores[ri].kill(id);
                     }
+                }
+                // Write ECS age back so a save, or a re-seed after the item leaves and re-enters
+                // ticking range, carries the engine's age rather than the frozen MC one.
+                if (AGE_CARVED) {
+                    Age a = stores[ri].get(id, Age.class);
+                    if (a != null && item instanceof ItemTargetAccess t) t.latticeSetAge(a.value());
                 }
                 // If LifetimeSystem staged Despawn, mirror the removal to MC and clean up ECS.
                 if (AGE_CARVED && stores[ri].has(id, Despawn.class)) {
@@ -1485,6 +1870,7 @@ public final class LatticeServer implements AutoCloseable {
     /** Set per-region scheduler parallelism (axis B — entity-range fan-out). */
     public void setSchedulerParallelism(int cores) {
         for (PhaseScheduler s : schedulers) s.setParallelism(cores);
+        schedulerCores = cores;
     }
 
     @Override
@@ -1541,7 +1927,7 @@ public final class LatticeServer implements AutoCloseable {
     void reconcileEntityLifecycle(Set<Long> liveIds) {
         for (int i = 0; i < numRegions; i++) {
             for (long id : stores[i].entityIds()) {
-                if (!liveIds.contains(id)) stores[i].kill(id);
+                if (!liveIds.contains(id) && !mirroredIds.contains(id)) stores[i].kill(id);
             }
         }
     }

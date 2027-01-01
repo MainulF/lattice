@@ -8,4 +8,6 @@ import java.util.UUID;
  */
 public interface ItemTargetAccess {
     UUID latticeTarget();
+
+    void latticeSetAge(int age);
 }

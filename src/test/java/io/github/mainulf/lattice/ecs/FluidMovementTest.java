@@ -44,7 +44,7 @@ class FluidMovementTest {
     void fluid_waterFormula_velocityMatches() {
         double vx0 = 1.0, vy0 = 0.0, vz0 = 0.5;
         ComponentStore store = new ComponentStore();
-        store.spawn(1L, new Position(0, 5, 0), new Velocity(vx0, vy0, vz0),
+        store.spawn(1L, new ItemPhysics(), new Position(0, 5, 0), new Velocity(vx0, vy0, vz0),
                         new FluidStatus(FluidStatus.WATER));
 
         try (PhaseScheduler scheduler = new PhaseScheduler(store)) {
@@ -72,7 +72,7 @@ class FluidMovementTest {
     void fluid_lavaFormula_velocityMatches() {
         double vx0 = 0.5, vy0 = -0.1, vz0 = 0.3;
         ComponentStore store = new ComponentStore();
-        store.spawn(2L, new Position(0, 5, 0), new Velocity(vx0, vy0, vz0),
+        store.spawn(2L, new ItemPhysics(), new Position(0, 5, 0), new Velocity(vx0, vy0, vz0),
                         new FluidStatus(FluidStatus.LAVA));
 
         try (PhaseScheduler scheduler = new PhaseScheduler(store)) {
@@ -101,7 +101,7 @@ class FluidMovementTest {
     void fluid_noBoostAboveThreshold() {
         double vy0 = 0.1; // >= 0.06 threshold
         ComponentStore store = new ComponentStore();
-        store.spawn(3L, new Position(0, 5, 0), new Velocity(0.0, vy0, 0.0),
+        store.spawn(3L, new ItemPhysics(), new Position(0, 5, 0), new Velocity(0.0, vy0, 0.0),
                         new FluidStatus(FluidStatus.WATER));
 
         try (PhaseScheduler scheduler = new PhaseScheduler(store)) {
@@ -125,7 +125,7 @@ class FluidMovementTest {
     void fluid_noneStatus_gravityStillApplied() {
         double vy0 = 0.0;
         ComponentStore store = new ComponentStore();
-        store.spawn(4L, new Position(0, 5, 0), new Velocity(0.0, vy0, 0.0),
+        store.spawn(4L, new ItemPhysics(), new Position(0, 5, 0), new Velocity(0.0, vy0, 0.0),
                         new FluidStatus(FluidStatus.NONE));
 
         try (PhaseScheduler scheduler = new PhaseScheduler(store)) {
@@ -149,7 +149,7 @@ class FluidMovementTest {
     void fluid_absentStatus_gravityApplied() {
         double vy0 = 0.0;
         ComponentStore store = new ComponentStore();
-        store.spawn(5L, new Position(0, 5, 0), new Velocity(0.0, vy0, 0.0));
+        store.spawn(5L, new ItemPhysics(), new Position(0, 5, 0), new Velocity(0.0, vy0, 0.0));
         // no FluidStatus component
 
         try (PhaseScheduler scheduler = new PhaseScheduler(store)) {
@@ -174,7 +174,7 @@ class FluidMovementTest {
                 for (long id = 1; id <= 6; id++) {
                     int kind = (id % 3 == 0) ? FluidStatus.WATER
                               : (id % 3 == 1) ? FluidStatus.LAVA : FluidStatus.NONE;
-                    store.spawn(id,
+                    store.spawn(id, new ItemPhysics(),
                         new Position(id * 0.5, 50, id * 0.3),
                         new Velocity(0.1, 0.0, 0.1),
                         new FluidStatus(kind));

@@ -60,4 +60,23 @@ interface ModContext {
      * may install a partitioner.
      */
     fun setBlockUpdatePartitioner(partitioner: BlockUpdatePartitioner)
+
+    /**
+     * Register the server command `/name [args...]` ([permission]: vanilla op level, 0 anyone …
+     * 4 owner). Command names are global — two mods, or a mod and a vanilla command, claiming
+     * one name is a startup error. The handler runs on the server thread between ticks.
+     */
+    fun registerCommand(name: String, permission: Int, handler: CommandHandler)
+
+    /** Run once when the server has finished starting (worlds loaded, before the first tick). */
+    fun onServerStarted(handler: LifecycleHandler)
+
+    /** Run once when the server begins shutting down. */
+    fun onServerStopping(handler: LifecycleHandler)
+
+    /**
+     * Run after every Lattice tick on the global thread, after all regions committed — for
+     * metrics, logging and scheduling. World changes belong in systems, not here.
+     */
+    fun onTickEnd(handler: LifecycleHandler)
 }

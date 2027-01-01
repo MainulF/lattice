@@ -8,17 +8,6 @@ Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit
 
 
-diff --git a/.claude-flow/data/pending-insights.jsonl b/.claude-flow/data/pending-insights.jsonl
-new file mode 100644
-index 0000000000000000000000000000000000000000..b451038c6e155f1467685c03ed588d2f9742e173
---- /dev/null
-+++ b/.claude-flow/data/pending-insights.jsonl
-@@ -0,0 +1,5 @@
-+{"type":"edit","file":"/home/Kelime/Projects/Lattice/work/server/net/minecraft/world/level/block/FallingBlock.java","timestamp":1784513205210,"sessionId":null}
-+{"type":"edit","file":"/home/Kelime/Projects/Lattice/build.gradle.kts","timestamp":1784513912223,"sessionId":null}
-+{"type":"edit","file":"/home/Kelime/Projects/Lattice/work/server/net/minecraft/server/level/ServerLevel.java","timestamp":1784513923535,"sessionId":null}
-+{"type":"edit","file":"/home/Kelime/Projects/Lattice/work/server/net/minecraft/server/level/ServerLevel.java","timestamp":1784513946567,"sessionId":null}
-+{"type":"edit","file":"/home/Kelime/Projects/Lattice/src/main/java/io/github/mainulf/lattice/LatticeServer.java","timestamp":1784515432452,"sessionId":null}
 diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
 index 07f7b86d393a5098698cca2688a99239e993f847..10a7a697f8b7595f4e6840b303bc2c84045c8fae 100644
 --- a/net/minecraft/server/MinecraftServer.java

@@ -1,6 +1,12 @@
 # Lattice
 
-A greenfield multicore-native Minecraft Java mod loader. Not Fabric/Forge-compatible — built from scratch around a determinism-first, borrow-checker-grade concurrency contract.
+A multicore server mod loader for Minecraft Java 26.1. Lattice mods declare their data
+access so the engine can schedule work across CPU cores and commit results in order.
+
+[Download 0.1.0](https://github.com/MainulF/lattice/releases/tag/v0.1.0) · [Build and run](RELEASE.md) · [Kotlin modding](KOTLIN_MODDING.md) · [LGPL-3.0-or-later](LICENSE)
+
+This project is independent of Mojang and Microsoft. The license covers original Lattice
+code. Minecraft and third-party materials retain their respective licenses.
 
 ## What it is
 
@@ -17,16 +23,17 @@ See [`lattice-design.md`](lattice-design.md) for the full architecture.
 
 ---
 
-## Status (2026-10-02)
+## Dedicated server status
 
-The kernel, the cleansed-host carves and the mod loader are done; every item on the current
-roadmap is closed or argued out of scope (see `HANDOFF.md`, `DECISIONS.md`). a 32-gate matrix passes (236 unit tests + 31 live
-replayDiff gates).
+Lattice runs Minecraft Java 26.1 with server-side Java and Kotlin mods. Connect with a vanilla
+26.1 client. The client loader and content API are still planned. The release passed 246
+unit tests, all 49 checks in the replay and benchmark suite, and a 30-tick packaged server
+smoke test with the example mod.
 
 | Area | State |
 |---|---|
 | ECS kernel (`PhaseScheduler`, `Commit`, `RegionCoordinator`, `LatticeRng`, `DeterminismHarness`) | ✅ |
-| Live carves on a real MC 26.1 server, bit-identical to vanilla at 1 and N cores | ✅ item movement/lifetime/fire/damage/merge, block writes, falling blocks, fluids, block scheduled ticks + block events, frozen game rules |
+| Live server replay checks | ✅ Fixtures compare hashes against vanilla for item mechanics, block writes, falling blocks, fluids, scheduled block ticks and block events. Item carves ship disabled. The roof and wall fixtures exercise the movement fallback. |
 | Lighting (§2.4) | ✅ proven unaffected by region scheduling (`-Dlattice.hashLight` gate); propagation stays vanilla (mod policy) |
 | §1.6 spatial regions | ✅ one chunk→region authority (`ChunkOwnership`); density-driven split/merge moves chunks, and their entities + queued state follow |
 | §3 mod loader | ✅ jar discovery (`lattice.mod.properties`), deterministic init order, shared class loader, startup validation, event bus, block-update partition hook |
@@ -60,7 +67,13 @@ pinned choice live in `DECISIONS.md`; the current state and next step in `HANDOF
 
 ## Building
 
-**Prerequisites:** JDK 26 (system), Gradle wrapper included.
+**Prerequisites** include JDK 26, Git and Bash. Use the included Gradle wrapper.
+
+On a fresh checkout run `./gradlew applyPatches` followed by `scripts/check-server.sh`.
+The first command recreates `work/server`, so save any local patch edits first. The second
+builds and tests the server, compiles the example against an isolated local Maven repository
+and checks the launcher with `--help`. It leaves the Minecraft EULA decision to the operator.
+Keep the assembled server local because it contains Minecraft binaries.
 
 ```bash
 ./gradlew decompile              # download + decompile MC 26.1 (~2 min first run, cached)
@@ -88,7 +101,7 @@ pinned choice live in `DECISIONS.md`; the current state and next step in `HANDOF
 
 ```bash
 ./gradlew decompile applyPatches   # fetch + decompile MC 26.1, apply patches (~2 min, once)
-./gradlew test                     # 236 unit tests, ~10s
+./gradlew test                     # 246 unit tests
 ```
 
 **The oracle.** `replayDiff` runs the server twice — pure vanilla, then with Lattice's carved
@@ -99,8 +112,12 @@ systems — and compares a world-state hash every tick. `PASS — 30/30 ticks` m
 ./gradlew replayDiff -Dlattice.regions=4 -Dlattice.schedCores=4   # 4 regions on 4 cores
 scripts/rd.sh -Dlattice.fallingBlockScenario=true -Dlattice.fallingBlockCarved=true -- fired
                                           # one gate + grep the carved server log for a pattern
-scripts/gates.sh                          # everything: unit tests + 31 gates, ~15 min
+scripts/gates.sh                          # unit tests, replay checks, negative controls and live benchmarks
 ```
+
+Tick-limited server runs use temporary loopback-only worlds in `build/fixture-servers`.
+They reuse the existing EULA decision from `run/runServer/eula.txt`, leave development
+worlds untouched, and remove successful fixtures. Failed fixtures remain for diagnosis.
 
 Logs land in `build/replayDiff/{vanilla,carved}.log`. The vanilla run is cached by build
 content; add `-PreplayDiffFresh` to force it. Don't edit sources while `gates.sh` runs (each
@@ -127,15 +144,35 @@ use a moving fixture such as `-Dlattice.fallingBlockScenario=true` for those.)
 ## Using it
 
 **Run a server.** `./gradlew runServer` once, set `eula=true` in `run/runServer/eula.txt`, run it
-again, and connect a vanilla 26.1 client to `localhost`. Add carve and region flags to run the
-game on Lattice, e.g.
+again, and connect a vanilla 26.1 client to `localhost`.
 
-```bash
-./gradlew runServer -Dlattice.regions=4 -Dlattice.schedCores=4 -Dlattice.spatialRegions=true \
-  -Dlattice.mergeCarved=true -Dlattice.fallingBlockCarved=true -Dlattice.fluidCarved=true
-```
+> **Live mode.** On a normal server the Lattice pipeline runs inside the overworld entity tick
+> (no `lattice.tickLimit` needed): the carve flags hand overworld item entities to the ECS and the
+> results are written back to the real entities. Other entity types run vanilla code, with mod systems layered on top (below).
+> Gate: `./gradlew replayDiff -Dlattice.liveScenario=true` (live tick path, bit-identical to vanilla).
+> Item carves remain experimental and disabled by default. In live mode, movement falls back
+> to vanilla beneath roofs, across changes in surface height or outside the captured area.
+> Flat columns alone cannot identify every collision shape. Fire and health can also overwrite
+> vanilla damage. Run `./gradlew replayDiff -Dlattice.liveScenario=true -Dlattice.terrainScenario=true`
+> to check the roof and wall cases.
 
-Leave the `*Scenario` flags off for play — they build test fixtures in the world.
+**Entities.** When a mod registers a system, every entity the overworld ticks is mirrored into the
+ECS each tick with `EntityKind` (`type()` = `"minecraft:zombie"` etc., `is(EntityKind.LIVING|MOB|
+MONSTER|PLAYER|ITEM)`), `Position`, `Velocity` and `Health`. Systems run in parallel across
+regions; writes to those components are applied back to the real entity after the step (never to
+players). Vanilla AI still runs; your systems layer on top. Example: `src/testmod/.../herd/`.
+
+**Run a real server (no Gradle).** `./gradlew dist` builds `build/dist/lattice-server/`:
+`start.sh`, `lattice.properties` (parallelism, which mechanics Lattice owns, mods directory),
+`mods/`, and `lib/` + `patches/` (Minecraft, its libraries, Lattice). Copy the directory anywhere,
+run `./start.sh` once, set `eula=true` in `eula.txt`, run it again, connect a 26.1 client.
+Re-running `dist` refreshes only `lib/` and `patches/`. `lib/` holds the Minecraft server jar: keep
+the directory for your own use, don't redistribute it.
+
+**Mod dev kit.** `./gradlew publishToMavenLocal` installs `io.github.mainulf.lattice:lattice-api:0.1.0`
+into `~/.m2`. `examples/regen-mod/` is a standalone mod project using it (`cd examples/regen-mod &&
+../../gradlew build` → `build/libs/regen-mod.jar`; drop it into the server's `mods/`). Copy that
+directory to start your own mod.
 
 **Write a mod.** A mod is a jar with a `lattice.mod.properties` at its root:
 
@@ -161,6 +198,11 @@ public final class MyMod implements LatticeMod {
 }
 ```
 
+**Commands and hooks.** `ctx.registerCommand("name", permissionLevel, inv -> { inv.reply("…"); return 1; })`
+adds `/name [args…]`; `ctx.onServerStarted`, `onServerStopping` and `onTickEnd` take a
+`ServerInfo` (tick, regions, cores, entity count, last step time). These run on the main thread,
+not in the parallel step. `/lattice` shows the engine's status.
+
 Compile against this project's classes, drop the jar in a directory and start with
 `-Dlattice.modsDir=/abs/path/to/dir`. Systems read a frozen snapshot and write only through
 `commit`; declare every component you touch in `Access` (two systems in one phase writing the same
@@ -170,6 +212,46 @@ driftModJar` builds them into `build/testmods/`); Kotlin specifics in `KOTLIN_MO
 contract in `lattice-design.md` §3.
 
 ---
+
+## Performance
+
+`./gradlew liveBench` runs the real server tick loop on a flat world with 2000 cows/sheep (vanilla
+AI on), the item carves, and the `swarm` test mod (a per-mob steering system scoring 256 headings),
+once per core count, and fails unless every run produces the same world hash every tick.
+Ryzen 7 5700G (8 cores / 16 threads), 240 measured ticks after a 60-tick warm-up, ms per tick:
+
+| `schedCores` | MSPT | Lattice (sync + step + write-back) | parallel step |
+|---|---|---|---|
+| 1 | 46.5 | 25.1 | 23.6 |
+| 2 | 36.0 | 14.1 | 12.7 |
+| 4 | 31.8 | 9.4 | 8.0 |
+| 8 | 31.2 | 8.2 | 6.8 |
+
+Work that runs as Lattice systems (engine-owned mechanics and mod systems) scales across cores:
+here the server goes from 46.5 ms (under 20 TPS) to 31 ms. The table above predates parallel
+vanilla mob movement (below), so vanilla mob AI was still serial in it.
+
+### Parallel vanilla (on by default: `parallelMobs=true`)
+
+Vanilla mob movement (travel/collision), block effects and push-neighbour lookups run on all
+cores; side effects are replayed in tick order, so the world is identical at any core count (not
+bit-identical to single-threaded vanilla — see DECISIONS s65). Same fixture, **no mods**, 300
+ticks, ms per tick on a Ryzen 7 5700G (8 cores / 16 threads); "vanilla" is the Lattice build with
+every feature off (`-PbenchVanilla`: no carves, parallel mobs off; the engine hook costs ~0.1 ms):
+
+| fixture | vanilla | 1 core | 4 cores | 8 cores | 16 threads |
+|---|---|---|---|---|---|
+| flat grass, 2000 cows/sheep | 22.2 | 25.3 | 13.2 | 12.0 | **10.8** (2.05×) |
+| varied (`-Dlattice.benchVaried`: drops, water, lava, ladders, slime, ...) | 28.8 | 28.4 | 19.5 | 18.5 | **17.9** (1.61×) |
+| mixed (`-Dlattice.benchMixed`: 30 mob types incl. villagers, riders) | 43.4 | 45.0 | 36.1 | 34.7 | **34.8** (1.25×) |
+
+Speedup is largest where movement dominates. On the mixed fixture most of the tick is mob AI
+(brains, goals, pathfinding), which is still serial; on one core the pass split costs up to ~3 ms.
+Reproduce: `./gradlew liveBench -PbenchNoMods -PbenchCores=1,4,8,16 -PbenchTicks=300
+-Dlattice.parallelMobs=true -Dlattice.hashMobs=true [-Dlattice.benchVaried=true | -Dlattice.benchMixed=true]`,
+and the baseline with `-PbenchVanilla -PbenchCores=1` and no `parallelMobs`. Other options:
+`-Dlattice.benchMobs=2000 -Dlattice.swarmSamples=256 -Dlattice.benchNoAi=true`; logs in
+`build/liveBench/` (`run-<i>.log` per run).
 
 ## Key invariants (do not weaken without surfacing the tradeoff)
 

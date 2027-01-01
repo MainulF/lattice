@@ -1,0 +1,232 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mainul Fahad <author@lattice.invalid>
+Date: Fri, 2 Oct 2026 15:38:23 -0400
+Subject: [PATCH] Lattice: parallel vanilla mob movement (deferred travel,
+ queued shared effects, worker chunk reads)
+
+
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index f6e56e5120598926a40ace539e8c2c9dab7fc83f..29ef147bd2a17c442e7f9c67ba0f013eaabaa223 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1134,6 +1134,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+                 System.out.printf("[Lattice] tick=%d hash=%016x%n", this.tickCount, h);
+                 if (this.tickCount >= Integer.parseInt(latticeLimit)) {
+                     System.out.println(this.lattice.benchReport());
++                    System.out.println(io.github.mainulf.lattice.ParallelMobMove.sanity(this.overworld()));
+                     // Health is not hashed; log it so gates can grep entity-API health write-back.
+                     for (net.minecraft.world.entity.Entity e : this.overworld().getAllEntities()) {
+                         if (e instanceof net.minecraft.world.entity.LivingEntity le) {
+diff --git a/net/minecraft/server/level/ServerChunkCache.java b/net/minecraft/server/level/ServerChunkCache.java
+index 8ad7785da9fea2435dc4f73a55c012e6637612ee..5bd2f8016727fabf20a6b146726751114f0f4420 100644
+--- a/net/minecraft/server/level/ServerChunkCache.java
++++ b/net/minecraft/server/level/ServerChunkCache.java
+@@ -144,6 +144,18 @@ public class ServerChunkCache extends ChunkSource {
+ 
+     @Override
+     public @Nullable ChunkAccess getChunk(final int x, final int z, final ChunkStatus targetStatus, final boolean loadOrGenerate) {
++        if (io.github.mainulf.lattice.ParallelMobMove.onWorker()) {
++            // Lattice parallel phase: the main thread is blocked on this worker, so never hop to
++            // it. Read-only lookup of an already-loaded chunk; the phase never loads chunks.
++            ChunkHolder holder = this.getVisibleChunkIfPresent(ChunkPos.pack(x, z));
++            ChunkAccess chunk = holder == null ? null : holder.getChunkIfPresent(targetStatus);
++            if (chunk == null && loadOrGenerate) {
++                throw new IllegalStateException("Lattice parallel phase read an unloaded chunk " + x + "," + z);
++            }
++
++            return chunk;
++        }
++
+         if (Thread.currentThread() != this.mainThread) {
+             return CompletableFuture.<ChunkAccess>supplyAsync(() -> this.getChunk(x, z, targetStatus, loadOrGenerate), this.mainThreadProcessor).join();
+         } else {
+@@ -176,6 +188,11 @@ public class ServerChunkCache extends ChunkSource {
+ 
+     @Override
+     public @Nullable LevelChunk getChunkNow(final int x, final int z) {
++        if (io.github.mainulf.lattice.ParallelMobMove.onWorker()) {
++            ChunkHolder holder = this.getVisibleChunkIfPresent(ChunkPos.pack(x, z));
++            return holder != null && holder.getChunkIfPresent(ChunkStatus.FULL) instanceof LevelChunk chunk ? chunk : null;
++        }
++
+         if (Thread.currentThread() != this.mainThread) {
+             return null;
+         } else {
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index 4be1b6cb4c49189c2b68647aec8c7bf0ed86a8d1..2e3e6c116ef7f7988db5b64c0b1893a253486bf1 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -502,6 +502,7 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+                     io.github.mainulf.lattice.LatticeServer.SPATIAL_REGIONS
+                         ? this.chunkSource.chunkMap.latticeVisibleChunkKeys() : null);
+             }
++            boolean latticeParallelMobs = runs && io.github.mainulf.lattice.ParallelMobMove.open(this);
+             this.entityTickList
+                 .forEach(
+                     entity -> {
+@@ -529,6 +530,12 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+                         }
+                     }
+                 );
++            if (latticeParallelMobs) {
++                // Lattice: deferred mob travel runs in parallel, then each mob's tail serially in tick order.
++                profiler.push("latticeMobMove");
++                io.github.mainulf.lattice.ParallelMobMove.run(this);
++                profiler.pop();
++            }
+             if (latticeLive) {
+                 profiler.popPush("lattice");
+                 java.util.List<Entity> vanillaOwned = null;
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index 55f1a60f8160f069e09d1209e743af2df8b6c683..11cabb0bc108ddae73ce414af4910179f5d03e64 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -275,6 +275,35 @@ public abstract class Entity
+     protected static final EntityDataAccessor<Pose> DATA_POSE = SynchedEntityData.defineId(Entity.class, EntityDataSerializers.POSE);
+     private static final EntityDataAccessor<Integer> DATA_TICKS_FROZEN = SynchedEntityData.defineId(Entity.class, EntityDataSerializers.INT);
+     private EntityInLevelCallback levelCallback = EntityInLevelCallback.NULL;
++    // Lattice parallel movement phase (io.github.mainulf.lattice.ParallelMobMove): while set, the
++    // shared side effects of this entity's move (section index, waypoints, fall damage, step
++    // sounds/vibrations) are queued here and replayed serially, in entity order, after the phase.
++    public boolean latticeDeferEffects;
++    private boolean latticePendingPosChange;
++    private java.util.@Nullable List<Runnable> latticeDeferred;
++
++    private void latticeDefer(final Runnable effect) {
++        if (this.latticeDeferred == null) {
++            this.latticeDeferred = new java.util.ArrayList<>(2);
++        }
++
++        this.latticeDeferred.add(effect);
++    }
++
++    public final void latticeFlushDeferred() {
++        if (this.latticePendingPosChange) {
++            this.latticePendingPosChange = false;
++            this.latticeAfterPosChange();
++        }
++
++        if (this.latticeDeferred != null) {
++            java.util.List<Runnable> effects = this.latticeDeferred;
++            this.latticeDeferred = null;
++            for (Runnable effect : effects) {
++                effect.run();
++            }
++        }
++    }
+     private final VecDeltaCodec packetPositionCodec = new VecDeltaCodec();
+     public boolean needsSync;
+     public @Nullable PortalProcessor portalProcess;
+@@ -792,7 +821,13 @@ public abstract class Entity
+             BlockPos effectPos = this.getOnPosLegacy();
+             BlockState effectState = this.level().getBlockState(effectPos);
+             if (this.isLocalInstanceAuthoritative()) {
+-                this.checkFallDamage(movement.y, this.onGround(), effectState, effectPos);
++                if (this.latticeDeferEffects) {
++                    double fallY = movement.y;
++                    boolean fallOnGround = this.onGround();
++                    this.latticeDefer(() -> this.checkFallDamage(fallY, fallOnGround, effectState, effectPos));
++                } else {
++                    this.checkFallDamage(movement.y, this.onGround(), effectState, effectPos);
++                }
+             }
+ 
+             if (this.isRemoved()) {
+@@ -813,7 +848,16 @@ public abstract class Entity
+                 if (!this.level().isClientSide() || this.isLocalInstanceAuthoritative()) {
+                     Entity.MovementEmission emission = this.getMovementEmission();
+                     if (emission.emitsAnything() && !this.isPassenger()) {
+-                        this.applyMovementEmissionAndPlaySound(emission, movement, effectPos, effectState);
++                        if (this.latticeDeferEffects) {
++                            Vec3 emitted = movement;
++                            this.latticeDefer(() -> {
++                                if (!this.isRemoved()) {
++                                    this.applyMovementEmissionAndPlaySound(emission, emitted, effectPos, effectState);
++                                }
++                            });
++                        } else {
++                            this.applyMovementEmissionAndPlaySound(emission, movement, effectPos, effectState);
++                        }
+                     }
+                 }
+ 
+@@ -3765,6 +3809,16 @@ public abstract class Entity
+                 }
+             }
+ 
++            if (this.latticeDeferEffects) {
++                this.latticePendingPosChange = true;
++            } else {
++                this.latticeAfterPosChange();
++            }
++        }
++    }
++
++    private void latticeAfterPosChange() {
++        {
+             this.levelCallback.onMove();
+             if (!this.firstTick && this.level instanceof ServerLevel serverLevel && !this.isRemoved()) {
+                 if (this instanceof WaypointTransmitter waypoint && waypoint.isTransmittingWaypoint()) {
+diff --git a/net/minecraft/world/entity/LivingEntity.java b/net/minecraft/world/entity/LivingEntity.java
+index 2d8ff64f5365f5957bef6bdfcb2f0abaaece5956..7965ebed0998dd0ebc00f920d321713bdd31a15e 100644
+--- a/net/minecraft/world/entity/LivingEntity.java
++++ b/net/minecraft/world/entity/LivingEntity.java
+@@ -139,7 +139,7 @@ import org.jetbrains.annotations.Contract;
+ import org.jspecify.annotations.Nullable;
+ import org.slf4j.Logger;
+ 
+-public abstract class LivingEntity extends Entity implements Attackable, WaypointTransmitter {
++public abstract class LivingEntity extends Entity implements Attackable, WaypointTransmitter, io.github.mainulf.lattice.ParallelMobMove.Mover {
+     private static final Logger LOGGER = LogUtils.getLogger();
+     private static final String TAG_ACTIVE_EFFECTS = "active_effects";
+     public static final String TAG_ATTRIBUTES = "attributes";
+@@ -3056,9 +3056,49 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+         if (this.getControllingPassenger() instanceof Player controller && this.isAlive()) {
+             this.travelRidden(controller, input);
+         } else if (this.canSimulateMovement() && this.isEffectiveAi()) {
++            if (io.github.mainulf.lattice.ParallelMobMove.defer(this)) {
++                // Lattice: travel + the rest of aiStep run later, in the parallel movement phase.
++                this.latticeTravelInput = input;
++                this.latticeBeforeTravelBox = beforeTravelBox;
++                profiler.pop();
++                return;
++            }
++
+             this.travel(input);
+         }
+ 
++        this.latticeAfterTravel(beforeTravelBox, profiler);
++    }
++
++    private @Nullable Vec3 latticeTravelInput;
++    private @Nullable AABB latticeBeforeTravelBox;
++
++    /** Lattice parallel movement phase, on a worker: the deferred travel (shared effects queued). */
++    @Override
++    public final void latticeDeferredTravel() {
++        this.latticeDeferEffects = true;
++        try {
++            this.travel(this.latticeTravelInput);
++        } finally {
++            this.latticeDeferEffects = false;
++        }
++    }
++
++    /** Lattice parallel movement phase, serially in entity order: queued effects, then the rest of aiStep. */
++    @Override
++    public final void latticeDeferredTail() {
++        AABB beforeTravelBox = this.latticeBeforeTravelBox;
++        this.latticeTravelInput = null;
++        this.latticeBeforeTravelBox = null;
++        this.latticeFlushDeferred();
++        if (!this.isRemoved()) {
++            ProfilerFiller profiler = Profiler.get();
++            profiler.push("travel");
++            this.latticeAfterTravel(beforeTravelBox, profiler);
++        }
++    }
++
++    private void latticeAfterTravel(final AABB beforeTravelBox, final ProfilerFiller profiler) {
+         if (!this.level().isClientSide() || this.isLocalInstanceAuthoritative()) {
+             this.applyEffectsFromBlocks();
+         }

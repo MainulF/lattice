@@ -1,0 +1,111 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mainul Fahad <author@lattice.invalid>
+Date: Fri, 2 Oct 2026 17:42:12 -0400
+Subject: [PATCH] Lattice: mixed bench fixture, seeded ShufflingList, sync
+ outer-ring load
+
+
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index 63ff7a08ffa43692d456b00eb3ed9ff2eaf7ac68..aa7bf6130cce141eb4aa2be0e0fa105286948ff0 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1338,7 +1338,8 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+      * reported MSPT includes vanilla's serial entity work, not just Lattice's parallel step.
+      * -Dlattice.benchVaried also builds a feature under each spawn cell (drops, water, lava,
+      * ladders, cobweb, slime, magma, honey, soul sand, powder snow) so the parallel mob phase's
+-     * fallback paths run under the hash comparison.
++     * fallback paths run under the hash comparison. -Dlattice.benchMixed cycles the spawn type
++     * through {@link #LATTICE_BENCH_MIXED} (difficulty EASY) and seats every 40th on the previous.
+      */
+     private void latticeInitBenchScenario() {
+         for (net.minecraft.server.level.ServerLevel level : this.getAllLevels()) {
+@@ -1352,6 +1353,9 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         int mobs = Integer.getInteger("lattice.benchMobs", 2000);
+         boolean noAi = System.getProperty("lattice.benchNoAi") != null;
+         boolean varied = System.getProperty("lattice.benchVaried") != null;
++        boolean mixed = System.getProperty("lattice.benchMixed") != null;
++        if (mixed) this.setDifficulty(net.minecraft.world.Difficulty.EASY, true);
++        net.minecraft.world.entity.Entity previous = null;
+         int x0 = center.x() - side / 2, z0 = center.z() - side / 2;
+         // Force a one-chunk border too: a chunk is only entity-ticking once its neighbours load.
+         java.util.List<net.minecraft.world.level.ChunkPos> chunks = new java.util.ArrayList<>();
+@@ -1365,6 +1369,16 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             }
+         }
+         overworld.getChunkSource().latticeFlushTickets();
++        // Forced tickets also make the next two rings FULL, but asynchronously; brain AI (villager
++        // pathfinding and POI search reach 48 blocks) reads whichever have arrived, so a hash run
++        // would depend on worldgen timing. Load them now: the FULL set is then fixed for the run.
++        for (int dx = -3; dx <= side + 2; dx++) {
++            for (int dz = -3; dz <= side + 2; dz++) {
++                if (dx >= -1 && dx <= side && dz >= -1 && dz <= side) continue;
++                overworld.getChunkSource().getChunk(x0 + dx, z0 + dz,
++                    net.minecraft.world.level.chunk.status.ChunkStatus.FULL, true);
++            }
++        }
+         for (net.minecraft.world.level.ChunkPos c : chunks) {
+             if (!overworld.getChunkSource().chunkMap.latticeVisibleChunkKeys().contains(c.pack())
+                     || !overworld.latticeSettleEntities(c, 5_000_000_000L)) {
+@@ -1383,18 +1397,39 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             double z = z0 * 16 + 2 + span * (i / perRow) / perRow;
+             int y = overworld.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE,
+                 (int) StrictMath.floor(x), (int) StrictMath.floor(z));
+-            net.minecraft.world.entity.Mob mob = (i % 2 == 0 ? net.minecraft.world.entity.EntityType.COW
+-                    : net.minecraft.world.entity.EntityType.SHEEP)
+-                .create(overworld, net.minecraft.world.entity.EntitySpawnReason.COMMAND);
++            net.minecraft.world.entity.EntityType<?> type = mixed ? LATTICE_BENCH_MIXED[i % LATTICE_BENCH_MIXED.length]
++                : i % 2 == 0 ? net.minecraft.world.entity.EntityType.COW : net.minecraft.world.entity.EntityType.SHEEP;
++            net.minecraft.world.entity.Entity mob = type.create(overworld, net.minecraft.world.entity.EntitySpawnReason.COMMAND);
+             if (mob == null) continue;
+             if (varied) y += latticeBenchFeature(overworld, i, new net.minecraft.core.BlockPos((int) StrictMath.floor(x), y, (int) StrictMath.floor(z)));
+             mob.setPos(x, y, z);
+-            if (noAi) mob.setNoAi(true);
++            if (noAi && mob instanceof net.minecraft.world.entity.Mob m) m.setNoAi(true);
+             overworld.addFreshEntity(mob);
++            // Every 40th mob (mixed) rides the previous one: passengers/vehicles must stay serial.
++            if (mixed && i % 40 == 39 && previous != null && !previous.isRemoved()) mob.startRiding(previous, true, false);
++            previous = mob;
+             spawned++;
+         }
+-        LOGGER.info("[Lattice] bench scenario init: chunks={}x{} mobs={} ai={} varied={}", side, side, spawned, !noAi, varied);
+-    }
++        LOGGER.info("[Lattice] bench scenario init: chunks={}x{} mobs={} ai={} varied={} mixed={}", side, side, spawned, !noAi, varied, mixed);
++    }
++
++    private static final net.minecraft.world.entity.EntityType<?>[] LATTICE_BENCH_MIXED = {
++        net.minecraft.world.entity.EntityType.COW, net.minecraft.world.entity.EntityType.VILLAGER,
++        net.minecraft.world.entity.EntityType.ZOMBIE, net.minecraft.world.entity.EntityType.SPIDER,
++        net.minecraft.world.entity.EntityType.SLIME, net.minecraft.world.entity.EntityType.RABBIT,
++        net.minecraft.world.entity.EntityType.FROG, net.minecraft.world.entity.EntityType.SQUID,
++        net.minecraft.world.entity.EntityType.AXOLOTL, net.minecraft.world.entity.EntityType.DOLPHIN,
++        net.minecraft.world.entity.EntityType.TURTLE, net.minecraft.world.entity.EntityType.STRIDER,
++        net.minecraft.world.entity.EntityType.ENDERMAN, net.minecraft.world.entity.EntityType.CREEPER,
++        net.minecraft.world.entity.EntityType.HORSE, net.minecraft.world.entity.EntityType.LLAMA,
++        net.minecraft.world.entity.EntityType.BEE, net.minecraft.world.entity.EntityType.ALLAY,
++        net.minecraft.world.entity.EntityType.BAT, net.minecraft.world.entity.EntityType.ARMOR_STAND,
++        net.minecraft.world.entity.EntityType.SKELETON, net.minecraft.world.entity.EntityType.IRON_GOLEM,
++        net.minecraft.world.entity.EntityType.WOLF, net.minecraft.world.entity.EntityType.FOX,
++        net.minecraft.world.entity.EntityType.GOAT, net.minecraft.world.entity.EntityType.CHICKEN,
++        net.minecraft.world.entity.EntityType.PIG, net.minecraft.world.entity.EntityType.WITCH,
++        net.minecraft.world.entity.EntityType.CAMEL, net.minecraft.world.entity.EntityType.PANDA,
++    };
+ 
+     /** Builds bench feature {@code i % 12} at a spawn cell; returns how far above it to spawn the mob. */
+     private static int latticeBenchFeature(net.minecraft.server.level.ServerLevel level, int i, net.minecraft.core.BlockPos pos) {
+diff --git a/net/minecraft/world/entity/ai/behavior/ShufflingList.java b/net/minecraft/world/entity/ai/behavior/ShufflingList.java
+index 5a5718e4d90f5ce6bf0292f779a0ae102611ce87..d19a93256290f342fa4e4440cd24ce4ae1b600f0 100644
+--- a/net/minecraft/world/entity/ai/behavior/ShufflingList.java
++++ b/net/minecraft/world/entity/ai/behavior/ShufflingList.java
+@@ -15,7 +15,11 @@ import net.minecraft.util.RandomSource;
+ 
+ public class ShufflingList<U> implements Iterable<U> {
+     protected final List<ShufflingList.WeightedEntry<U>> entries;
+-    private final RandomSource random = RandomSource.create();
++    // Lattice: in hash runs (-Dlattice.tickLimit) every list gets the same fixed seed — brain AI (allays,
++    // frogs, villagers, ...) shuffles its behaviours with this. Not a creation ordinal: lists are also
++    // decoded by codec during resource loading, where creation order is not deterministic.
++    private final RandomSource random = System.getProperty("lattice.tickLimit") != null
++        ? RandomSource.create(0x5A0FF1EL) : RandomSource.create();
+ 
+     public ShufflingList() {
+         this.entries = Lists.newArrayList();

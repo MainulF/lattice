@@ -1,0 +1,18 @@
+Lattice
+SPDX-License-Identifier: LGPL-3.0-or-later
+
+The original Lattice code is free software. You can redistribute it and/or
+modify it under the terms of the GNU Lesser General Public License as
+published by the Free Software Foundation, either version 3 of the License,
+or (at your option) any later version.
+
+Lattice is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY, without even the implied warranty of MERCHANTABILITY or FITNESS
+FOR A PARTICULAR PURPOSE. See the GNU Lesser General Public License for
+more details.
+
+See COPYING.LESSER and COPYING for the complete license texts.
+
+This grant applies to original Lattice contributions, including original
+changes in patch files. Minecraft, upstream context in patches, the Gradle
+wrapper and other third-party material retain their respective licenses.

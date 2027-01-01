@@ -34,7 +34,7 @@ class LiveMovementSystemTest {
             public ComponentStore buildStore() {
                 ComponentStore store = new ComponentStore();
                 for (long id = 1; id <= entities; id++) {
-                    store.spawn(id,
+                    store.spawn(id, new ItemPhysics(),
                         new Position(id * 1.0, startY, id * 0.5),
                         new Velocity(0.0, 0.0, 0.0),
                         new FluidStatus(FluidStatus.NONE));
@@ -54,6 +54,35 @@ class LiveMovementSystemTest {
                 return List.of(Position.class, Velocity.class);
             }
         };
+    }
+
+    @Test
+    void sweptPathRejectsRoofWallAndUnboundedMotion() {
+        BlockSource terrain = new BlockSource() {
+            public int surfaceHeight(int x, int z) { return x == -1 ? 3 : 0; }
+            public float frictionBelow(int x, int y, int z) { return GRASS_FRICTION; }
+        };
+        assertFalse(ItemPhysics.flatPath(terrain, 0, -0.9, 0, -0.2, 0.25));
+        assertFalse(ItemPhysics.flatPath(terrain, 0, -1.5, 0, 0.1, 0.25));
+        assertTrue(ItemPhysics.flatPath(terrain, 0, 0, -1, 0.25, 0.25));
+        assertFalse(ItemPhysics.flatPath(terrain, 0, 0, 0, Double.POSITIVE_INFINITY, 1));
+    }
+
+    @Test
+    void vanillaMotionIsNotIntegratedTwice() {
+        ComponentStore store = new ComponentStore();
+        Position pos = new Position(0, 1, 0);
+        Velocity vel = new Velocity(0.6, 0, 0);
+        store.spawn(1L, new ItemPhysics(true), pos, vel);
+        store.spawn(2L, new ItemPhysics(), pos, vel);
+        PhaseScheduler scheduler = new PhaseScheduler(store);
+        scheduler.setBlockSource(flatWorld(0, GRASS_FRICTION));
+        scheduler.register("live-movement", new LiveMovementSystem(),
+            LiveMovementSystem.ACCESS, Phase.MOVEMENT, 50);
+        scheduler.tick();
+        assertEquals(pos, store.get(1L, Position.class));
+        assertEquals(vel, store.get(1L, Velocity.class));
+        assertEquals(0.6, store.get(2L, Position.class).x());
     }
 
     @Test
@@ -97,7 +126,7 @@ class LiveMovementSystemTest {
     @Test
     void liveMovementSystem_onGroundLanding_correctPosition_and_velocity() {
         ComponentStore store = new ComponentStore();
-        store.spawn(1L,
+        store.spawn(1L, new ItemPhysics(),
             new Position(0.0, 0.03, 0.0),
             new Velocity(0.0, 0.0, 0.0),
             new FluidStatus(FluidStatus.NONE));
@@ -143,11 +172,11 @@ class LiveMovementSystemTest {
         ComponentStore storeA = new ComponentStore();  // LiveMovementSystem store
         ComponentStore storeB = new ComponentStore();  // MovementSystem store
         for (long id = 1; id <= entities; id++) {
-            storeA.spawn(id,
+            storeA.spawn(id, new ItemPhysics(),
                 new Position(id * 1.0, startY, id * 0.5),
                 new Velocity(0.0, 0.0, 0.0),
                 new FluidStatus(FluidStatus.NONE));
-            storeB.spawn(id,
+            storeB.spawn(id, new ItemPhysics(),
                 new Position(id * 1.0, startY, id * 0.5),
                 new Velocity(0.0, 0.0, 0.0));
         }
@@ -193,8 +222,8 @@ class LiveMovementSystemTest {
     void liveMovementSystem_iceVsGrass_differentFrictionProducesDistinctVelocity() {
         // Entity 1 at x=0 (ice), entity 2 at x=100 (grass); both on ground at y=0.03
         ComponentStore store = new ComponentStore();
-        store.spawn(1L, new Position(0.0,   0.03, 0.0), new Velocity(1.0, 0.0, 0.0), new FluidStatus(FluidStatus.NONE));
-        store.spawn(2L, new Position(100.0, 0.03, 0.0), new Velocity(1.0, 0.0, 0.0), new FluidStatus(FluidStatus.NONE));
+        store.spawn(1L, new ItemPhysics(), new Position(0.0,   0.03, 0.0), new Velocity(1.0, 0.0, 0.0), new FluidStatus(FluidStatus.NONE));
+        store.spawn(2L, new ItemPhysics(), new Position(100.0, 0.03, 0.0), new Velocity(1.0, 0.0, 0.0), new FluidStatus(FluidStatus.NONE));
 
         PhaseScheduler scheduler = new PhaseScheduler(store);
         scheduler.setBlockSource(new BlockSource() {

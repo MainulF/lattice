@@ -201,7 +201,11 @@ public final class RegionBlockSnapshot implements BlockSource {
         for (long chunkKey : chunkKeys) {
             int cx = ChunkPos.getX(chunkKey);
             int cz = ChunkPos.getZ(chunkKey);
-            LevelChunk chunk = level.getChunk(cx, cz);
+            // getChunkNow, not getChunk: a FULL-ticketed chunk whose future is still pending makes
+            // getChunk pump the main-thread queue (ticket updates, entity loads) — a snapshot read
+            // must never advance world loading. Not ready = no owned entity can be in it; skip.
+            LevelChunk chunk = level.getChunkSource().getChunkNow(cx, cz);
+            if (chunk == null) continue;
             capturedChunks.add(chunkKey);
 
             // Snapshot WORLD_SURFACE heightmap using Level.getHeight() for semantic parity.
@@ -231,6 +235,16 @@ public final class RegionBlockSnapshot implements BlockSource {
     }
 
     // ── BlockSource implementation ────────────────────────────────────────────
+
+    /** A missing neighbour has no reliable floor (zero is also a real height). */
+    boolean covers(double minX, double minZ, double maxX, double maxZ) {
+        for (int x = (int) Math.floor(minX) >> 4; x <= ((int) Math.floor(maxX) >> 4); x++) {
+            for (int z = (int) Math.floor(minZ) >> 4; z <= ((int) Math.floor(maxZ) >> 4); z++) {
+                if (!heightMap.containsKey(ChunkPos.pack(x, z))) return false;
+            }
+        }
+        return true;
+    }
 
     /**
      * WORLD_SURFACE height at the given block column (§2.1 BlockSource contract).

@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mainul Fahad <author@lattice.invalid>
+Date: Fri, 2 Oct 2026 20:10:51 -0400
+Subject: [PATCH] =?UTF-8?q?Lattice:=20terrainScenario=20fixture=20?=
+ =?UTF-8?q?=E2=80=94=20items=20under=20a=20roof=20and=20into=20a=20wall?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index aa7bf6130cce141eb4aa2be0e0fa105286948ff0..1710bb3104e9fa3e0d52b19fafb7240a4531784b 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1322,6 +1322,25 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             overworld.addFreshEntity(mob);
+             mobs++;
+         }
++        // -Dlattice.terrainScenario: items next to blocks, not just on open ground — one resting
++        // under a roof block, one sliding into a two-high wall (lane z-3, clear of the mobs). Item
++        // physics that only knows the column's surface height lifts the first onto the roof and
++        // lets the second pass through the wall.
++        if (System.getProperty("lattice.terrainScenario") != null) {
++            int tz = (int) sz - 3;
++            net.minecraft.world.level.block.state.BlockState stone =
++                net.minecraft.world.level.block.Blocks.STONE.defaultBlockState();
++            overworld.setBlock(new net.minecraft.core.BlockPos((int) sx, groundY + 2, tz), stone, 3);
++            overworld.addFreshEntity(new net.minecraft.world.entity.item.ItemEntity(overworld,
++                sx + 0.5, groundY, tz + 0.5, new net.minecraft.world.item.ItemStack(
++                    net.minecraft.world.item.Items.GOLD_INGOT), 0.0, 0.0, 0.0));
++            for (int y = 0; y < 2; y++) {
++                overworld.setBlock(new net.minecraft.core.BlockPos((int) sx + 6, groundY + y, tz), stone, 3);
++            }
++            overworld.addFreshEntity(new net.minecraft.world.entity.item.ItemEntity(overworld,
++                sx + 4.5, groundY, tz + 0.5, new net.minecraft.world.item.ItemStack(
++                    net.minecraft.world.item.Items.EMERALD), 0.6, 0.0, 0.0));
++        }
+         LOGGER.info("[Lattice] live scenario init: chunk={} forced, groundY={} items=8 pig={} stand={} mobs={}",
+             chunk, groundY, pig != null, stand != null, mobs);
+     }

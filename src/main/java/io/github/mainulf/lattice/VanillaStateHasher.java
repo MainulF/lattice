@@ -40,6 +40,9 @@ public final class VanillaStateHasher {
     /**
      * Hash entity state across all supplied levels.
      */
+    /** {@code -Dlattice.hashMobs}: also fold living entities' onGround, yaw, health and fall distance. */
+    private static final boolean HASH_MOBS = System.getProperty("lattice.hashMobs") != null;
+
     public static long hash(Iterable<? extends ServerLevel> levels) {
         return hash(levels, null);
     }
@@ -70,14 +73,24 @@ public final class VanillaStateHasher {
         for (Entity e : entities) {
             if (verbose) {
                 Vec3 dm = e.getDeltaMovement();
-                System.out.printf("[LatticeV] id=%d pos=%s,%s,%s vel=%s,%s,%s%n",
-                    e.getId(),
+                System.out.printf("[LatticeV] id=%d %s pos=%s,%s,%s vel=%s,%s,%s%n",
+                    e.getId(), e.getClass().getSimpleName(),
                     Long.toHexString(Double.doubleToRawLongBits(e.getX())),
                     Long.toHexString(Double.doubleToRawLongBits(e.getY())),
                     Long.toHexString(Double.doubleToRawLongBits(e.getZ())),
                     Long.toHexString(Double.doubleToRawLongBits(dm.x)),
                     Long.toHexString(Double.doubleToRawLongBits(dm.y)),
                     Long.toHexString(Double.doubleToRawLongBits(dm.z)));
+                if (e instanceof net.minecraft.world.entity.item.ItemEntity ie) {
+                    System.out.printf("[LatticeV] id=%d item %s x%d age=%d%n", e.getId(),
+                        net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(ie.getItem().getItem()),
+                        ie.getItem().getCount(), ie.getAge());
+                }
+                if (HASH_MOBS && e instanceof net.minecraft.world.entity.LivingEntity le) {
+                    System.out.printf("[LatticeV] id=%d mob ground=%b yRot=%s hp=%s fall=%s fire=%d frozen=%d air=%d%n",
+                        e.getId(), le.onGround(), le.getYRot(), le.getHealth(), le.fallDistance,
+                        le.getRemainingFireTicks(), le.getTicksFrozen(), le.getAirSupply());
+                }
             }
             h = fnv(h, e.getId());
             h = fnv(h, Double.doubleToRawLongBits(e.getX()));
@@ -87,6 +100,15 @@ public final class VanillaStateHasher {
             h = fnv(h, Double.doubleToRawLongBits(v.x));
             h = fnv(h, Double.doubleToRawLongBits(v.y));
             h = fnv(h, Double.doubleToRawLongBits(v.z));
+            if (HASH_MOBS && e instanceof net.minecraft.world.entity.LivingEntity le) {
+                h = fnv(h, le.onGround() ? 1 : 0);
+                h = fnv(h, Float.floatToRawIntBits(le.getYRot()));
+                h = fnv(h, Float.floatToRawIntBits(le.getHealth()));
+                h = fnv(h, Double.doubleToRawLongBits(le.fallDistance));
+                h = fnv(h, le.getRemainingFireTicks());
+                h = fnv(h, le.getTicksFrozen());
+                h = fnv(h, le.getAirSupply());
+            }
         }
         if (HASH_BLOCKS && chunkKeys != null) {
             for (ServerLevel level : levels) h = hashBlocks(level, chunkKeys.apply(level), h, verbose);

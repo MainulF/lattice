@@ -15,21 +15,23 @@ public final class LoadedMods implements AutoCloseable {
     private final List<ModSystemSpec> systems;
     private final EventBus bus;
     private final BlockUpdatePartitioner partitioner;
+    private final ModHooks hooks;
     private final AutoCloseable owned;
 
     LoadedMods(List<ModManifest> mods, List<ModSystemSpec> systems, EventBus bus,
-               BlockUpdatePartitioner partitioner, AutoCloseable owned) {
+               BlockUpdatePartitioner partitioner, ModHooks hooks, AutoCloseable owned) {
         this.mods = List.copyOf(mods);
         this.systems = List.copyOf(systems);
         this.bus = bus;
         this.partitioner = partitioner == null ? null : checked(partitioner);
+        this.hooks = hooks;
         this.owned = owned;
     }
 
     private static LoadedMods empty() {
         EventBus bus = new EventBus();
         bus.freeze();
-        return new LoadedMods(List.of(), List.of(), bus, null, null);
+        return new LoadedMods(List.of(), List.of(), bus, null, ModHooks.EMPTY, null);
     }
 
     public List<ModManifest> mods() { return mods; }
@@ -37,6 +39,9 @@ public final class LoadedMods implements AutoCloseable {
     public List<ModSystemSpec> systems() { return systems; }
 
     public EventBus events() { return bus; }
+
+    /** Commands and lifecycle hooks, in mod init order. */
+    public ModHooks hooks() { return hooks; }
 
     /** True if a mod installed a block-update partitioner. */
     public boolean hasPartitioner() { return partitioner != null; }

@@ -134,7 +134,8 @@ public final class ModLoader {
         }
         registrars.forEach(Registrar::freeze);
         shared.bus.freeze();
-        LoadedMods loaded = new LoadedMods(ordered, shared.systems, shared.bus, shared.partitioner, owned);
+        LoadedMods loaded = new LoadedMods(ordered, shared.systems, shared.bus, shared.partitioner,
+            new ModHooks(List.copyOf(shared.commands.values()), shared.started, shared.stopping, shared.tickEnd), owned);
         // Mod-vs-mod conflicts fail here, naming both namespaced ids; mod-vs-engine conflicts
         // fail when the host installs into a scheduler that already holds engine systems.
         try (PhaseScheduler probe = new PhaseScheduler(new ComponentStore())) {
@@ -168,6 +169,10 @@ public final class ModLoader {
         final EventBus bus = new EventBus();
         BlockUpdatePartitioner partitioner;
         String partitionerMod;
+        final java.util.LinkedHashMap<String, ModCommand> commands = new java.util.LinkedHashMap<>();
+        final List<ModHooks.Hook> started = new ArrayList<>();
+        final List<ModHooks.Hook> stopping = new ArrayList<>();
+        final List<ModHooks.Hook> tickEnd = new ArrayList<>();
     }
 
     /** The {@link ModContext} handed to one mod's init; frozen afterwards. */
@@ -255,6 +260,41 @@ public final class ModLoader {
             }
             shared.partitioner = partitioner;
             shared.partitionerMod = modId;
+        }
+
+        @Override
+        public void registerCommand(String name, int permission, CommandHandler handler) {
+            checkOpen("registered command '/" + name + "'");
+            if (!ModManifest.ID.matcher(name).matches()) {
+                throw new IllegalArgumentException("Mod '" + modId + "': bad command name '" + name + "'");
+            }
+            if (permission < 0 || permission > 4) {
+                throw new IllegalArgumentException("Mod '" + modId + "': command '/" + name
+                    + "' permission must be 0..4, got " + permission);
+            }
+            ModCommand prev = shared.commands.putIfAbsent(name, new ModCommand(name, modId, permission, handler));
+            if (prev != null) {
+                throw new IllegalStateException("Mods '" + prev.modId() + "' and '" + modId
+                    + "' both register command '/" + name + "'");
+            }
+        }
+
+        @Override
+        public void onServerStarted(LifecycleHandler handler) {
+            checkOpen("added a server-started hook");
+            shared.started.add(new ModHooks.Hook(modId, handler));
+        }
+
+        @Override
+        public void onServerStopping(LifecycleHandler handler) {
+            checkOpen("added a server-stopping hook");
+            shared.stopping.add(new ModHooks.Hook(modId, handler));
+        }
+
+        @Override
+        public void onTickEnd(LifecycleHandler handler) {
+            checkOpen("added a tick-end hook");
+            shared.tickEnd.add(new ModHooks.Hook(modId, handler));
         }
     }
 }

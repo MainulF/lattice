@@ -1,0 +1,279 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mainul Fahad <author@lattice.invalid>
+Date: Fri, 2 Oct 2026 07:31:28 -0400
+Subject: [PATCH] =?UTF-8?q?feat:=20M1=20live=20integration=20=E2=80=94=20L?=
+ =?UTF-8?q?attice=20pipeline=20on=20the=20normal=20overworld=20tick?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index 15f417d4a06361c363925e369637273d451fc549..2a62adcde1abda083be6ce5934837bce700c1f0a 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1005,11 +1005,13 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         }
+         // Scenario init before first tickChildren: gamerules + item spawns are set before any physics runs.
+         if (this.tickCount == 1 && System.getProperty("lattice.tickLimit") != null) {
+-            latticeInitScenario();
++            if (io.github.mainulf.lattice.LatticeServer.LIVE_SCENARIO) latticeInitLiveScenario();
++            else latticeInitScenario();
+         }
+-        // Lattice Phase-1 hash oracle — enabled via -Dlattice.tickLimit=N
++        // Lattice Phase-1 hash oracle — enabled via -Dlattice.tickLimit=N. -Dlattice.liveScenario
++        // instead hashes the normal (live) tick path below.
+         String latticeLimit = System.getProperty("lattice.tickLimit");
+-        if (latticeLimit != null) {
++        if (latticeLimit != null && !io.github.mainulf.lattice.LatticeServer.LIVE_SCENARIO) {
+             net.minecraft.server.level.ServerLevel ow = this.overworld();
+             // Sync MC entity state into ECS before the tick. HEALTH_CARVED is included because
+             // syncFromMC resets BombDamage(0) each tick (the explosion staging window).
+@@ -1112,7 +1114,16 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+                 this.halt(false);
+             }
+         } else {
+-            this.lattice.tick(() -> this.tickChildren(haveTime), this.getGameRules());
++            // Live path: the regional step runs inside the overworld tick (ServerLevel hooks).
++            this.lattice.tickLive(() -> this.tickChildren(haveTime));
++            if (latticeLimit != null) {
++                long h = io.github.mainulf.lattice.VanillaStateHasher.hash(this.getAllLevels(),
++                    lvl -> lvl.getChunkSource().chunkMap.latticeVisibleChunkKeys().toLongArray());
++                System.out.printf("[Lattice] tick=%d hash=%016x%n", this.tickCount, h);
++                if (this.tickCount >= Integer.parseInt(latticeLimit)) {
++                    this.halt(false);
++                }
++            }
+         }
+         if (nano - this.lastServerStatus >= STATUS_EXPIRE_TIME_NANOS) {
+             this.lastServerStatus = nano;
+@@ -1219,6 +1230,64 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         }
+     }
+ 
++    /**
++     * -Dlattice.liveScenario: the live-path gate's fixture. Unlike {@link #latticeInitScenario} the
++     * chunk is force-loaded (FORCED ticket: FLAG_SIMULATION) so vanilla's own entity loop ticks
++     * everything — no explicit tick loop. Items exercise the carved item systems; the NoAI pig and
++     * the armor stand are non-item entities that Lattice must leave entirely to vanilla.
++     */
++    private void latticeInitLiveScenario() {
++        for (net.minecraft.server.level.ServerLevel level : this.getAllLevels()) {
++            level.getGameRules().set(net.minecraft.world.level.gamerules.GameRules.SPAWN_MOBS, false, this);
++            level.getGameRules().set(net.minecraft.world.level.gamerules.GameRules.SPAWN_MONSTERS, false, this);
++        }
++        net.minecraft.server.level.ServerLevel overworld = this.overworld();
++        net.minecraft.core.BlockPos spawnPos = this.worldData.overworldData().getRespawnData().pos();
++        net.minecraft.world.level.ChunkPos chunk = net.minecraft.world.level.ChunkPos.containing(spawnPos);
++        overworld.setChunkForced(chunk.x(), chunk.z(), true);
++        overworld.getChunkSource().getChunk(chunk.x(), chunk.z(),
++            net.minecraft.world.level.chunk.status.ChunkStatus.FULL, true);
++        // The spawn chunk is already loaded, so getChunk skips the ticket update: flush it so the
++        // forced chunk is FULL (hashed, ECS-visible) from tick 1 in both runs, not one tick late.
++        overworld.getChunkSource().latticeFlushTickets();
++        if (!overworld.getChunkSource().chunkMap.latticeVisibleChunkKeys().contains(chunk.pack())) {
++            throw new IllegalStateException("[Lattice] live scenario chunk " + chunk + " not FULL");
++        }
++        double sx = chunk.getWorldPosition().getX() + 2.0;
++        double sz = chunk.getWorldPosition().getZ() + 4.0;
++        int groundY = overworld.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE,
++            (int) Math.floor(sx), (int) Math.floor(sz));
++        net.minecraft.world.item.Item[] kinds = {
++            net.minecraft.world.item.Items.STONE, net.minecraft.world.item.Items.DIRT,
++            net.minecraft.world.item.Items.COBBLESTONE, net.minecraft.world.item.Items.OAK_LOG };
++        for (int i = 0; i < kinds.length; i++) {
++            // Sliders on the surface (lane z) and fallers from 6 blocks up (lane z+3).
++            overworld.addFreshEntity(new net.minecraft.world.entity.item.ItemEntity(overworld,
++                sx + 3 * i, groundY, sz, new net.minecraft.world.item.ItemStack(kinds[i]), 0.6, 0.0, 0.0));
++            net.minecraft.world.entity.item.ItemEntity faller = new net.minecraft.world.entity.item.ItemEntity(overworld,
++                sx + 3 * i, groundY + 6, sz + 3, new net.minecraft.world.item.ItemStack(kinds[i]), 0.0, 0.1, 0.0);
++            if (i == 0) faller.setAge(5990); // despawns at tick 10
++            overworld.addFreshEntity(faller);
++        }
++        net.minecraft.world.entity.animal.pig.Pig pig = net.minecraft.world.entity.EntityType.PIG.create(
++            overworld, net.minecraft.world.entity.EntitySpawnReason.COMMAND);
++        if (pig != null) {
++            pig.setNoAi(true);
++            pig.setPos(sx + 1, groundY + 3, sz + 8);
++            pig.setDeltaMovement(0.3, 0.2, 0.0);
++            overworld.addFreshEntity(pig);
++        }
++        net.minecraft.world.entity.decoration.ArmorStand stand = net.minecraft.world.entity.EntityType.ARMOR_STAND.create(
++            overworld, net.minecraft.world.entity.EntitySpawnReason.COMMAND);
++        if (stand != null) {
++            stand.setPos(sx + 6, groundY + 5, sz + 8);
++            stand.setDeltaMovement(0.2, 0.0, 0.1);
++            overworld.addFreshEntity(stand);
++        }
++        LOGGER.info("[Lattice] live scenario init: chunk={} forced, groundY={} items=8 pig={} stand={}",
++            chunk, groundY, pig != null, stand != null);
++    }
++
+     private void latticeInitScenario() {
+         // Disable mob spawning so only our scripted items are in the world.
+         for (net.minecraft.server.level.ServerLevel level : this.getAllLevels()) {
+diff --git a/net/minecraft/server/level/ServerChunkCache.java b/net/minecraft/server/level/ServerChunkCache.java
+index 35956f6f4a50483676c14058b8af5bb0187c8753..8ad7785da9fea2435dc4f73a55c012e6637612ee 100644
+--- a/net/minecraft/server/level/ServerChunkCache.java
++++ b/net/minecraft/server/level/ServerChunkCache.java
+@@ -280,6 +280,11 @@ public class ServerChunkCache extends ChunkSource {
+         return this.mainThreadProcessor.pollTask();
+     }
+ 
++    /** Lattice: flush pending ticket-level changes now (scenario init — a forced chunk is FULL from tick 1). */
++    public void latticeFlushTickets() {
++        this.runDistanceManagerUpdates();
++    }
++
+     boolean runDistanceManagerUpdates() {
+         boolean updated = this.distanceManager.runAllUpdates(this.chunkMap);
+         boolean promoted = this.chunkMap.promoteChunkMap();
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index 5a20571a66b9934a4b3620f25650bcaee495a8ce..ba64376342ec144ccc4a34c2c6d15609890d2f93 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -485,6 +485,23 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+                 profiler.pop();
+             }
+ 
++            // Lattice live path (overworld): sync the items vanilla's loop is about to tick, using
++            // the loop's own predicate; after the loop, run the regional step and write back.
++            boolean latticeLive = runs && !io.github.mainulf.lattice.LatticeServer.ORACLE_HOST
++                && this.dimension() == Level.OVERWORLD;
++            if (latticeLive && io.github.mainulf.lattice.LatticeServer.RUNS_ECS_PIPELINE) {
++                java.util.List<Entity> owned = new java.util.ArrayList<>();
++                this.entityTickList.forEach(entity -> {
++                    if (!entity.isRemoved() && io.github.mainulf.lattice.LatticeServer.owns(entity)
++                            && !tickRateManager.isEntityFrozen(entity)
++                            && this.chunkSource.chunkMap.getDistanceManager().inEntityTickingRange(entity.chunkPosition().pack())) {
++                        owned.add(entity);
++                    }
++                });
++                io.github.mainulf.lattice.LatticeServer.liveBeforeEntities(this, owned,
++                    io.github.mainulf.lattice.LatticeServer.SPATIAL_REGIONS
++                        ? this.chunkSource.chunkMap.latticeVisibleChunkKeys() : null);
++            }
+             this.entityTickList
+                 .forEach(
+                     entity -> {
+@@ -512,6 +529,10 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+                         }
+                     }
+                 );
++            if (latticeLive) {
++                profiler.popPush("lattice");
++                io.github.mainulf.lattice.LatticeServer.liveAfterEntities(this, this.getGameRules());
++            }
+             profiler.popPush("blockEntities");
+             this.tickBlockEntities();
+             profiler.pop();
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index 0be5c62a1a0f619e47554010ca7620d1779eee9a..54eee5cd99ef93ec8e8059b9fac0c973ff306d44 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -532,13 +532,13 @@ public abstract class Entity
+                 } else {
+                     if (this.remainingFireTicks % 20 == 0 && !this.isInLava()) {
+                         // Lattice §2.6: ECS owns fire-damage for ItemEntities when HEALTH_CARVED.
+-                        if (!(this instanceof net.minecraft.world.entity.item.ItemEntity && io.github.mainulf.lattice.LatticeServer.HEALTH_CARVED)) {
++                        if (!(io.github.mainulf.lattice.LatticeServer.HEALTH_CARVED && io.github.mainulf.lattice.LatticeServer.owns(this))) {
+                             this.hurtServer(serverLevel, this.damageSources().onFire(), 1.0F);
+                         }
+                     }
+ 
+                     // Lattice §2.5: ECS owns fire-tick countdown for ItemEntities when FIRE_CARVED.
+-                    if (!(this instanceof net.minecraft.world.entity.item.ItemEntity && io.github.mainulf.lattice.LatticeServer.FIRE_CARVED)) {
++                    if (!(io.github.mainulf.lattice.LatticeServer.FIRE_CARVED && io.github.mainulf.lattice.LatticeServer.owns(this))) {
+                         this.setRemainingFireTicks(this.remainingFireTicks - 1);
+                     }
+                 }
+@@ -580,8 +580,7 @@ public abstract class Entity
+     public void checkBelowWorld() {
+         // Lattice §2.9: ECS owns void kill for ItemEntities when HEALTH_CARVED.
+         // applyToMC() checks the ECS position after MovementSystem and discards the entity then.
+-        if (this instanceof net.minecraft.world.entity.item.ItemEntity
+-                && io.github.mainulf.lattice.LatticeServer.HEALTH_CARVED) {
++        if (io.github.mainulf.lattice.LatticeServer.HEALTH_CARVED && io.github.mainulf.lattice.LatticeServer.owns(this)) {
+             return;
+         }
+         if (this.getY() < this.level().getMinY() - 64) {
+@@ -623,7 +622,7 @@ public abstract class Entity
+             // lavaHurt() is normally called from applyEffectsFromBlocks(), which is suppressed
+             // by the !MOVEMENT_CARVED guard in ItemEntity.tick(). This guard handles the edge
+             // case where HEALTH_CARVED is set without MOVEMENT_CARVED (e.g. future configurations).
+-            if (this instanceof net.minecraft.world.entity.item.ItemEntity && io.github.mainulf.lattice.LatticeServer.HEALTH_CARVED) {
++            if (io.github.mainulf.lattice.LatticeServer.HEALTH_CARVED && io.github.mainulf.lattice.LatticeServer.owns(this)) {
+                 return;
+             }
+             if (this.level() instanceof ServerLevel serverLevel
+diff --git a/net/minecraft/world/entity/item/ItemEntity.java b/net/minecraft/world/entity/item/ItemEntity.java
+index 085c5d8557a4ea4e1f999a1afaf5add058484f73..bbf35da8f5a6f6cd14b17e95d6078f0b5f083c21 100644
+--- a/net/minecraft/world/entity/item/ItemEntity.java
++++ b/net/minecraft/world/entity/item/ItemEntity.java
+@@ -120,7 +120,7 @@ public class ItemEntity extends Entity implements TraceableEntity, io.github.mai
+         } else {
+             super.tick();
+             // LATTICE CARVE: pickup-delay countdown handled by PickupDelaySystem when flag is set.
+-            if (!io.github.mainulf.lattice.LatticeServer.PICKUP_CARVED) {
++            if (!(io.github.mainulf.lattice.LatticeServer.PICKUP_CARVED && io.github.mainulf.lattice.LatticeServer.owns(this))) {
+                 if (this.pickupDelay > 0 && this.pickupDelay != 32767) {
+                     this.pickupDelay--;
+                 }
+@@ -131,7 +131,7 @@ public class ItemEntity extends Entity implements TraceableEntity, io.github.mai
+             this.zo = this.getZ();
+             Vec3 oldMovement = this.getDeltaMovement();
+             // LATTICE CARVE: gravity + movement handled by MovementSystem when flag is set.
+-            if (!io.github.mainulf.lattice.LatticeServer.MOVEMENT_CARVED) {
++            if (!(io.github.mainulf.lattice.LatticeServer.MOVEMENT_CARVED && io.github.mainulf.lattice.LatticeServer.owns(this))) {
+                 if (this.isInWater() && this.getFluidHeight(FluidTags.WATER) > 0.1F) {
+                     this.setUnderwaterMovement();
+                 } else if (this.isInLava() && this.getFluidHeight(FluidTags.LAVA) > 0.1F) {
+@@ -176,12 +176,12 @@ public class ItemEntity extends Entity implements TraceableEntity, io.github.mai
+             // LATTICE CARVE: merge is handled by MergeSystem when MERGE_CARVED is set.
+             // Suppress vanilla mergeWithNeighbours to prevent double-merge.
+             if (this.tickCount % rate == 0 && !this.level().isClientSide() && this.isMergable()
+-                    && !io.github.mainulf.lattice.LatticeServer.MERGE_CARVED) {
++                    && !(io.github.mainulf.lattice.LatticeServer.MERGE_CARVED && io.github.mainulf.lattice.LatticeServer.owns(this))) {
+                 this.mergeWithNeighbours();
+             }
+ 
+             // LATTICE CARVE: age tracking and lifetime expiry handled by LifetimeSystem when set.
+-            if (!io.github.mainulf.lattice.LatticeServer.AGE_CARVED) {
++            if (!(io.github.mainulf.lattice.LatticeServer.AGE_CARVED && io.github.mainulf.lattice.LatticeServer.owns(this))) {
+                 if (this.age != -32768) {
+                     this.age++;
+                 }
+@@ -195,7 +195,7 @@ public class ItemEntity extends Entity implements TraceableEntity, io.github.mai
+             }
+ 
+             // B4: isClientSide() always false on dedicated server; guard removed.
+-            if (!io.github.mainulf.lattice.LatticeServer.AGE_CARVED && this.age >= 6000) {
++            if (!(io.github.mainulf.lattice.LatticeServer.AGE_CARVED && io.github.mainulf.lattice.LatticeServer.owns(this)) && this.age >= 6000) {
+                 this.discard();
+             }
+         }
+@@ -209,6 +209,9 @@ public class ItemEntity extends Entity implements TraceableEntity, io.github.mai
+     // LATTICE CARVE: age setter for §2.2 LifetimeSystem scenario seeding.
+     public void setAge(int age) { this.age = age; }
+ 
++    @Override
++    public void latticeSetAge(int age) { this.age = age; }
++
+     private void setUnderwaterMovement() {
+         this.setFluidMovement(0.99F);
+     }
+diff --git a/net/minecraft/world/level/ServerExplosion.java b/net/minecraft/world/level/ServerExplosion.java
+index 952c432b5ae8372a57c6f33e73799ce65d3df57f..fb3c53c4809080558e4d7a563049c53f3c7ec810 100644
+--- a/net/minecraft/world/level/ServerExplosion.java
++++ b/net/minecraft/world/level/ServerExplosion.java
+@@ -191,8 +191,7 @@ public class ServerExplosion implements Explosion {
+                             // Lattice §2.8: ECS owns explosion damage for ItemEntities when HEALTH_CARVED.
+                             // Stage the blast damage so HealthSystem applies it this tick; guard hurtServer
+                             // to prevent vanilla from double-applying it.
+-                            if (entity instanceof net.minecraft.world.entity.item.ItemEntity
+-                                    && io.github.mainulf.lattice.LatticeServer.HEALTH_CARVED) {
++                            if (io.github.mainulf.lattice.LatticeServer.HEALTH_CARVED && io.github.mainulf.lattice.LatticeServer.owns(entity)) {
+                                 io.github.mainulf.lattice.LatticeServer.stageBombDamage(entity.getId(), (int) blastDamage);
+                             } else {
+                                 entity.hurtServer(this.level, this.damageSource, blastDamage);

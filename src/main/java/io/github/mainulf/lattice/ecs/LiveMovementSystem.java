@@ -36,14 +36,15 @@ public final class LiveMovementSystem implements LatticeSystem {
     private static final double FLUID_BUOY        = 5.0e-4;  // upward boost when vy < threshold
 
     public static final Access ACCESS = Access.builder()
-        .reads(Position.class, Velocity.class, FluidStatus.class)
+        .reads(Position.class, Velocity.class, FluidStatus.class, ItemPhysics.class)
         .writes(Position.class, Velocity.class)
         .build();
 
     @Override
     public void run(View view, Commit commit) {
         BlockSource blocks = view.blocks();
-        for (long id : view.query(Position.class, Velocity.class)) {
+        for (long id : view.query(Position.class, Velocity.class, ItemPhysics.class)) {
+            if (view.get(id, ItemPhysics.class).vanilla()) continue;
             Position pos = view.get(id, Position.class);
             Velocity vel = view.get(id, Velocity.class);
 

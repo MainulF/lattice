@@ -1,15 +1,17 @@
+import java.nio.file.Files
 import java.security.MessageDigest
 import java.util.zip.ZipInputStream
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
     java
+    `maven-publish`
     kotlin("jvm") version "2.2.0"
     id("org.spongepowered.gradle.vanilla") version "0.3.2"
 }
 
 group = "io.github.mainulf.lattice"
-version = "0.1.0-SNAPSHOT"
+version = "0.1.0"
 
 repositories {
     mavenCentral()
@@ -74,6 +76,15 @@ kotlin {
 
 fun git(workDir: File, vararg args: String) {
     val proc = ProcessBuilder("git", *args)
+        .apply {
+            // Keep generated base commits local without requiring global Git configuration.
+            environment().putIfAbsent("GIT_COMMITTER_NAME", "Lattice Patch Builder")
+            environment().putIfAbsent("GIT_COMMITTER_EMAIL", "patch-builder@localhost")
+            if (args.firstOrNull() == "commit") {
+                environment().putIfAbsent("GIT_AUTHOR_NAME", "Lattice Patch Builder")
+                environment().putIfAbsent("GIT_AUTHOR_EMAIL", "patch-builder@localhost")
+            }
+        }
         .directory(workDir)
         .redirectErrorStream(true)
         .start()
@@ -86,7 +97,8 @@ fun unzip(jarFile: File, destDir: File) {
     ZipInputStream(jarFile.inputStream().buffered()).use { zip ->
         var entry = zip.nextEntry
         while (entry != null) {
-            val target = destDir.resolve(entry.name)
+            val target = destDir.resolve(entry.name).normalize()
+            require(target.startsWith(destDir)) { "Source entry escapes the workspace: ${entry.name}" }
             if (entry.isDirectory) {
                 target.mkdirs()
             } else {
@@ -136,11 +148,31 @@ val patchedMcSourceSet = sourceSets.create("patchedMc") {
         "net/minecraft/world/level/block/FallingBlock.java",
         "net/minecraft/server/level/ServerLevel.java",
         "net/minecraft/world/level/material/FlowingFluid.java",
-        "net/minecraft/world/level/Level.java"
+        "net/minecraft/world/level/Level.java",
+        "net/minecraft/world/entity/Entity.java",
+        "net/minecraft/world/entity/ai/behavior/ShufflingList.java",
+        "net/minecraft/world/level/ServerExplosion.java",
+        "net/minecraft/server/level/ServerChunkCache.java",
+        "net/minecraft/world/entity/LivingEntity.java"
         // Add more files here as we patch them (one per line, comma-separated).
     )
     compileClasspath += sourceSets.main.get().compileClasspath + sourceSets.main.get().output
 }
+
+// Gradle otherwise silently packages an empty patch jar on a fresh checkout.
+tasks.named<JavaCompile>(patchedMcSourceSet.compileJavaTaskName) {
+    mustRunAfter("applyPatches")
+}
+val verifyPatchedSources = tasks.register("verifyPatchedSources") {
+    mustRunAfter("applyPatches")
+    doLast {
+        val missing = patchedMcSourceSet.java.includes.filterNot { workServerDir.resolve(it).isFile }
+        check(missing.isEmpty()) {
+            "Missing patched Minecraft sources: ${missing.joinToString()}. Run ./gradlew applyPatches first."
+        }
+    }
+}
+tasks.named(patchedMcSourceSet.compileJavaTaskName) { dependsOn(verifyPatchedSources) }
 
 // Prepend patchedMc output so our patched classes take precedence over the MC jar.
 tasks.named<JavaExec>("runServer") {
@@ -149,33 +181,43 @@ tasks.named<JavaExec>("runServer") {
 
     // Baseline capture mode: ./gradlew runServer -PlatticeTickLimit=100
     // Add -PlatticeMoveCarve to also enable the MovementSystem carve for replay-diff testing.
-    // Deletes world dirs (so every run starts from a fresh fixed-seed world), sets the tick limit.
+    // Use a disposable fixed-seed world. Never clear a developer server for a replay.
     val tickLimit = project.findProperty("latticeTickLimit") as String?
+    // -PlatticeJfr=<file.jfr>: record a JFR profile of the server run (profiling, off-tick only).
+    (project.findProperty("latticeJfr") as String?)?.let { jvmArgs("-XX:StartFlightRecording=filename=$it,settings=profile") }
     val moveCarve    = project.findProperty("latticeMoveCarve")
     val ageCarve     = project.findProperty("latticeAgeCarve")
     val pickupCarve  = project.findProperty("latticePickupCarve")
     if (tickLimit != null) {
         jvmArgs("-Dlattice.tickLimit=$tickLimit")
         doFirst {
-            listOf("world", "world_nether", "world_the_end").forEach { dir ->
-                delete(layout.projectDirectory.dir("run/runServer/$dir"))
+            val eula = layout.projectDirectory.file("run/runServer/eula.txt").asFile
+            check(eula.isFile && eula.useLines { lines -> lines.any { it.trim() == "eula=true" } }) {
+                "Review the Minecraft EULA in run/runServer/eula.txt before running server tests."
             }
-            // Force a flat world so all block columns have the same surface height.
-            // This is required for the replayDiff oracle: FloorY is queried at the
-            // entity's block column only, so a procedural world with variable heights
-            // would cause a mismatch when an item's AABB straddles column boundaries.
-            val serverProps = layout.projectDirectory.file("run/runServer/server.properties").asFile
-            serverProps.parentFile.mkdirs()
-            val existingText = if (serverProps.exists()) serverProps.readText() else ""
-            val lines = existingText.lines().toMutableList()
-            fun setOrAdd(key: String, value: String) {
-                val idx = lines.indexOfFirst { it.trimStart().startsWith("$key=") }
-                if (idx >= 0) lines[idx] = "$key=$value" else lines.add("$key=$value")
+            val root = layout.buildDirectory.dir("fixture-servers").get().asFile
+            root.mkdirs()
+            val fixture = Files.createTempDirectory(root.toPath(), "tick-").toFile()
+            workingDir(fixture)
+            eula.copyTo(fixture.resolve("eula.txt"))
+            fixture.resolve("server.properties").writeText(
+                """
+                level-seed=1337lattice
+                level-type=flat
+                generate-structures=false
+                gamemode=creative
+                server-ip=127.0.0.1
+                server-port=0
+                enable-rcon=false
+                """.trimIndent() + "\n"
+            )
+            logger.lifecycle("[Lattice] isolated fixture: $fixture, tick limit = $tickLimit")
+        }
+        doLast {
+            val root = layout.buildDirectory.dir("fixture-servers").get().asFile
+            if (workingDir.parentFile == root && workingDir.name.startsWith("tick-")) {
+                delete(workingDir)
             }
-            setOrAdd("level-type", "flat")
-            setOrAdd("generate-structures", "false")
-            serverProps.writeText(lines.joinToString("\n"))
-            logger.lifecycle("[Lattice] baseline mode: world cleared, flat world, tick limit = $tickLimit")
         }
     }
     if (moveCarve != null) {
@@ -320,6 +362,7 @@ tasks.register("replayDiff") {
             val exitCode = proc.waitFor()
             logFile.writeText(allOutput.toString())
             logger.lifecycle("[replayDiff]   $label done — exit=$exitCode, hashes=${hashes.size}")
+            check(exitCode == 0) { "[replayDiff] $label exited $exitCode — see $logFile" }
             return hashes
         }
 
@@ -329,7 +372,7 @@ tasks.register("replayDiff") {
         // Scenario/hash keys go to BOTH runs; every other lattice.* key (carve, region, debug
         // flags) goes to the carved run only — a carve flag reaching vanilla would make every
         // gate pass trivially.
-        fun isSharedKey(k: String) = k.endsWith("Scenario") || k.startsWith("lattice.hash")
+        fun isSharedKey(k: String) = k.endsWith("Scenario") || k.startsWith("lattice.hash") || k == "lattice.sharedModsDir"
         val latticeKeys = System.getProperties().stringPropertyNames().filter { it.startsWith("lattice.") }.sorted()
         val parallelArgs = latticeKeys.filter { !isSharedKey(it) }.map { "-D$it=${System.getProperty(it)}" }
 
@@ -347,7 +390,7 @@ tasks.register("replayDiff") {
 
         // Vanilla baseline cache: the vanilla run is a pure function of the compiled server (main
         // + patchedMc classes, main resources), this script, the tick count and its own flags —
-        // runServer deletes the world first. Keyed on all of them, so any rebuild misses.
+        // runServer creates an isolated world. Keyed on all of them, so any rebuild misses.
         // -PreplayDiffFresh ignores (and refreshes) the cache.
         fun vanillaKey(args: List<String>): String {
             val md = MessageDigest.getInstance("SHA-256")
@@ -382,17 +425,15 @@ tasks.register("replayDiff") {
         }
         val carved  = captureHashes("carved",  listOf("-PlatticeMoveCarve", "-PlatticeAgeCarve", "-PlatticePickupCarve", "-PlatticeFireCarve", "-PlatticeHealthCarve") + parallelArgs + scenarioArgs + verboseArgs)
 
-        check(vanilla.isNotEmpty()) {
-            "[replayDiff] FAIL: vanilla run produced no hash output. " +
-            "Check ${outputDir.absolutePath}/vanilla.log"
-        }
-        check(carved.isNotEmpty()) {
-            "[replayDiff] FAIL: carved run produced no hash output. " +
-            "Check ${outputDir.absolutePath}/carved.log"
-        }
-        check(vanilla.size == carved.size) {
-            "[replayDiff] FAIL: line-count mismatch — " +
-            "vanilla=${vanilla.size} carved=${carved.size}"
+        for ((label, sequence) in listOf("vanilla" to vanilla, "carved" to carved)) {
+            check(sequence.size == ticks.toInt() && sequence.isNotEmpty()) {
+                "[replayDiff] FAIL: $label produced ${sequence.size}/$ticks hashes — see $outputDir/$label.log"
+            }
+            sequence.forEachIndexed { i, line ->
+                check(line.startsWith("tick=${i + 1} hash=")) {
+                    "[replayDiff] FAIL: $label expected tick ${i + 1}, got $line"
+                }
+            }
         }
 
         var pass = true
@@ -504,8 +545,177 @@ fun testModJar(name: String, dir: String = "testmods") = tasks.register<Jar>("${
 val testModJars = listOf("wind", "drift").map { testModJar(it) }
 // Read-only live probe for replayDiff: -Dlattice.modsDir=<abs>/build/mods-probe must still PASS.
 val probeModJar = testModJar("probe", "mods-probe")
+// Behaviour-changing live mod for the §3 entity-API gates (-Dlattice.sharedModsDir=<abs>/build/mods-herd).
+val herdModJar = testModJar("herd", "mods-herd")
 tasks.named("runServer") { dependsOn(probeModJar) }
 tasks.test {
     dependsOn(testModJars)
     systemProperty("lattice.test.modJarDir", layout.buildDirectory.dir("testmods").get().asFile.absolutePath)
+}
+
+// ── Dev kit + distributable server (M4) ─────────────────────────────────────────
+// `./gradlew publishToMavenLocal` → io.github.mainulf.lattice:lattice-api:<version> in ~/.m2, the
+// jar mods compile against (see examples/regen-mod). The jar is the whole main source set; mods
+// only touch the MC-free `ecs`/`mod`/`math` packages, so the pom depends on kotlin-stdlib only.
+val apiSourcesJar = tasks.register<Jar>("apiSourcesJar") {
+    archiveClassifier.set("sources")
+    from(sourceSets.main.get().allSource)
+}
+publishing {
+    publications {
+        create<MavenPublication>("api") {
+            artifactId = "lattice-api"
+            pom.licenses {
+                license {
+                    name.set("LGPL-3.0-or-later")
+                    url.set("https://www.gnu.org/licenses/lgpl-3.0.html")
+                }
+            }
+            artifact(tasks.jar)
+            artifact(apiSourcesJar)
+            pom.withXml {
+                val dep = asNode().appendNode("dependencies").appendNode("dependency")
+                dep.appendNode("groupId", "org.jetbrains.kotlin")
+                dep.appendNode("artifactId", "kotlin-stdlib")
+                dep.appendNode("version", "2.2.0")
+                dep.appendNode("scope", "compile")
+            }
+        }
+    }
+}
+
+// `./gradlew dist` → build/dist/lattice-server/: start.sh, lattice.properties, mods/, lib/ (MC +
+// libraries + Lattice), patches/ (patched MC classes, ahead of MC on the classpath). Re-running
+// refreshes lib/ and patches/ only; world, mods, eula and an edited lattice.properties are kept.
+// For your own machine only: lib/ contains the Minecraft server, which must not be redistributed.
+val patchesJar = tasks.register<Jar>("patchesJar") {
+    archiveFileName.set("lattice-patches.jar")
+    destinationDirectory.set(layout.buildDirectory.dir("dist-staging"))
+    from(patchedMcSourceSet.output)
+}
+tasks.register<Copy>("dist") {
+    group = "lattice"
+    description = "Assemble a runnable Lattice server directory in build/dist/lattice-server."
+    val out = layout.buildDirectory.dir("dist/lattice-server")
+    // provider {} (not tasks.named(...).map) so dist doesn't depend on — and start — runServer.
+    val runCp = provider { tasks.getByName<JavaExec>("runServer").classpath }
+    into(out)
+    from(patchesJar) { into("patches") }
+    from(tasks.jar) { into("lib") }
+    from(runCp.map { cp -> cp.filter { it.isFile && it.name.endsWith(".jar") } }) { into("lib") }
+    from("dist") {
+        // Keep a lattice.properties the user has edited.
+        exclude { it.name == "lattice.properties" && out.get().file("lattice.properties").asFile.exists() }
+        filesMatching("start.sh") { permissions { unix("rwxr-xr-x") } }
+    }
+    doFirst {
+        delete(out.get().dir("lib"), out.get().dir("patches"))
+    }
+    doLast {
+        out.get().dir("mods").asFile.mkdirs()
+        logger.lifecycle("[Lattice] server ready: ${out.get().asFile} — run ./start.sh (accept eula.txt on first run)")
+    }
+}
+
+// ── M5 live benchmark ──────────────────────────────────────────────────────────
+// ./gradlew liveBench [-PbenchCores=1,2,4,8] [-PbenchTicks=300] [-Dlattice.benchMobs=2000] ...
+// Runs the real server tick loop (live path) once per core count on the bench fixture with the
+// `swarm` mod (expensive per-mob steering system) and all item carves on, prints average MSPT,
+// Lattice's share and the parallel step, and FAILS unless every core count produced the same
+// per-tick world hash sequence.
+val swarmModJar = testModJar("swarm", "mods-swarm")
+tasks.register("liveBench") {
+    group = "lattice"
+    description = "M5: live MSPT vs scheduler cores on a mob-heavy fixture; asserts identical hashes."
+    dependsOn(patchedMcSourceSet.compileJavaTaskName, "classes", swarmModJar)
+    doLast {
+        val cores = ((project.findProperty("benchCores") as String?) ?: "1,2,4,8").split(",").map { it.trim().toInt() }
+        val ticks = (project.findProperty("benchTicks") as String?) ?: "300"
+        val gradlew = File(project.rootDir, "gradlew").absolutePath
+        // -PbenchNoMods: no mods (measures vanilla content alone, e.g. with -Dlattice.parallelMobs).
+        val modsDir = layout.buildDirectory.dir(if (project.hasProperty("benchNoMods")) "mods-empty" else "mods-swarm")
+            .get().asFile.also { it.mkdirs() }.absolutePath
+        val outDir = layout.buildDirectory.dir("liveBench").get().asFile.also { it.mkdirs() }
+        val passThrough = System.getProperties().stringPropertyNames().filter { it.startsWith("lattice.") }
+            .sorted().map { "-D$it=${System.getProperty(it)}" }
+        val rows = mutableListOf<Pair<Int, String>>()
+        var reference: List<String>? = null
+        for ((idx, n) in cores.withIndex()) {
+            logger.lifecycle("[liveBench] ▶ schedCores=$n …")
+            // -PbenchVanilla: no carves (with -PbenchNoMods and parallelMobs off this is the vanilla baseline).
+            val carves = if (project.hasProperty("benchVanilla")) emptyList() else listOf("-PlatticeMoveCarve",
+                "-PlatticeAgeCarve", "-PlatticePickupCarve", "-PlatticeFireCarve", "-PlatticeHealthCarve")
+            val cmd = listOf(gradlew, "--no-daemon", "runServer", "-PlatticeTickLimit=$ticks") + carves + listOf(
+                "-Dlattice.benchScenario=true", "-Dlattice.modsDir=$modsDir", "-Dlattice.schedCores=$n") + passThrough
+            val proc = ProcessBuilder(cmd).directory(project.rootDir).redirectErrorStream(true).start()
+            val log = StringBuilder()
+            val hashes = mutableListOf<String>()
+            var report = "(no report)"
+            proc.inputStream.bufferedReader().forEachLine { line ->
+                log.appendLine(line)
+                if ("[Lattice] tick=" in line && "hash=" in line) hashes.add(line.substringAfter("[Lattice] ").trim())
+                if ("[Lattice] bench ticks=" in line) report = line.substringAfter("[Lattice] bench ").trim()
+                if ("[Lattice] sanity " in line) report += " | " + line.substringAfter("[Lattice] sanity ").trim()
+            }
+            val exitCode = proc.waitFor()
+            File(outDir, "cores-$n.log").writeText(log.toString())
+            File(outDir, "run-$idx.log").writeText(log.toString()) // repeated core counts (1,1,1) keep each run
+            check(exitCode == 0) { "[liveBench] schedCores=$n exited $exitCode — see $outDir/run-$idx.log" }
+            check(hashes.size == ticks.toInt()) { "[liveBench] schedCores=$n produced ${hashes.size}/$ticks hashes — see ${outDir}/cores-$n.log" }
+            val stuck = Regex("stuck=(\\d+)").find(report)?.groupValues?.get(1)?.toInt() ?: 0
+            // benchMixed+benchVaried puts wide mobs (horses, golems, camels) beside the 1-block features,
+            // and vanilla itself leaves ~24 of them in walls there — the hash comparison still covers them.
+            check(stuck == 0 || (System.getProperty("lattice.benchMixed") != null && System.getProperty("lattice.benchVaried") != null)) { "[liveBench] FAIL: schedCores=$n left $stuck mobs suffocating in blocks" }
+            val ref = reference
+            if (ref == null) reference = hashes
+            else {
+                val i = ref.indices.firstOrNull { ref[it] != hashes[it] }
+                check(i == null) { "[liveBench] FAIL: schedCores=$n diverges from schedCores=${cores[0]} at ${hashes[i!!]} (ref ${ref[i]})" }
+            }
+            rows.add(n to report)
+            logger.lifecycle("[liveBench]   $report")
+        }
+        logger.lifecycle("[liveBench] PASS — ${cores.size} core counts, $ticks ticks each, identical hash sequences (final ${reference!!.last()})")
+        logger.lifecycle("[liveBench] cores | " + rows.joinToString("\n[liveBench]       | ") { (n, r) -> "$n: $r" })
+    }
+}
+
+val licenseFiles = files("LICENSE", "COPYING", "COPYING.LESSER")
+tasks.withType<Jar>().configureEach {
+    exclude("**/.claude-flow/**", "**/.claude/**", "**/*.db", "**/*.log")
+    isPreserveFileTimestamps = false
+    isReproducibleFileOrder = true
+    from(licenseFiles) { into("META-INF") }
+}
+
+tasks.register<Zip>("sourceRelease") {
+    group = "distribution"
+    description = "Package Lattice sources, patches and build tools without generated Minecraft files."
+    archiveFileName.set("lattice-$version-source.zip")
+    destinationDirectory.set(layout.buildDirectory.dir("distributions"))
+    exclude("**/.claude-flow/**", "**/.claude/**", "**/*.db", "**/*.log")
+    isPreserveFileTimestamps = false
+    isReproducibleFileOrder = true
+    into("lattice-$version") {
+        // Preserve author credit without bundling personal email addresses or session links.
+        filesMatching("patches/server/*.patch") {
+            filteringCharset = "UTF-8"
+            filter { line: String ->
+                if (line.startsWith("From: ")) line.substringBefore("<") + "<author@lattice.invalid>"
+                else line
+            }
+        }
+        from(projectDir) {
+            include("LICENSE", "COPYING", "COPYING.LESSER", "RELEASE.md", "README.md",
+                "HANDOFF.md", "DECISIONS.md", "KOTLIN_MODDING.md", "lattice-design.md",
+                ".gitignore", ".github/workflows/server.yml", "build.gradle.kts", "settings.gradle.kts",
+                "gradle.properties", "gradlew", "gradlew.bat", "gradle/wrapper/**",
+                "src/**", "patches/server/*.patch", "dist/start.sh", "dist/lattice.properties",
+                "scripts/*.sh", "examples/regen-mod/src/**", "examples/regen-mod/*.gradle.kts",
+                "docs/poc/**", "tools/plot_poc.py")
+            filesMatching(listOf("gradlew", "scripts/*.sh", "dist/start.sh")) {
+                permissions { unix("rwxr-xr-x") }
+            }
+        }
+    }
 }
